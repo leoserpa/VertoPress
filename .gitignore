@@ -1,0 +1,17 @@
+# Livros e traduções (material protegido por direitos autorais) e artefatos pesados
+*.pdf
+input/
+output/
+work/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+assets/models/*.onnx
+assets/models/*.tmp
+
+# Python packaging build artifacts
+*.egg-info/
+build/
+dist/

@@ -1,0 +1,136 @@
+# 📖 Referência Técnica — CLI `traduz-livro`, Esquemas JSON e Regras HTML
+
+> **Idioma / Language:** **🇧🇷 Português (PT-BR)** | **[🇺🇸 English](../en/reference.md)**  
+> **Quadrante Diátaxis:** *Reference (Orientado à Informação)* — Especificação técnica dos **21 subcomandos da CLI**, argumentos, esquemas JSON, perfis editoriais, marcação HTML suportada pelo motor PyMuPDF e os **37 módulos em `src/`**. Para o racional arquitetural, veja os [ADRs em `docs/decisions/`](../decisions/README.md).
+
+---
+
+## 1. Referência Completa de Comandos da CLI (`traduz-livro`)
+
+Ponto de entrada: `.venv/bin/traduz-livro <subcomando> [opções]` (ou `.venv/bin/python cli.py <subcomando> [opções]`).  
+Todos os comandos emitem saída estruturada em **JSON UTF-8** na saída padrão (`stdout`).
+
+| Subcomando | Sintaxe e Argumentos | Descrição Técnica |
+| :--- | :--- | :--- |
+| **`chapters`** | `traduz-livro chapters <pdf_path>` | Lê a árvore de Bookmarks/TOC nível 1 do PDF e retorna cada capítulo com `chapter_index`, `title`, `start_page`, `end_page` e `page_count`. |
+| **`extract`** | `traduz-livro extract <pdf_path> [--book-id ID] [--pages X-Y] [--chapter Q] [--vision \| --no-vision]` | Desmonta o PDF em `work/<book_id>/`, detecta o perfil da editora, isola colunas de tabelas via `PyMuPDF.find_tables()`, extrai blocos de texto/diagramas/comentários de código, equações em curvas vetoriais, sublinhados/tachados vetoriais e regiões OCR de imagens rasterizadas; usa `DocLayout-YOLO` (ONNX CPU) com acionamento inteligente quando disponível. |
+| **`download-models`** | `traduz-livro download-models` | Baixa o modelo visual leve `DocLayout-YOLO DocStructBench` (~40 MB, ONNX CPU) para `assets/models/` para detecção automática de `isolate_formula`, tabelas e figuras. |
+| **`status`** | `traduz-livro status <book_id>` | Retorna a contagem e porcentagem de blocos de texto (`text_blocks`) e regiões de imagens (`image_regions`) traduzidos por lote. |
+| **`check-batch`** | `traduz-livro check-batch <book_id> <batch_files...> [--no-fix]` | Valida um ou mais arquivos `batch_NNN.json`. Verifica blocos não traduzidos, aplica o linter Anti-Lusitanismo (PT-PT $\rightarrow$ PT-BR) e o glossário canônico, detecta palavras consecutivas duplicadas (`duplicate_word_warnings`) e valida tags `<c>`, `<m>` e HTML. Retorna `"status": "PASSED"` ou `"FAILED"`. |
+| **`check-code-comments`** | `traduz-livro check-code-comments <book_id> [--apply]` | Audita todos os blocos `CODE_COMMENT`, corrigindo artefatos de comentários, preservando tokens técnicos e garantindo concisão horizontal. |
+| **`check-images`** | `traduz-livro check-images <book_id> [--no-ocr-scan] [--inject-glossary] [--ocr-engine {auto,rapidocr,tesseract}]` | Audita diagramas rasterizados em `images_manifest.json` e imagens renderizadas: inglês misturado, palavras duplicadas, números divergentes, tags `<span>` aninhadas/desbalanceadas, `skip_region` suspeitos e inglês residual pós-render via RapidOCR (com fallback Tesseract); com `--inject-glossary`, grava `glossary_hints` a partir de `glossary.json`. |
+| **`sync-titles`** | `traduz-livro sync-titles <book_id> [--apply]` | Sincroniza títulos de capítulos e seções entre `toc.json`, páginas do Sumário, títulos de abertura de capítulo e cabeçalhos correntes (*running headers*). |
+| **`doctor`** | `traduz-livro doctor <book_id> [--apply] [--preflight]` | Doutor Estrutural e de Layout Pré-Build: audita e autocorrige parágrafos de corpo classificados como `center`, marcadores `■`/`\uf0a1` fundidos no meio de parágrafos, números de página omitidos no Sumário, caudas duplicadas em blocos divididos e textos sobrepostos a capturas de tela (`hybrid_screenshot_callouts`); com `--preflight`, funde parágrafos divididos por código inline antes da tradução. |
+| **`visual-audit`** | `traduz-livro visual-audit <book_id> [--pdf PATH] [--pages LISTA] [--dpi 72]` | Auditor Visual Pixel-Diff 100% offline: varre todas as páginas comparando original vs. traduzido para detectar figuras vetoriais/raster intocadas (`untouched_figure_pages`) e colisões de texto novo com traços vetoriais (`stroke_collision_alerts`). |
+| **`harmonize-terms`** | `traduz-livro harmonize-terms <book_id> [--apply]` | Analisa termos curtos repetidos ($\le 45$ caracteres, $\ge 3$ ocorrências) em todo o livro e harmoniza variações pela tradução canônica majoritária. |
+| **`render-images`** | `traduz-livro render-images <book_id> [--pages LISTA]` | Aplica inpainting adaptativo (com cura pós-apagamento contra letras fantasma) e renderiza a tipografia em PT-BR com supersampling LANCZOS $2\times$ para todas as imagens traduzíveis (ou apenas as das páginas indicadas em `--pages`). |
+| **`sort-index`** | `traduz-livro sort-index <book_id> [--pages X-Y]` | Detecta (ou recebe via `--pages`) as páginas de Índice Remissivo de 2 colunas no final do livro, reagrupa entradas principais e subentradas pela ordem alfabética A–Z em PT-BR e redistribui nas colunas mantendo margens espelhadas. |
+| **`build`** | `traduz-livro build <book_id> [--output PATH] [--pages LISTA] [--chunk-size N] [--bilingual] [--theme {default,sepia}]` | Executa o pipeline completo de compilação (em blocos de `N` páginas com `--chunk-size`, ou rebuild incremental rápido com `--pages`): `render-images` $\rightarrow$ `check-code-comments` $\rightarrow$ `sync-titles` $\rightarrow$ `sort-index` $\rightarrow$ `verify` $\rightarrow$ redaction cirúrgica de glifos $\rightarrow$ diagramação Auto-Fit em 3 níveis $\rightarrow$ `/PageLabels` e links internos clicáveis (`LINK_GOTO`). |
+| **`refresh`** | `traduz-livro refresh <book_id> --pages LISTA [--output PATH] [--strict]` | Ciclo rápido de revisão pontual: encadeia `render-images --pages`, `build --pages`, `proof-sheet --pages` e auditoria de colisões/margens/cabeçalhos apenas nas páginas modificadas. |
+| **`verify`** | `traduz-livro verify <book_id>` | Executa verificação de cobertura, tags protegidas e regras PT-BR, salvando relatório em `work/<book_id>/verification_report.json` e provas PNG de amostra. |
+| **`audit`** | `traduz-livro audit <book_id> [--strict] [--scan-images] [--skip-compiled-pdf]` | Executa a Auditoria Editorial 10/10 e portão bloqueante pós-build: simulador tipográfico (`Tier 1/2/3`), invariância numérica/negação, colisões de caixas, integridade visual de widgets de UI (`ui_widget_loss`) e varredura do PDF compilado (`glyph_overlaps`, `margin_overflows`, cabeçalhos mutilados e títulos curtos não traduzidos). Com `--strict`, sai com código `1` se falhar. |
+| **`canary`** | `traduz-livro canary <book_id> [--pages LISTA] [--max-pages 6] [--strict]` | Validação canário pré-escala: seleciona amostra estratificada, compila `canary_preview.pdf` em segundos (sem sobrescrever `build_report.json`), executa os portões de layout/cabeçalhos e gera `proof_sheet.html` antes da tradução em massa. |
+| **`proof-sheet`** | `traduz-livro proof-sheet <book_id> [--pdf PATH] [--pages LISTA] [--max-pages N]` | Renderiza comparativos lado a lado (EN vs. PT-BR) a 150 DPI, audita colisões reais de glifos (`glyph_overlaps`) e invasões de margem (`margin_bleeds`) no PDF compilado e gera `work/<book_id>/proofs/proof_sheet.html` e `.md`. |
+| **`merge`** | `traduz-livro merge <book_ids...> [--output PATH] [--full-book]` | Combina múltiplos subprojetos em `work/` em um único arquivo PDF consolidado. |
+| **`sync-tm`** | `traduz-livro sync-tm` | Consolida todos os pares traduzidos de projetos reais em `work/global_tm_cache.json` (ignorando projetos sintéticos de teste). |
+
+---
+
+## 2. Esquema dos Arquivos JSON de Trabalho (`work/<book_id>/`)
+
+### 2.1. Lote de Tradução (`batches/batch_NNN.json`)
+
+```json
+{
+  "batch_id": 1,
+  "locale": "pt-BR",
+  "instructions": "Traduza cada 'source_text' para Português do Brasil (PT-BR)...",
+  "blocks": [
+    {
+      "id": "p025_b006",
+      "page": 25,
+      "type": "DIAGRAM_LABEL",
+      "source_text": "Large language models",
+      "translated_text": "Grandes modelos de linguagem",
+      "orig_line_count": 1,
+      "source_char_count": 21,
+      "target_char_budget": 23,
+      "bbox": [215.79, 237.21, 294.61, 244.24],
+      "redact_bbox": [215.79, 237.21, 294.61, 244.24],
+      "font_category": "sans",
+      "orig_font_name": "Arial-BoldMT-Bold",
+      "font_size": 7.03,
+      "bold": true,
+      "italic": false,
+      "color": "#000000",
+      "align": "center",
+      "line_height": 1.2,
+      "first_line_indent": 0.0,
+      "dir": [1.0, 0.0],
+      "origin": [215.79, 242.8],
+      "protected_tokens": {}
+    }
+  ]
+}
+```
+
+#### Campos Especiais de Controle de Bloco
+- `"type"`: `"PROSE"` | `"DIAGRAM_LABEL"` | `"CODE_COMMENT"` | `"FOOTNOTE"` | `"TABLE_CELL"`.
+- `"translated_text"`:
+  - Texto traduzido em PT-BR;
+  - `"[REDACT_ONLY]"`: Apaga os glifos originais da `"redact_bbox"` sem inserir novo texto (usado quando um bloco dividido foi fundido ao bloco vizinho);
+  - `"[REMOVE_WATERMARK]"`: Apaga marca d'água com preenchimento branco `(1, 1, 1)`.
+- `"skip_redact"` (`bool`, opcional): Quando `true`, mantém os glifos originais do PDF intocados (usado para matrizes numéricas puras, tokens de exemplo em inglês dentro de caixas vetoriais fixas ou texto idêntico na capa).
+- `"erase_vector_drawings"` (`bool`, opcional) e `"erase_rect"` (`[x0, y0, x1, y1]`, opcional): Apaga curvas vetoriais na região antes de desenhar o bloco (usado para equações convertidas em curvas `"vector_fraction"` e limpeza de cabeçalhos antigos do Índice Remissivo).
+- `"circular_arc"` (`dict`, opcional): Renderiza o texto distribuído ao longo de um arco circular de $360^\circ$ (`cx`, `cy`, `radius`, `start_angle_deg`, `span_angle_deg`, `font_size`).
+
+---
+
+## 3. Marcação HTML Inline Suportada pelo Motor Tipográfico
+
+O motor `prepare_block_html` converte marcações leves para o parser HTML/CSS do PyMuPDF `page.insert_htmlbox`:
+
+| Tag | Finalidade | Regra Obrigatória |
+| :--- | :--- | :--- |
+| `<c id="c1">...</c>` | Token protegido de código inline (`monospace`) | O `id` e o conteúdo interno são restaurados de `protected_tokens` e jamais devem ser traduzidos. |
+| `<m id="m1">...</m>` | Token protegido de matemática inline | O `id` e o conteúdo interno jamais devem ser alterados. |
+| `<b>...</b>` | Negrito inline | Pode envolver `<i>`, `<u>`, `<s>` ou `<span style="color:#HEX">`. |
+| `<i>...</i>` | Itálico inline | Usado para ênfase, títulos de obras e variáveis matemáticas simples. |
+| `<u>...</u>` | Sublinhado inline | Detectado automaticamente de linhas vetoriais horizontais sob palavras no PDF original. |
+| `<s>...</s>` | Tachado (*strikethrough*) | Detectado automaticamente de linhas vetoriais cortando palavras ao meio no PDF original. |
+| `<sup>...</sup>` / `<sub>...</sub>` | Sobrescrito e subscrito | Detectados geometricamente pela linha de base (`sp_cy`) e tamanho relativo da fonte. |
+| `<span style="color:#HEX">...</span>` | Cor inline por span | **DEVE ser sempre a tag mais interna** quando combinada com `<b>`, `<i>`, `<u>` ou `<s>` (ex: `<u><b><span style="color:#0a509c">texto</span></b></u>`). |
+
+---
+
+## 4. Módulos Python em `src/`
+
+| Arquivo | Responsabilidade Principal |
+| :--- | :--- |
+| [src/config.py](../../src/config.py) | Caminhos globais, mapeamento das 32 fontes Unicode embarcadas em `assets/fonts/` e dicionário de regras Anti-Lusitanismo (`PT_BR_REPLACEMENTS`). |
+| [src/classifier.py](../../src/classifier.py) | Classificador semântico (`SKIP`, `MATH_BLOCK`, `CODE_BLOCK`, `DIAGRAM_LABEL`, `PROSE`) e extrator de comentários de código (`extract_code_comment`). |
+| [src/pdf_extractor.py](../../src/pdf_extractor.py) | Orquestrador e fachada do pipeline de extração (`extract_pdf_project`), delegando normalização, geometria e enriquecimento aos submódulos coesos abaixo. |
+| [src/extractor_text_norm.py](../../src/extractor_text_norm.py) | Normalização de ligaduras Unicode/PUA, proteção automática de tokens técnicos (`<c>`) e construção de HTML inline (`_build_rich_prose_payload`) e comentários de código. |
+| [src/extractor_geometry.py](../../src/extractor_geometry.py) / [src/extractor_line_merge.py](../../src/extractor_line_merge.py) / [src/extractor_tables.py](../../src/extractor_tables.py) | Análise geométrica de páginas: detecção de tabelas (incluindo *booktabs*, `colspan` e corte por linhas horizontais), diagramas/bullets vetoriais, fusão colinear (`_merge_collinear_lines`), segmentação de parágrafos/TOC e ordenação de 2 colunas (`sort_page_blocks_column_aware`). |
+| [src/extractor_enrichment.py](../../src/extractor_enrichment.py) | Extração de glossário de domínio (`_extract_candidate_terms`), contexto estrutural, costura semântica entre páginas/colunas e particionamento em lotes com `batch_context`. |
+| [src/visual_diff_auditor.py](../../src/visual_diff_auditor.py) | Auditor visual pixel-diff 100% offline em todas as páginas (`run_full_book_visual_diff_audit`) para detectar figuras intocadas e colisões com traços vetoriais. |
+| [src/pdf_typesetter.py](../../src/pdf_typesetter.py) / [src/typesetter_geometry.py](../../src/typesetter_geometry.py) / [src/typesetter_special.py](../../src/typesetter_special.py) | Cálculo de retângulo-alvo com barreiras vetoriais e filetes horizontais (`extract_page_vector_obstacles`, `compute_smart_target_rect`), preparo de HTML inline, equalização de caixas irmãs (`equalize_sibling_box_scales`), renderizadores especiais (TOC, arco circular, rotacionado), Auto-Fit em 3 níveis (`typeset_block_on_page`) e simulador multi-core `spawn` via `measure_htmlbox_fit`. |
+| [src/pdf_builder.py](../../src/pdf_builder.py) / [src/pdf_postprocess.py](../../src/pdf_postprocess.py) | Redaction cirúrgica consciente da cor de fundo (`resolve_background_fill_rgb`), substituição de imagens `xref`, metadados PT-BR, reancoragem de links, `/PageLabels`, links internos clicáveis, temas de leitura e edição bilíngue lado a lado. |
+| [src/math_protector.py](../../src/math_protector.py) | Proteção cirúrgica de clusters matemáticos vetoriais inline (`∑`/`∫`/`∏`/`√`, símbolos de fontes matemáticas e frações empilhadas, excluindo grades de tabela), decodificação Adobe Symbol, recuperação de surrogates UTF-16 truncados em `/ToUnicode` e auditoria de perda de símbolos matemáticos. |
+| [src/pt_hyphenator.py](../../src/pt_hyphenator.py) | Hifenizador silábico PT-BR com dicionário oficial LibreOffice (`pyphen`), exceções de prefixos fechados (`sub-li-nhar`, `ab-rup-to`) e fallback fonológico puro Python. |
+| [src/pt_spellchecker.py](../../src/pt_spellchecker.py) | Revisor ortográfico PT-BR 100% offline (`spylls` + Hunspell `pt_BR`) com cache de vocabulário e whitelist automática de código (`<c>`, `<m>`), termos presentes no `source_text` e `glossary.json`. |
+| [src/vector_math_detector.py](../../src/vector_math_detector.py) | Detecção de equações desenhadas em curvas vetoriais sem fonte (`detect_vector_outlined_equations_on_page`), sublinhados/tachados vetoriais e textos em arco circular $360^\circ$. |
+| [src/index_sorter.py](../../src/index_sorter.py) | Detector de páginas finais de Índice Remissivo (`detect_index_pages`) e reordenador alfabético A–Z em PT-BR adaptativo para layouts de 1 coluna (ex.: O'Reilly `612×792pt`) e 2 colunas. |
+| [src/image_pipeline.py](../../src/image_pipeline.py) / [src/image_ocr_rapid.py](../../src/image_ocr_rapid.py) / [src/image_structural_mask.py](../../src/image_structural_mask.py) / [src/image_region_merger.py](../../src/image_region_merger.py) / [src/image_inpaint.py](../../src/image_inpaint.py) / [src/image_text_fit.py](../../src/image_text_fit.py) / [src/image_editor.py](../../src/image_editor.py) | Pipeline modular de figuras rasterizadas: detector neural **RapidOCR** (ONNX CPU, incluindo eixos 90°) + resgate Tesseract `--psm 7`, classificador `ui_screenshot`/`chart_plot`/`architecture_diagram`, guarda de polaridade para banners escuros, escudo para barras gráficas e bolinhas coloridas de legenda, ancoragem `container_box`, inpainting bilinear + cura de tinta fantasma, normalização de Dingbats e renderização paralela (`ThreadPoolExecutor`). |
+| [src/image_auditor.py](../../src/image_auditor.py) | Portão determinístico `check-images` (`audit_project_images`) para inglês misturado, palavras duplicadas, números divergentes, `<span>`, `skip_region` suspeitos e inglês residual pós-renderização via RapidOCR (ou Tesseract paralelo com `OMP_THREAD_LIMIT=1`). |
+| [src/layout_doctor.py](../../src/layout_doctor.py) | Doutor estrutural pré-build (`doctor --preflight` / `--apply`) para autocura de alinhamentos, bullets fundidos, números no Sumário, caudas duplicadas e callouts híbridos. |
+| [src/layout_vision.py](../../src/layout_vision.py) | Detector visual opcional `DocLayout-YOLO DocStructBench` via ONNX Runtime CPU (~40 MB) para fórmulas isoladas, tabelas e figuras. |
+| [src/editorial_polisher.py](../../src/editorial_polisher.py) | Polidor editorial PT-BR (regras de fluência, calques e normalização tipográfica). |
+| [src/font_manager.py](../../src/font_manager.py) | Carregamento e resolução de fontes Unicode embarcadas (`Gelasio`, `Inter`, `Noto SemiCondensed`, `JetBrainsMono`, `RobotoCondensed`, `Liberation` e fallback matemático `DejaVuMathTeXGyre`) para PyMuPDF e Pillow. |
+| [src/glossary_enforcer.py](../../src/glossary_enforcer.py) | Aplicação e auditoria do glossário técnico canônico por livro. |
+| [src/publisher_profiles.py](../../src/publisher_profiles.py) | Detecção e carregamento dos 9 perfis declarativos de editoras em `profiles/` (Manning, O'Reilly, Apress, Packt, PragProg, No Starch, Wiley, Springer, Academic). |
+| [src/tm_store.py](../../src/tm_store.py) | Leitura, gravação e sincronização da Memória de Tradução global (`work/global_tm_cache.json`). |
+| [src/code_comment_translator.py](../../src/code_comment_translator.py) | Auditoria e higienização de comentários de código (`CODE_COMMENT`). |
+| [src/title_synchronizer.py](../../src/title_synchronizer.py) | Sincronização canônica de títulos entre `toc.json`, Sumário, aberturas de capítulo e cabeçalhos correntes. |
+| [src/terminology_harmonizer.py](../../src/terminology_harmonizer.py) | Auditoria e harmonização de consistência terminológica entre capítulos. |
+| [src/verifier.py](../../src/verifier.py) / [src/verifier_linguistics.py](../../src/verifier_linguistics.py) / [src/verifier_pdf_scans.py](../../src/verifier_pdf_scans.py) / [src/proof_sheet.py](../../src/proof_sheet.py) | Validadores linguísticos PT-BR/HTML/invariância, scanners de PDF compilado (glifos, margens, cabeçalhos/títulos, links), validação por lote (`verify_single_batch`) e portão bloqueante pós-build (`audit_project_quality`). |

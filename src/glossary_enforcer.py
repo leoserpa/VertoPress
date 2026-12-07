@@ -1,0 +1,396 @@
+"""Impositor de Glossário Técnico Editorial PT-BR e Sincronizador de Títulos Canônicos (TOC ↔ Corpo)."""
+import json
+import re
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+
+# Regras terminológicas padrão para livros de IA, Dados e Engenharia de Software no Brasil:
+# Chave (inglês lowercase) -> { "canonical_pt_br": ..., "forbidden_pt": [...] }
+DEFAULT_ENFORCED_TRANSLATIONS: Dict[str, Dict[str, Any]] = {
+    "ground truth": {
+        "canonical_pt_br": "gabarito",
+        "allowed_pt_br": ["gabarito", "ground truth", "dados de referência", "verdade de referência"],
+        "forbidden_pt": {
+            "verdade terrestre": "gabarito",
+            "verdade absoluta do solo": "gabarito",
+            "verdade fundamental": "gabarito",
+        },
+    },
+    "knowledge base": {
+        "canonical_pt_br": "base de conhecimento",
+        "allowed_pt_br": ["base de conhecimento", "bases de conhecimento", "base de conhec."],
+        "forbidden_pt": {
+            "base de saber": "base de conhecimento",
+            "banco de saberes": "base de conhecimento",
+            "base de sabedoria": "base de conhecimento",
+        },
+    },
+    "database": {
+        "canonical_pt_br": "banco de dados",
+        "allowed_pt_br": ["banco de dados", "bancos de dados", "banco vetorial", "bancos vetoriais"],
+        "forbidden_pt": {
+            "base de dados": "banco de dados",
+            "bases de dados": "bancos de dados",
+        },
+    },
+    "vector database": {
+        "canonical_pt_br": "banco de dados vetorial",
+        "allowed_pt_br": ["banco de dados vetorial", "bancos de dados vetoriais", "banco vetorial", "bancos vetoriais"],
+        "forbidden_pt": {
+            "base de dados vetorial": "banco de dados vetorial",
+            "bases de dados vetoriais": "bancos de dados vetoriais",
+        },
+    },
+    "cutoff": {
+        "canonical_pt_br": "corte",
+        "allowed_pt_br": ["corte", "data de corte", "ponto de corte", "limite"],
+        "forbidden_pt": {
+            "data de corte do saber": "data de corte de conhecimento",
+        },
+    },
+    "cut-off": {
+        "canonical_pt_br": "corte",
+        "allowed_pt_br": ["corte", "data de corte", "ponto de corte", "limite"],
+        "forbidden_pt": {
+            "data de corte do saber": "data de corte de conhecimento",
+        },
+    },
+    "deployment": {
+        "canonical_pt_br": "implantação",
+        "allowed_pt_br": ["implantação", "implantações", "deploy", "publicação"],
+        "forbidden_pt": {
+            "desdobramento": "implantação",
+            "desdobramentos": "implantações",
+        },
+    },
+    "endpoint": {
+        "canonical_pt_br": "endpoint",
+        "allowed_pt_br": ["endpoint", "endpoints"],
+        "forbidden_pt": {
+            "ponto final": "endpoint",
+            "pontos finais": "endpoints",
+        },
+    },
+    "deprecated": {
+        "canonical_pt_br": "obsoleto",
+        "allowed_pt_br": ["obsoleto", "obsoleta", "obsoletos", "obsoletas", "descontinuado", "descontinuada"],
+        "forbidden_pt": {
+            "depreciado": "obsoleto",
+            "depreciada": "obsoleta",
+            "depreciados": "obsoletos",
+            "depreciadas": "obsoletas",
+        },
+    },
+    "overhead": {
+        "canonical_pt_br": "sobrecarga",
+        "allowed_pt_br": ["sobrecarga", "overhead", "custo adicional"],
+        "forbidden_pt": {
+            "despesa geral": "sobrecarga",
+            "custo suspenso": "sobrecarga",
+        },
+    },
+    "throughput": {
+        "canonical_pt_br": "vazão",
+        "allowed_pt_br": ["vazão", "throughput", "taxa de transferência"],
+        "forbidden_pt": {
+            "passagem de dados": "vazão",
+        },
+    },
+    "rollback": {
+        "canonical_pt_br": "reversão",
+        "allowed_pt_br": ["reversão", "rollback"],
+        "forbidden_pt": {
+            "rolagem para trás": "reversão",
+        },
+    },
+    "boilerplate": {
+        "canonical_pt_br": "código padrão",
+        "allowed_pt_br": ["código padrão", "boilerplate", "código repetitivo"],
+        "forbidden_pt": {
+            "chapa de caldeira": "código padrão",
+        },
+    },
+    "comprehensive": {
+        "canonical_pt_br": "abrangente",
+        "allowed_pt_br": ["abrangente", "abrangentes", "completo", "completa", "amplo", "ampla"],
+        "forbidden_pt": {
+            "compreensivo": "abrangente",
+            "compreensiva": "abrangente",
+            "compreensivos": "abrangentes",
+            "compreensivas": "abrangentes",
+        },
+    },
+    "library": {
+        "canonical_pt_br": "biblioteca",
+        "allowed_pt_br": ["biblioteca", "bibliotecas"],
+        "forbidden_pt": {
+            "livraria": "biblioteca",
+            "livrarias": "bibliotecas",
+        },
+    },
+}
+
+# Termos técnicos que a literatura brasileira consagrada (Novatec / O'Reilly Brasil / Bookman) mantém em inglês
+DEFAULT_KEEP_IN_ENGLISH: List[str] = [
+    "cache",
+    "chunk",
+    "chunks",
+    "chunking",
+    "embedding",
+    "embeddings",
+    "endpoint",
+    "endpoints",
+    "fine-tuning",
+    "lakehouse",
+    "pipeline",
+    "pipelines",
+    "prompt",
+    "prompts",
+    "serverless",
+    "token",
+    "tokens",
+    "framework",
+    "frameworks",
+    "dropout",
+    "backpropagation",
+    "overfitting",
+    "underfitting",
+]
+
+
+def extract_recurring_structural_labels(
+    blocks: List[Dict[str, Any]],
+    min_count: int = 3,
+    max_labels: int = 30,
+) -> List[Dict[str, Any]]:
+    """
+    Identifica rótulos curtos e recorrentes do livro (ex.: 'TRY IT NOW', 'Key Takeaway:', 'How to Handle It')
+    que aparecem `>= min_count` vezes em blocos curtos, para pré-alinhar a tradução canônica entre subagentes paralelos.
+    """
+    counts: Dict[str, int] = {}
+    for b in blocks or []:
+        if b.get("type") in ("CODE", "CODE_COMMENT", "MATH_BLOCK"):
+            continue
+        raw_src = str(b.get("source_text") or "").strip()
+        if not raw_src or "<c " in raw_src or "<m " in raw_src:
+            continue
+        plain = re.sub(r"<[^>]+>", "", raw_src).strip()
+        plain = " ".join(plain.split())
+        if not (3 <= len(plain) <= 55):
+            continue
+        if sum(1 for ch in plain if ch.isalpha()) < 3:
+            continue
+        if re.match(r"^(?:figure|fig\.|table|listing|chapter|part)\s+\d+", plain, re.IGNORECASE):
+            continue
+        counts[plain] = counts.get(plain, 0) + 1
+    ranked = sorted(
+        ((txt, cnt) for txt, cnt in counts.items() if cnt >= min_count),
+        key=lambda kv: (-kv[1], kv[0].lower()),
+    )[:max_labels]
+    return [{"source_label": txt, "occurrences": cnt, "canonical_pt_br": None} for txt, cnt in ranked]
+
+
+def build_or_load_glossary(
+    project_dir: Path,
+    candidate_terms: Optional[List[Dict[str, Any]]] = None,
+    toc_items: Optional[List[Dict[str, Any]]] = None,
+    all_blocks: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Cria ou atualiza `work/<book_id>/glossary.json` enriquecendo-o com:
+    - Regras terminológicas estruturadas (`enforced_translations` e `keep_in_english`).
+    - Mapa canônico de títulos do Sumário (`canonical_toc_titles`: title_en -> title_pt_br).
+    - Candidatos extraídos por frequência no livro (`candidate_book_terms`).
+    """
+    glossary_path = project_dir / "glossary.json"
+    glossary: Dict[str, Any] = {}
+    if glossary_path.exists():
+        try:
+            glossary = json.loads(glossary_path.read_text(encoding="utf-8"))
+        except Exception:
+            glossary = {}
+
+    glossary.setdefault("locale", "pt-BR")
+    glossary.setdefault(
+        "editorial_standard",
+        "Português do Brasil (Padrão Editorial Técnico: Novatec / Bookman / Alta Books). Proibido uso de vocabulário ou sintaxe de Portugal (PT-PT).",
+    )
+    glossary.setdefault(
+        "mandatory_pt_br_terms",
+        {
+            "file": "arquivo",
+            "user": "usuário",
+            "screen / display": "tela",
+            "database": "banco de dados",
+            "directory / folder": "diretório / pasta",
+            "console / terminal": "console / terminal",
+            "register / log": "registrar",
+            "planning": "planejamento",
+            "optimization": "otimização",
+            "implementation": "implementação",
+            "array": "array / vetor",
+            "thread": "thread",
+            "framework": "framework",
+            "pipeline": "pipeline",
+        },
+    )
+
+    enforced = glossary.get("enforced_translations") or {}
+    for k, v in DEFAULT_ENFORCED_TRANSLATIONS.items():
+        if k not in enforced:
+            enforced[k] = v
+    glossary["enforced_translations"] = enforced
+
+    keep_en = set(glossary.get("keep_in_english") or [])
+    keep_en.update(DEFAULT_KEEP_IN_ENGLISH)
+    glossary["keep_in_english"] = sorted(keep_en)
+
+    if candidate_terms is not None and "candidate_book_terms" not in glossary:
+        glossary["candidate_book_terms"] = candidate_terms
+
+    if all_blocks is not None and "recurring_structural_labels" not in glossary:
+        recurring = extract_recurring_structural_labels(all_blocks)
+        if recurring:
+            glossary["recurring_structural_labels"] = recurring
+
+    # Sincroniza títulos canônicos do TOC (title_en -> title_pt_br)
+    if toc_items is None:
+        toc_path = project_dir / "toc.json"
+        if toc_path.exists():
+            try:
+                toc_items = json.loads(toc_path.read_text(encoding="utf-8"))
+            except Exception:
+                toc_items = []
+
+    canonical_titles: Dict[str, str] = glossary.get("canonical_toc_titles") or {}
+    for item in toc_items or []:
+        t_en = (item.get("title_en") or "").strip()
+        t_pt = (item.get("title_pt_br") or "").strip()
+        if t_en and t_pt:
+            canonical_titles[t_en] = t_pt
+            # Também registra a versão sem prefixo numérico ("1.2 Foo" -> "Foo")
+            clean_en = re.sub(r"^(?:chapter\s+\d+|part\s+\d+|\d+(?:\.\d+)*)\s*[:.\-–—]?\s*", "", t_en, flags=re.I).strip()
+            clean_pt = re.sub(r"^(?:capítulo\s+\d+|parte\s+\d+|\d+(?:\.\d+)*)\s*[:.\-–—]?\s*", "", t_pt, flags=re.I).strip()
+            if len(clean_en) >= 8 and len(clean_pt) >= 8:
+                canonical_titles[clean_en] = clean_pt
+    glossary["canonical_toc_titles"] = canonical_titles
+
+    glossary_path.write_text(json.dumps(glossary, indent=2, ensure_ascii=False), encoding="utf-8")
+    return glossary
+
+
+def _match_case_replacement(orig: str, repl: str) -> str:
+    if orig.isupper():
+        return repl.upper()
+    if orig and orig[0].isupper():
+        return repl[0].upper() + repl[1:]
+    return repl
+
+
+_PROTECTED_CODE_MATH_RE = re.compile(
+    r"<(?:c|m|code)\b[^>]*>.*?</(?:c|m|code)>",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _source_mentions_term(source_text: str, term_en: str) -> bool:
+    """Verifica se `source_text` contém `term_en` (aceitando plural simples `-s`/`-es` ou flexão `-ed`/`-ing`)."""
+    if not source_text or not term_en:
+        return True
+    clean_src = _PROTECTED_CODE_MATH_RE.sub(" ", source_text)
+    pat = re.compile(rf"\b{re.escape(term_en)}(?:s|es)?\b", re.IGNORECASE)
+    return bool(pat.search(clean_src))
+
+
+def enforce_glossary_on_block(
+    source_text: str,
+    translated_text: str,
+    glossary: Dict[str, Any],
+    auto_fix: bool = True,
+) -> Tuple[str, List[str]]:
+    """
+    Verifica e corrige violações de glossário em um bloco traduzido:
+    1. Substitui traduções proibidas/literais somente em segmentos de prosa (preservando `<c>`, `<code>`, `<m>`)
+       e condicionado à presença do termo inglês correspondente em `source_text`.
+    """
+    if not translated_text:
+        return ("", [])
+
+    saved_spans: List[str] = []
+
+    def _hold(m: re.Match) -> str:
+        idx = len(saved_spans)
+        saved_spans.append(m.group(0))
+        return f"\x00GPROT{idx}\x00"
+
+    fixed = _PROTECTED_CODE_MATH_RE.sub(_hold, translated_text)
+    issues: List[str] = []
+    enforced_map: Dict[str, Dict[str, Any]] = glossary.get("enforced_translations") or DEFAULT_ENFORCED_TRANSLATIONS
+
+    for term_en, rule in enforced_map.items():
+        if source_text and not _source_mentions_term(source_text, term_en):
+            continue
+        forbidden_dict: Dict[str, str] = rule.get("forbidden_pt") or {}
+        for bad_pt, good_pt in forbidden_dict.items():
+            pat = re.compile(rf"\b{re.escape(bad_pt)}\b", re.IGNORECASE)
+            if pat.search(fixed):
+                issues.append(
+                    f"Violação de glossário para '{term_en}': termo não-padrão '{bad_pt}' -> usar '{good_pt}'"
+                )
+                if auto_fix:
+                    fixed = pat.sub(lambda m, g=good_pt: _match_case_replacement(m.group(0), g), fixed)
+
+    for idx, orig in enumerate(saved_spans):
+        fixed = fixed.replace(f"\x00GPROT{idx}\x00", orig)
+
+    return (fixed, issues)
+
+
+def inject_batch_glossary_hints(book_id: str, work_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """
+    Filtra `glossary.json` por lote e grava `batch_glossary_hints` em cada `batches/batch_*.json`
+    contendo apenas os termos em inglês que realmente ocorrem nos `source_text` daquele lote.
+    Reduz ruído de contexto e garante consistência terminológica entre subagentes paralelos.
+    """
+    from .config import WORK_DIR
+
+    base_dir = Path(work_dir) if work_dir is not None else WORK_DIR
+    project_dir = base_dir / book_id
+    batches_dir = project_dir / "batches"
+    if not batches_dir.exists():
+        return {"book_id": book_id, "batches_updated": 0, "total_hints": 0}
+
+    glossary = build_or_load_glossary(project_dir)
+    enforced_map: Dict[str, Dict[str, Any]] = glossary.get("enforced_translations") or DEFAULT_ENFORCED_TRANSLATIONS
+    term_map: Dict[str, str] = {}
+    for term_en, rule in enforced_map.items():
+        canon = str(rule.get("canonical_pt_br") or "").strip()
+        if term_en and canon:
+            term_map[term_en] = canon
+    for term_en, canon in (glossary.get("terms") or {}).items():
+        if isinstance(canon, str) and canon.strip():
+            term_map[str(term_en)] = canon.strip()
+
+    batches_updated = 0
+    total_hints = 0
+    for bf in sorted(batches_dir.glob("batch_*.json")):
+        bdata = json.loads(bf.read_text(encoding="utf-8"))
+        combined_src = "\n".join(str(blk.get("source_text") or "") for blk in bdata.get("blocks", []))
+        hints: Dict[str, str] = {}
+        for term_en, canon in sorted(term_map.items()):
+            if _source_mentions_term(combined_src, term_en):
+                hints[term_en] = canon
+        if bdata.get("batch_glossary_hints") != hints:
+            bdata["batch_glossary_hints"] = hints
+            bf.write_text(json.dumps(bdata, indent=2, ensure_ascii=False), encoding="utf-8")
+            batches_updated += 1
+        total_hints += len(hints)
+
+    return {
+        "book_id": book_id,
+        "batches_updated": batches_updated,
+        "total_hints": total_hints,
+        "glossary_terms_available": len(term_map),
+    }
+

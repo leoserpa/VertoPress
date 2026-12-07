@@ -1,0 +1,24 @@
+{
+  "profile_id": "manning",
+  "publisher_name": "Manning Publications",
+  "detection_keywords": ["manning", "shelter island", "bodegasans", "newbaskerville", "franklingothic"],
+  "typography": {
+    "body_serif_family": "Gelasio",
+    "heading_sans_family": "LiberationSans",
+    "code_mono_family": "JetBrainsMono",
+    "cover_display_condensed": true,
+    "cover_condense_ratio": 0.72
+  },
+  "palette": {
+    "index_letter_header_color": "#476b85",
+    "toc_dingbat_square_color": "#d2b581",
+    "diagram_accent_color": "#f16a4b",
+    "annotation_blue_color": "#0a509c"
+  },
+  "layout_rules": {
+    "index_columns": 2,
+    "balance_last_index_page": true,
+    "preserve_callout_badges": true,
+    "strict_vertical_neighbor_clamping": true
+  }
+}

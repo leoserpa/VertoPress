@@ -1,0 +1,31 @@
+{
+  "profile_id": "wiley",
+  "publisher_name": "John Wiley & Sons / Sybex / Wrox",
+  "detection_keywords": [
+    "john wiley",
+    "wiley & sons",
+    "wiley.com",
+    "sybex",
+    "wrox",
+    "wiley publishing"
+  ],
+  "typography": {
+    "body_serif_family": "Gelasio",
+    "heading_sans_family": "LiberationSans",
+    "code_mono_family": "JetBrainsMono",
+    "cover_display_condensed": false,
+    "cover_condense_ratio": 1.0
+  },
+  "palette": {
+    "index_letter_header_color": "#000000",
+    "toc_dingbat_square_color": "#005a9c",
+    "diagram_accent_color": "#005a9c",
+    "annotation_blue_color": "#005a9c"
+  },
+  "layout_rules": {
+    "index_columns": 2,
+    "balance_last_index_page": true,
+    "preserve_callout_badges": true,
+    "strict_vertical_neighbor_clamping": true
+  }
+}

@@ -1,0 +1,691 @@
+"""Validadores linguísticos e estruturais de texto PT-BR (anti-lusitanismo, HTML, invariância numérica/negação, referências e auto-enxugamento)."""
+import re
+from typing import Any, Dict, List, Optional, Tuple
+
+from .config import PT_PT_FORBIDDEN_REGEX, PT_PT_FORBIDDEN_WORDS
+
+
+_PROTECTED_INLINE_RE = re.compile(r"<(?:c|m|code)\b[^>]*>.*?</(?:c|m|code)>", re.IGNORECASE | re.DOTALL)
+
+
+def _mask_protected_spans(text: str) -> Tuple[str, List[str]]:
+    saved: List[str] = []
+
+    def _hold(m: re.Match) -> str:
+        idx = len(saved)
+        saved.append(m.group(0))
+        return f"\x00PROT{idx}\x00"
+
+    return (_PROTECTED_INLINE_RE.sub(_hold, text), saved)
+
+
+def _unmask_protected_spans(text: str, saved: List[str]) -> str:
+    for idx, orig in enumerate(saved):
+        text = text.replace(f"\x00PROT{idx}\x00", orig)
+    return text
+
+
+def check_and_fix_pt_br_text(text: str, auto_fix: bool = True) -> Tuple[str, List[str]]:
+    """
+    Analisa uma string traduzida contra vocabulário e construções gramaticais de Portugal (PT-PT),
+    preservando intactos os blocos protegidos `<c>`, `<m>` e `<code>`.
+    Se auto_fix=True, corrige automaticamente os termos diretos para Português do Brasil (PT-BR).
+    """
+    if not text:
+        return ("", [])
+
+    issues: List[str] = []
+    masked, saved_spans = _mask_protected_spans(text)
+    fixed = masked
+
+    for pt_word, br_word in PT_PT_FORBIDDEN_WORDS.items():
+        if not br_word:
+            continue
+        pattern = re.compile(rf"\b{re.escape(pt_word)}\b", re.IGNORECASE)
+        if pattern.search(fixed):
+            clean_replacement = br_word.split("/")[0].split("(")[0].strip()
+            issues.append(f"Termo PT-PT detectado: '{pt_word}' -> substituir por PT-BR '{br_word}'")
+            if auto_fix and pt_word != "rato":
+                def _match_case(m: re.Match, repl: str = clean_replacement) -> str:
+                    orig = m.group(0)
+                    if orig.isupper():
+                        return repl.upper()
+                    if orig[0].isupper():
+                        return repl.capitalize()
+                    return repl
+                fixed = pattern.sub(_match_case, fixed)
+
+    for rx_str, msg in PT_PT_FORBIDDEN_REGEX:
+        rx = re.compile(rx_str, re.IGNORECASE)
+        if rx.search(fixed):
+            issues.append(f"Construção sintática PT-PT detectada: {msg}")
+
+    return (_unmask_protected_spans(fixed, saved_spans), issues)
+
+
+_ALLOWED_PAIRED_TAGS = ("b", "i", "u", "s", "del", "sup", "sub", "code", "span")
+_TAG_TOKEN_RE = re.compile(r"<(/?)(b|i|u|s|del|sup|sub|code|span)(?:\s+[^>]*)?>", re.IGNORECASE)
+
+
+def check_and_fix_html_tag_balance(text: str, auto_fix: bool = True) -> Tuple[str, List[str]]:
+    """
+    Verifica se todas as tags HTML inline de formatação (<b>, <i>, <u>, <sup>, <sub>, <code>, <span>)
+    estão perfeitamente balanceadas. Se auto_fix=True, fecha tags abertas e remove fechamentos órfãos.
+    """
+    if not text or "<" not in text:
+        return (text or "", [])
+
+    issues: List[str] = []
+    stack: List[str] = []
+    out_parts: List[str] = []
+    last_idx = 0
+
+    for m in _TAG_TOKEN_RE.finditer(text):
+        out_parts.append(text[last_idx:m.start()])
+        last_idx = m.end()
+        is_close = (m.group(1) == "/")
+        tname = m.group(2).lower()
+        full_tag = m.group(0)
+
+        if not is_close:
+            stack.append(tname)
+            out_parts.append(full_tag)
+        else:
+            if stack and stack[-1] == tname:
+                stack.pop()
+                out_parts.append(full_tag)
+            elif tname in stack:
+                # Fecha tags intermediárias desalinhadas antes de fechar tname
+                issues.append(f"Tag </{tname}> desalinhada com <{stack[-1]}>")
+                if auto_fix:
+                    while stack and stack[-1] != tname:
+                        top = stack.pop()
+                        out_parts.append(f"</{top}>")
+                    if stack and stack[-1] == tname:
+                        stack.pop()
+                        out_parts.append(f"</{tname}>")
+                else:
+                    out_parts.append(full_tag)
+            else:
+                issues.append(f"Tag de fechamento órfã </{tname}> removida")
+                if not auto_fix:
+                    out_parts.append(full_tag)
+
+    out_parts.append(text[last_idx:])
+    if stack:
+        for unclosed in reversed(stack):
+            issues.append(f"Tag <{unclosed}> não fechada no fim do bloco")
+            if auto_fix:
+                out_parts.append(f"</{unclosed}>")
+
+    final_str = "".join(out_parts) if auto_fix else text
+    # Regra 2.2 AGENTS.md: <span style="...color:..."> deve ser sempre a tag mais interna dentro de <b>/<i>/<u>/<s>
+    _outer_span_rx = re.compile(
+        r'(<span\s+style="[^"]*color:[^"]*">)\s*(<(?:b|i|u|s)>)(.*?)(</(?:b|i|u|s)>)\s*(</span>)',
+        re.IGNORECASE | re.DOTALL,
+    )
+    if _outer_span_rx.search(final_str):
+        issues.append("Tag <span style=\"color:...\"> externa a <b>/<i>/<u>/<s> reordenada para a posição mais interna")
+        if auto_fix:
+            for _ in range(2):
+                final_str = _outer_span_rx.sub(r"\2\1\3\5\4", final_str)
+
+    return (final_str, issues)
+
+
+_NUM_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_/#])(\d{1,3}(?:[.,]\d{3})+|\d+(?:[.,]\d+)?)(?![A-Za-z0-9_])")
+_NUMBER_WORDS_PT = {
+    "1": ("um", "uma", "primeiro", "primeira"),
+    "2": ("dois", "duas", "segundo", "segunda", "ambos", "ambas"),
+    "3": ("três", "terceiro", "terceira"),
+    "4": ("quatro", "quarto", "quarta"),
+    "5": ("cinco", "quinto", "quinta"),
+    "6": ("seis", "sexto", "sexta"),
+    "7": ("sete", "sétimo", "sétima"),
+    "8": ("oito", "oitavo", "oitava"),
+    "9": ("nove", "nono", "nona"),
+    "10": ("dez", "décimo", "décima"),
+}
+
+
+def _normalize_numeric_token(tok: str) -> str:
+    """
+    Normaliza números entre formato EN ('1,250,307', '3.14') e PT-BR ('1.250.307', '3,14')
+    preservando separadores decimais ('3.14' e '3,14' -> '3.14') para detectar corrupção como '3.14' -> '314'.
+    """
+    t = tok.strip()
+    # Separador de milhar explícito (ex: 1,250,307 ou 1.250.307 ou 1,250.50 ou 1.250,50)
+    if re.fullmatch(r"\d{1,3}(?:,\d{3})+", t) or re.fullmatch(r"\d{1,3}(?:\.\d{3})+", t):
+        return re.sub(r"[.,]", "", t)
+    if "," in t and "." in t:
+        # O último separador é o decimal; o anterior é milhar
+        if t.rfind(",") > t.rfind("."):
+            return t.replace(".", "").replace(",", ".")
+        return t.replace(",", "")
+    if "," in t:
+        return t.replace(",", ".")
+    return t
+
+
+def check_numeric_invariance(source_text: str, translated_text: str) -> List[str]:
+    """
+    Verifica se todos os números relevantes do texto original em inglês (anos, porcentagens, métricas, contagens)
+    estão preservados no texto traduzido em PT-BR (aceitando localização '1,250,307' -> '1.250.307'
+    e numerais por extenso de 1 a 10).
+    """
+    if not source_text or not translated_text:
+        return []
+
+    # Remove tags HTML (<span style="color:#123456">, <c id="c1">...</c>, <m id="m1">...</m>) antes de extrair números
+    clean_src = re.sub(r"<[cm]\s+id=[^>]*>.*?</[cm]>", " ", source_text, flags=re.DOTALL)
+    clean_src = re.sub(r"<[^>]+>", " ", clean_src)
+    clean_trn = re.sub(r"<[cm]\s+id=[^>]*>.*?</[cm]>", " ", translated_text, flags=re.DOTALL)
+    clean_trn = re.sub(r"<[^>]+>", " ", clean_trn)
+
+    src_nums = _NUM_TOKEN_RE.findall(clean_src)
+    if not src_nums:
+        return []
+
+    trn_nums_norm = {_normalize_numeric_token(x) for x in _NUM_TOKEN_RE.findall(clean_trn)}
+    trn_lower = clean_trn.lower()
+    missing: List[str] = []
+
+    for s_num in src_nums:
+        norm = _normalize_numeric_token(s_num)
+        if not norm:
+            continue
+        if norm in trn_nums_norm or s_num in clean_trn:
+            continue
+        # Verifica se número de 1 a 10 foi escrito por extenso
+        if norm in _NUMBER_WORDS_PT and any(re.search(rf"\b{w}\b", trn_lower) for w in _NUMBER_WORDS_PT[norm]):
+            continue
+        missing.append(s_num)
+
+    if missing:
+        return [f"Números do original ausentes na tradução: {missing}"]
+    return []
+
+
+_EN_NEGATION_RE = re.compile(r"\b(?:not|never|cannot|can't|don't|doesn't|didn't|won't|shouldn't|mustn't|without|no|none|neither)\b", re.IGNORECASE)
+_PT_NEGATION_RE = re.compile(
+    r"\b(?:não|nunca|jamais|sem|nenhum|nenhuma|nem|nada|ninguém|inexistente|ausente|ausentes|livre\s+de|impossível|incapaz|evitar|evite|impede|impedir|proibido|falta|faltar)\b",
+    re.IGNORECASE,
+)
+
+
+def check_negation_invariance(source_text: str, translated_text: str) -> List[str]:
+    """
+    Para blocos curtos e críticos (<= 35 palavras, como regras de diagrama, avisos WARNING e células de tabela),
+    alerta se o original possui negação explícita ('not', 'never', 'without', 'cannot') e a tradução perdeu a negação.
+    """
+    if not source_text or not translated_text:
+        return []
+    clean_src = re.sub(r"<[^>]+>", " ", source_text).strip()
+    clean_trn = re.sub(r"<[^>]+>", " ", translated_text).strip()
+    src_words = clean_src.split()
+    if len(src_words) < 3 or len(src_words) > 35:
+        return []
+
+    en_negs = _EN_NEGATION_RE.findall(clean_src)
+    if not en_negs:
+        return []
+    # Ignora casos como "not only ... but also" ("não apenas" ou "além de")
+    if re.search(r"\bnot\s+only\b", clean_src, re.IGNORECASE):
+        return []
+
+    if not _PT_NEGATION_RE.search(clean_trn):
+        return [
+            f"Possível perda de negação: original contém {sorted(set(w.lower() for w in en_negs))}, mas a tradução não contém marcador de negação em PT-BR."
+        ]
+    return []
+
+
+_EN_XREF_RE = re.compile(
+    r"\b(figure|fig\.?|table|section|sec\.?|listing|chapter|chap\.?)\s+(\d+(?:\.\d+)*[a-z]?)\b",
+    re.IGNORECASE,
+)
+_XREF_PT_EXPECT: Dict[str, Tuple[str, ...]] = {
+    "figure": ("figura", "fig"),
+    "fig": ("figura", "fig"),
+    "table": ("tabela", "tab", "quadro"),
+    "section": ("seção", "secao", "sec"),
+    "sec": ("seção", "secao", "sec"),
+    "listing": ("listagem", "código", "codigo"),
+    "chapter": ("capítulo", "capitulo", "cap"),
+    "chap": ("capítulo", "capitulo", "cap"),
+}
+
+
+_UNTRANSLATED_STRUCT_XREF_RE = re.compile(
+    r"\b(figure|table|chapter|section|appendix|listing)\s+(\d+(?:\.\d+)*|[A-Z]\b)",
+    re.IGNORECASE,
+)
+_STRUCT_NOUN_PT_MAP = {
+    "figure": "figura",
+    "table": "tabela",
+    "chapter": "capítulo",
+    "section": "seção",
+    "appendix": "apêndice",
+    "listing": "listagem",
+}
+_EN_FUNCTION_LEAK_RE = re.compile(
+    r"\b(the|and|with|from|that|this|which|however|between|instead|through|without|within|because|although|while|where|when|these|those)\b",
+    re.IGNORECASE,
+)
+
+
+def check_english_word_leaks_in_pt_br(
+    source_text: str,
+    translated_text: str,
+    auto_fix: bool = False,
+) -> Tuple[str, List[str]]:
+    """
+    Detector determinístico (custo zero de IA) de palavras inglesas vazadas no meio de frases em PT-BR:
+    1. Auto-corrige substantivos estruturais não traduzidos seguidos de número ('figure 6.17' -> 'figura 6.17',
+       'table 2.1' -> 'tabela 2.1', 'chapter 3' -> 'capítulo 3', 'section 4.2' -> 'seção 4.2') fora de código e citações.
+    2. Alerta caso 2+ stopwords funcionais exclusivas do inglês ('the', 'and', 'which', 'however', 'between', 'instead'...)
+       apareçam fora de tags <c>/<m>/<code>, URLs e títulos bibliográficos entre aspas.
+    """
+    if not translated_text or translated_text in ("[REMOVE_WATERMARK]", "[REDACT_ONLY]"):
+        return (translated_text or "", [])
+
+    issues: List[str] = []
+    cur = translated_text
+
+    # Divide preservando tags <c>, <m>, <code> e tags HTML
+    tag_split_rx = re.compile(r"(<c\b[^>]*>.*?</c>|<m\b[^>]*>.*?</m>|<code\b[^>]*>.*?</code>|<[^>]+>)", re.IGNORECASE | re.DOTALL)
+    parts = tag_split_rx.split(cur)
+    fixed_parts: List[str] = []
+
+    for part in parts:
+        if not part or part.startswith("<"):
+            fixed_parts.append(part)
+            continue
+        seg = part
+        if _UNTRANSLATED_STRUCT_XREF_RE.search(seg):
+            def _repl_struct(m: re.Match) -> str:
+                noun_en = m.group(1)
+                num_part = m.group(2)
+                pt_noun = _STRUCT_NOUN_PT_MAP.get(noun_en.lower(), noun_en)
+                if noun_en[0].isupper():
+                    pt_noun = pt_noun[0].upper() + pt_noun[1:]
+                return f"{pt_noun}\u00a0{num_part}"
+
+            new_seg = _UNTRANSLATED_STRUCT_XREF_RE.sub(_repl_struct, seg)
+            if new_seg != seg:
+                issues.append("Referência estrutural em inglês ('figure/table/chapter X') convertida para PT-BR")
+                if auto_fix:
+                    seg = new_seg
+        fixed_parts.append(seg)
+
+    if auto_fix:
+        cur = "".join(fixed_parts)
+
+    # Para checagem de stopwords inglesas, remove blocos de código, matemática, URLs e títulos de artigos entre aspas
+    stripped = re.sub(r"<[cm]\b[^>]*>.*?</[cm]>", " ", cur, flags=re.IGNORECASE | re.DOTALL)
+    stripped = re.sub(r"<code\b[^>]*>.*?</code>", " ", stripped, flags=re.IGNORECASE | re.DOTALL)
+    stripped = re.sub(r"<[^>]+>", " ", stripped)
+    stripped = re.sub(r"https?://\S+", " ", stripped)
+    stripped = re.sub(r"“[^”]+”|\"[^\"]+\"", " ", stripped)
+
+    leaked_words = [m.group(0).lower() for m in _EN_FUNCTION_LEAK_RE.finditer(stripped)]
+    if len(leaked_words) >= 2:
+        issues.append(f"Possível vazamento de palavras funcionais em inglês no meio da frase em PT-BR: {sorted(set(leaked_words))}")
+
+    return (cur, issues)
+
+def check_cross_reference_consistency(source_text: str, translated_text: str) -> List[str]:
+    """
+    Auditor de Consistência de Referências Cruzadas (Figura X.Y / Tabela X.Y / Seção X.Y / Listagem X.Y / Capítulo X):
+    Verifica se todas as referências numeradas no inglês foram preservadas com o número exato e o substantivo
+    correspondente em Português do Brasil.
+    """
+    if not source_text or not translated_text:
+        return []
+    clean_src = re.sub(r"<[^>]+>", " ", source_text)
+    clean_trn = re.sub(r"<[^>]+>", " ", translated_text).lower()
+    issues: List[str] = []
+    for m in _EN_XREF_RE.finditer(clean_src):
+        kind_raw = m.group(1).lower().rstrip(".")
+        num_str = m.group(2).lower()
+        pt_nouns = _XREF_PT_EXPECT.get(kind_raw, ())
+        if not pt_nouns:
+            continue
+        pattern = rf"\b(?:{'|'.join(pt_nouns)})\.?\s+{re.escape(num_str)}\b"
+        if not re.search(pattern, clean_trn):
+            issues.append(
+                f"Referência cruzada '{m.group(0)}' ausente ou divergente na tradução (esperado '{pt_nouns[0]} {num_str}')."
+            )
+    return issues
+
+
+def check_cross_page_stitch_continuity(
+    blocks: List[Dict[str, Any]],
+    auto_fix: bool = True,
+) -> List[Dict[str, Any]]:
+    """
+    Valida a continuidade sintática e lexical entre pares de blocos costurados na virada de página
+    (`cross_page_stitch`: `head_on_prev_page` no fim da página N -> `tail_on_next_page` no topo da página N+1):
+    - Detecta e remove automaticamente palavra repetida na fronteira entre a última palavra da página N
+      e a primeira palavra da página N+1 (ex: '...de dados' -> 'dados em produção...').
+    - Verifica se nenhuma das duas metades ficou vazia ou sem tradução.
+    """
+    by_id: Dict[str, Dict[str, Any]] = {b["id"]: b for b in blocks if b.get("id")}
+    warnings: List[Dict[str, Any]] = []
+
+    for b in blocks:
+        stitch = b.get("cross_page_stitch")
+        if not isinstance(stitch, dict) or stitch.get("role") not in (
+            "head_on_prev_page",
+            "sentence_start_on_prev_page",
+            "sentence_start_on_prev_column",
+        ):
+            continue
+        next_id = stitch.get("continues_to_block_id")
+        next_b = by_id.get(next_id or "")
+        if not next_b:
+            continue
+
+        t1 = (b.get("translated_text") or "").strip()
+        t2 = (next_b.get("translated_text") or "").strip()
+        if not t1 or not t2:
+            warnings.append({
+                "head_id": b["id"],
+                "tail_id": next_b["id"],
+                "issue": "Uma das metades da frase dividida entre páginas está sem tradução.",
+            })
+            continue
+
+        w1_list = re.sub(r"<[^>]+>", "", t1).split()
+        w2_list = re.sub(r"<[^>]+>", "", t2).split()
+        if w1_list and w2_list:
+            last_w = w1_list[-1].strip(".,;:!?\"'“”()").lower()
+            first_w = w2_list[0].strip(".,;:!?\"'“”()").lower()
+            if len(last_w) >= 3 and last_w == first_w:
+                if auto_fix:
+                    # Remove a palavra duplicada do início da página seguinte
+                    next_b["translated_text"] = re.sub(
+                        rf"^\s*{re.escape(w2_list[0])}\s+",
+                        "",
+                        t2,
+                        count=1,
+                    )
+                warnings.append({
+                    "head_id": b["id"],
+                    "tail_id": next_b["id"],
+                    "duplicate_boundary_word": last_w,
+                    "auto_fixed": auto_fix,
+                    "issue": f"Palavra repetida '{last_w}' na virada entre {b['id']} e {next_b['id']}.",
+                })
+
+    return warnings
+
+
+_TIGHTEN_RULES: List[Tuple[re.Pattern, str, str]] = [
+    (re.compile(r"\bpor meio de\b", re.IGNORECASE), "via", "por meio de -> via"),
+    (re.compile(r"\bpor meio do\b", re.IGNORECASE), "pelo", "por meio do -> pelo"),
+    (re.compile(r"\bpor meio da\b", re.IGNORECASE), "pela", "por meio da -> pela"),
+    (re.compile(r"\bcom o objetivo de\b", re.IGNORECASE), "para", "com o objetivo de -> para"),
+    (re.compile(r"\ba fim de\b", re.IGNORECASE), "para", "a fim de -> para"),
+    (re.compile(r"\bno sentido de\b", re.IGNORECASE), "para", "no sentido de -> para"),
+    (re.compile(r"\bComponente de armazenamento:\s*", re.IGNORECASE), "Armazenamento: ", "Componente de armazenamento -> Armazenamento"),
+    (re.compile(r"\bcomponentes de interação para\b", re.IGNORECASE), "interação para", "componentes de interação para -> interação para"),
+    (re.compile(r"\bpara a continuidade contextual\b", re.IGNORECASE), "p/ continuidade contextual", "para a -> p/"),
+    (re.compile(r"\bbase de conhecimento\b", re.IGNORECASE), "base de conhec.", "base de conhecimento -> base de conhec."),
+]
+
+
+def auto_tighten_over_compressed_text(
+    text: str,
+    max_chars: Optional[int] = None,
+) -> Tuple[str, List[str]]:
+    """
+    Auto-Compactador Linguístico Guiado pelo Simulador (Typesetting-Guided Tightener):
+    Quando um bloco traduzido excede o orçamento de caracteres (`max_chars`) e cai no Tier 3 (<85% da fonte),
+    aplica substituições editoriais concisas e determinísticas apenas em prosa (fora de `<c>`, `<m>` e `<code>`).
+    """
+    if not text:
+        return text, []
+    curr, saved_spans = _mask_protected_spans(text)
+    applied: List[str] = []
+    for pat, repl, desc in _TIGHTEN_RULES:
+        unmasked_now = _unmask_protected_spans(curr, saved_spans)
+        plain_len = len(re.sub(r"<[^>]+>", "", unmasked_now).strip())
+        if max_chars is not None and plain_len <= max_chars:
+            break
+        new_curr = pat.sub(repl, curr)
+        if new_curr != curr:
+            curr = new_curr
+            applied.append(desc)
+    return _unmask_protected_spans(curr, saved_spans), applied
+
+
+_UI_ACTION_CONTEXT_RE = re.compile(
+    r"\b(botão|botões|menu|aba|abas|opção|opções|clicar|clique|selecionar|selecione|campo|painel|figura|tela)\b",
+    re.IGNORECASE,
+)
+_EMPHASIZED_UI_LABEL_RE = re.compile(
+    r"<b>([^<>]{2,40})</b>|“([^”<>]{2,40})”|\"([^\"<>]{2,40})\""
+)
+
+
+def _norm_ui_label(txt: str) -> str:
+    clean = re.sub(r"<[^>]+>", "", txt or "")
+    clean = re.sub(r"[^\wÀ-ÿ\s\-]", " ", clean)
+    return re.sub(r"\s+", " ", clean).strip().lower()
+
+
+def check_prose_figure_ui_coherence(
+    all_blocks: List[Dict[str, Any]],
+    images_manifest: Optional[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """
+    Portão de coerência Prosa × Figura × Botão:
+    Cruza rótulos de UI destacados (`<b>...</b>` ou entre aspas) em parágrafos que citam botões/menus/figuras
+    com as regiões traduzidas de `images_manifest.json` na mesma página (ou páginas adjacentes ±1).
+    Aponta divergências quando o mesmo rótulo em inglês foi traduzido de um jeito na prosa (ex: 'Construir')
+    e de outro na captura de tela (ex: 'Criar').
+    """
+    if not all_blocks or not images_manifest:
+        return []
+
+    # Mapeia página -> {norm_en_label: [(xref, orig_en, translated_pt)]}
+    page_img_labels: Dict[int, Dict[str, List[Tuple[int, str, str]]]] = {}
+    for img in images_manifest.get("images", []):
+        if not img.get("has_translatable_text") or img.get("skip_image"):
+            continue
+        xref = int(img.get("xref", 0))
+        pages = [int(p) for p in (img.get("pages") or [])]
+        for reg in img.get("regions", []):
+            if reg.get("skip_region") or reg.get("erase_only"):
+                continue
+            src_r = str(reg.get("source_text") or "").strip()
+            trn_r = str(reg.get("translated_text") or "").strip()
+            if not src_r or not trn_r:
+                continue
+            src_n = _norm_ui_label(src_r)
+            trn_n = _norm_ui_label(trn_r)
+            if not src_n or not trn_n or len(src_n.split()) > 4:
+                continue
+            for p in pages:
+                page_img_labels.setdefault(p, {}).setdefault(src_n, []).append((xref, src_r, trn_r))
+
+    if not page_img_labels:
+        return []
+
+    warnings: List[Dict[str, Any]] = []
+    seen_keys = set()
+    for blk in all_blocks:
+        src = str(blk.get("source_text") or "")
+        trn = str(blk.get("translated_text") or "")
+        if not src or not trn or trn in ("[REDACT_ONLY]", "[REMOVE_WATERMARK]"):
+            continue
+        if not _UI_ACTION_CONTEXT_RE.search(trn):
+            continue
+        pnum = int(blk.get("page", 0))
+        nearby_labels: Dict[str, List[Tuple[int, str, str]]] = {}
+        for adj_p in (pnum, pnum - 1, pnum + 1):
+            for k, vals in page_img_labels.get(adj_p, {}).items():
+                nearby_labels.setdefault(k, []).extend(vals)
+        if not nearby_labels:
+            continue
+
+        src_emph = [
+            (m.group(1) or m.group(2) or m.group(3) or "").strip()
+            for m in _EMPHASIZED_UI_LABEL_RE.finditer(src)
+        ]
+        trn_emph = [
+            (m.group(1) or m.group(2) or m.group(3) or "").strip()
+            for m in _EMPHASIZED_UI_LABEL_RE.finditer(trn)
+        ]
+        if not src_emph or not trn_emph or len(src_emph) != len(trn_emph):
+            continue
+
+        for s_lbl, t_lbl in zip(src_emph, trn_emph):
+            sn = _norm_ui_label(s_lbl)
+            tn = _norm_ui_label(t_lbl)
+            if not sn or not tn or sn not in nearby_labels:
+                continue
+            # Verifica se alguma região da imagem na página traduziu o mesmo rótulo EN de forma diferente
+            img_entries = nearby_labels[sn]
+            img_norms = {_norm_ui_label(tr) for _, _, tr in img_entries}
+            if tn not in img_norms and sn not in img_norms:
+                # Ignora apenas quando o rótulo inclui o outro como palavra(s) inteira(s) (ex: 'Criar (Build)' vs 'Criar'),
+                # sem confundir prefixo/substring como 'criar' em 'recriar'
+                tn_words = set(tn.split())
+                if any(
+                    (tn_words.issubset(set(imn.split())) or set(imn.split()).issubset(tn_words))
+                    for imn in img_norms
+                ):
+                    continue
+                xref0, _, img_tr0 = img_entries[0]
+                key = (pnum, blk.get("id"), sn)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                warnings.append({
+                    "page": pnum,
+                    "block_id": blk.get("id", ""),
+                    "xref": xref0,
+                    "source_ui_term": s_lbl,
+                    "prose_term": t_lbl,
+                    "image_term": img_tr0,
+                })
+
+    return warnings
+
+
+_EN_AMPM_TIME_RE = re.compile(r"\b\d{1,2}(?::\d{2})?\s*(?:am|pm|a\.m\.|p\.m\.)\b", re.IGNORECASE)
+_EN_DECIMAL_PCT_RE = re.compile(r"(?<![A-Za-z0-9_.])\d+\.\d+\s*%")
+
+
+def check_pt_br_editorial_format(text: str) -> List[str]:
+    """
+    Detecta convenções numéricas e horárias em inglês fora de blocos protegidos `<c>`, `<m>` e `<code>`:
+    - Horários com `am`/`pm` (ex.: `9:53am`, `10:16 pm`) -> preferir formato BR (`9h53`, `22h16`);
+    - Percentuais com ponto decimal (ex.: `0.6%`, `55.0%`) -> preferir vírgula decimal (`0,6%`, `55,0%`).
+    """
+    if not text:
+        return []
+    masked, _ = _mask_protected_spans(text)
+    plain = re.sub(r"<[^>]+>", "", masked)
+    warnings: List[str] = []
+    ampm_hits = _EN_AMPM_TIME_RE.findall(plain)
+    if ampm_hits:
+        warnings.append(f"Horário em formato inglês (am/pm): {', '.join(ampm_hits[:3])} -> usar formato BR (ex.: 9h53)")
+    pct_hits = _EN_DECIMAL_PCT_RE.findall(plain)
+    if pct_hits:
+        warnings.append(f"Percentual com ponto decimal EN: {', '.join(pct_hits[:3])} -> usar vírgula decimal PT-BR")
+    return warnings
+
+
+_URL_OR_PATH_RE = re.compile(r"https?://\S+|www\.\S+|[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+")
+_HTML_SAFE_ENTITIES: Dict[str, str] = {
+    "&mdash;": "—",
+    "&ndash;": "–",
+    "&hellip;": "…",
+    "&nbsp;": "\u00a0",
+    "&quot;": '"',
+    "&#39;": "'",
+    "&apos;": "'",
+}
+
+
+def check_untranslated_echo(
+    source_text: str,
+    translated_text: str,
+    min_alpha_chars: int = 20,
+) -> Optional[str]:
+    """
+    Detecta blocos em prosa onde `translated_text` foi devolvido idêntico ao `source_text` em inglês
+    (ex.: parágrafo ou título copiado sem traduzir), ignorando tags HTML, blocos protegidos `<c>`/`<m>`/`<code>`,
+    URLs e caminhos de arquivo.
+    """
+    if not source_text or not translated_text:
+        return None
+    src_masked, _ = _mask_protected_spans(source_text)
+    trn_masked, _ = _mask_protected_spans(translated_text)
+    src_plain = re.sub(r"\x00PROT\d+\x00", " ", re.sub(r"<[^>]+>", " ", src_masked))
+    trn_plain = re.sub(r"\x00PROT\d+\x00", " ", re.sub(r"<[^>]+>", " ", trn_masked))
+    src_plain = _URL_OR_PATH_RE.sub(" ", src_plain)
+    trn_plain = _URL_OR_PATH_RE.sub(" ", trn_plain)
+    src_norm = " ".join(src_plain.split()).strip()
+    trn_norm = " ".join(trn_plain.split()).strip()
+    alpha_count = sum(1 for ch in src_norm if ch.isalpha())
+    if alpha_count < min_alpha_chars:
+        return None
+    if src_norm.lower() == trn_norm.lower():
+        return f"Bloco devolvido idêntico ao original em inglês ({alpha_count} letras): '{src_norm[:65]}'"
+    return None
+
+
+def sanitize_pt_br_typography(text: str, auto_fix: bool = True) -> Tuple[str, List[str]]:
+    """
+    Higieniza microtipografia PT-BR fora de blocos protegidos `<c>`, `<m>` e `<code>` e fora de tags HTML:
+    - Decodifica entidades HTML residuais seguras (`&mdash;`, `&ndash;`, `&hellip;`, `&nbsp;`, `&quot;`, `&#39;`),
+      mantendo `&amp;`, `&lt;` e `&gt;` escapados para o parser `insert_htmlbox` do PyMuPDF;
+    - Remove espaços ASCII acidentais antes de pontuação (` ,`, ` .`, ` ;`, ` :`, ` !`, ` ?`);
+    - Colapsa espaços ASCII duplos no meio da frase preservando `\u00a0` e quebras de linha.
+    """
+    if not text:
+        return ("", [])
+
+    masked, saved_spans = _mask_protected_spans(text)
+    issues: List[str] = []
+
+    # Separa tags HTML para nunca alterar atributos internos de <span>/<b>/<a>
+    parts = re.split(r"(<[^>]+>)", masked)
+    changed = False
+    for idx, seg in enumerate(parts):
+        if not seg or seg.startswith("<"):
+            continue
+        cur = seg
+        for ent, repl in _HTML_SAFE_ENTITIES.items():
+            if ent in cur:
+                issues.append(f"Entidade HTML residual '{ent}' normalizada para '{repl}'")
+                if auto_fix:
+                    cur = cur.replace(ent, repl)
+        # Espaços antes de pontuação PT-BR (inclusive logo após tag de fechamento como `</span> ,`)
+        prev_is_close_tag = idx > 0 and parts[idx - 1].startswith("</")
+        new_cur = re.sub(r"(?<=[^\s\n]) +([.,;:!?])", r"\1", cur)
+        if prev_is_close_tag:
+            new_cur = re.sub(r"^ +([.,;:!?])", r"\1", new_cur)
+        if new_cur != cur:
+            issues.append("Espaço indevido antes de pontuação removido")
+            if auto_fix:
+                cur = new_cur
+        # Espaços ASCII duplos no meio da linha (preserva indentação e \u00a0)
+        new_cur2 = re.sub(r"(?<=[^ \n]) {2,}", " ", cur)
+        if new_cur2 != cur:
+            issues.append("Espaços duplos no meio da frase colapsados")
+            if auto_fix:
+                cur = new_cur2
+        if cur != seg:
+            parts[idx] = cur
+            changed = True
+
+    final_text = _unmask_protected_spans("".join(parts), saved_spans) if (auto_fix and changed) else text
+    return (final_text, issues)
+
+
+

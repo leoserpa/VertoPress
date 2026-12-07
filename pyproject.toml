@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vertopress"
+version = "1.0.0"
+description = "VertoPress — Motor CLI Editorial Profissional de Tradução Vetorial de Livros Técnicos e Acadêmicos em PDF (EN -> PT-BR)"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [
+  { name = "Leonardo Serpa" }
+]
+keywords = ["pdf", "translation", "pt-br", "typesetting", "pymupdf", "ocr", "cli", "vertopress"]
+dependencies = [
+  "PyMuPDF>=1.25.0",
+  "Pillow>=10.0.0",
+  "opencv-python-headless>=4.8.0",
+  "pytesseract>=0.3.10",
+  "rapidocr-onnxruntime>=1.4.0; python_version < '3.13'",
+  "pyphen>=0.16.0",
+  "rapidfuzz>=3.9.0",
+  "spylls>=0.1.7",
+  "numpy>=1.24.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/leoserpa/VertoPress"
+Repository = "https://github.com/leoserpa/VertoPress"
+Issues = "https://github.com/leoserpa/VertoPress/issues"
+
+[project.scripts]
+vertopress = "cli:main"
+traduz-livro = "cli:main"
+
+[tool.setuptools]
+py-modules = ["cli"]
+packages = ["src"]

@@ -1,0 +1,505 @@
+"""Motor de diagramação Rich-Text com Auto-Fit em 3 níveis e simulador tipográfico para PDFs em Português do Brasil."""
+import concurrent.futures
+import html
+import multiprocessing
+import os
+import re
+from typing import Dict, Any, List, Optional, Tuple
+import pymupdf
+
+from .font_manager import get_htmlbox_css, get_pillow_font_path
+from .pt_hyphenator import insert_pt_br_soft_hyphens_in_html
+from .typesetter_geometry import (
+    NON_WHITELIST_TAG_RE,
+    TAG_C_RE,
+    TAG_M_RE,
+    compute_smart_target_rect,
+    extract_page_vector_obstacles,
+    parse_toc_entry_parts,
+    prepare_block_html,
+    rebalance_toc_leader_dots,
+    sync_dropcap_paragraph_scales,
+)
+from .typesetter_special import (
+    _try_typeset_circular_arc_block,
+    _try_typeset_rotated_block,
+    _try_typeset_toc_dot_leader_block,
+    _try_typeset_ultra_condensed_display_block,
+)
+
+
+def measure_htmlbox_fit(
+    rect: pymupdf.Rect,
+    text: str,
+    *,
+    css: str = "",
+    scale_low: float = 0.0,
+    archive: Optional[pymupdf.Archive] = None,
+) -> Tuple[float, float]:
+    """Mede `(spare_height, scale)` com a mesma geometria de `Page.insert_htmlbox`, sem criar PDF/XObject."""
+    r = pymupdf.Rect(rect)
+    temp_rect = pymupdf.Rect(0, 0, r.width, r.height)
+    mycss = "body {margin:1px;}" + (css or "")
+    story = pymupdf.Story(html=text, user_css=mycss, archive=archive)
+    rect_scale_max = None if scale_low == 0 else 1.0 / scale_low
+    fit = story.fit_scale(
+        temp_rect,
+        scale_min=1,
+        scale_max=rect_scale_max,
+        flags=pymupdf.mupdf.FZ_PLACE_STORY_FLAG_NO_OVERFLOW,
+    )
+    if not fit.big_enough:
+        return (-1.0, 1.0 / fit.parameter)
+    scale = 1.0 / fit.parameter
+    if scale < scale_low:
+        raise AssertionError(f"{scale_low=} {scale=}")
+    filled = pymupdf.Rect(fit.filled)
+    spare_height = max((fit.rect.y1 - filled.y1) * scale, 0.0)
+    return (spare_height, scale)
+
+
+def typeset_block_on_page(
+    page: pymupdf.Page,
+    block: Dict[str, Any],
+    target_rect: pymupdf.Rect,
+    archive: pymupdf.Archive,
+    measure_only: bool = False,
+) -> Dict[str, Any]:
+    """
+    Insere o bloco traduzido na página usando Auto-Fit progressivo em 3 níveis:
+    - Nível 1: Fonte padrão (Gelasio / Inter / JetBrainsMono) com escala >= 0.95.
+    - Nível 2: Fonte SemiCondensed (NotoSerifCond / NotoSansCond) com entrelinha ajustada se o texto expandiu.
+    - Nível 3: Auto-scale contínuo (`scale_low=0`) garantindo zero overflow.
+    """
+    if block.get("skip_redact") and not block.get("erase_vector_drawings"):
+        return {"id": block["id"], "tier": 1, "scale": 1.0, "condensed": False}
+    html_content = prepare_block_html(block)
+    if not html_content:
+        return {"id": block["id"], "tier": 1, "scale": 1.0, "condensed": False}
+    cat = block.get("font_category", "serif")
+    orig_font_name = block.get("orig_font_name", "")
+    fsize = float(block.get("font_size", 10.0))
+    color = block.get("color", "#000000")
+    align = block.get("align", "left")
+    lh = float(block.get("line_height", 1.20))
+    indent = float(block.get("first_line_indent", 0.0))
+    # Títulos grandes (>=16pt) ou cabeçalhos curtos em negrito (<=3 linhas) jamais devem ser justificados,
+    # evitando lacunas exageradas entre palavras ("Baixe    uma    cópia    em    PDF").
+    if align == "justify" and (
+        fsize >= 16.0 or (bool(block.get("bold")) and int(block.get("orig_line_count", 1)) <= 3)
+    ):
+        align = "left"
+
+    # Suporte dedicado para entradas de Sumário (TOC) com pontilhados e número alinhado à direita
+    toc_res = _try_typeset_toc_dot_leader_block(
+        page=page,
+        block=block,
+        html_content=html_content,
+        target_rect=target_rect,
+        archive=archive,
+        cat=cat,
+        fsize=fsize,
+        color=color,
+        lh=lh,
+        orig_font_name=orig_font_name,
+    )
+    if toc_res is not None:
+        return toc_res
+
+    # Renderizadores especializados (Display ultra-condensado, arco circular 360° e texto rotacionado)
+    for special_res in (
+        _try_typeset_ultra_condensed_display_block(page, block, fsize, color, orig_font_name),
+        _try_typeset_circular_arc_block(page, block, fsize, color),
+        _try_typeset_rotated_block(page, block, cat, fsize, color, orig_font_name),
+    ):
+        if special_res is not None:
+            return special_res
+
+    # Suporte nativo a equações matemáticas de fração convertidas em curvas vetoriais pelo InDesign/MathTools:
+    # Desenha numerador centralizado, barra de fração horizontal vetorial e denominador centralizado (com prefixo LHS opcional).
+    vec_frac = block.get("vector_fraction")
+    if isinstance(vec_frac, dict):
+        lhs = (vec_frac.get("lhs") or "").strip()
+        num = (vec_frac.get("numerator") or "").strip()
+        den = (vec_frac.get("denominator") or "").strip()
+        trn_eq = (block.get("translated_text") or "").strip()
+        src_eq = (block.get("source_text") or "").strip()
+        if trn_eq and "/" in trn_eq and num and num in src_eq and num not in trn_eq:
+            rhs_part = trn_eq
+            if "=" in trn_eq and lhs:
+                eq_idx = trn_eq.find("=")
+                lhs = trn_eq[: eq_idx + 1].strip()
+                rhs_part = trn_eq[eq_idx + 1 :].strip()
+            slash_idx = rhs_part.find("/")
+            if slash_idx > 0:
+                num = rhs_part[:slash_idx].strip().strip("()")
+                den = rhs_part[slash_idx + 1 :].strip().strip("()")
+        eq_fsize = float(vec_frac.get("font_size") or fsize or 9.6)
+        bx0, by0, bx1, by1 = block["bbox"]
+        cy = (by0 + by1) / 2.0
+        page_cx = (bx0 + bx1) / 2.0
+        font_ttf = get_pillow_font_path(category="serif", bold=False, condensed=False)
+        font_obj = pymupdf.Font(fontfile=font_ttf)
+        lhs_w = font_obj.text_length(lhs + "  ", fontsize=eq_fsize) if lhs else 0.0
+        num_w = font_obj.text_length(num, fontsize=eq_fsize) if num else 0.0
+        den_w = font_obj.text_length(den, fontsize=eq_fsize) if den else 0.0
+        frac_w = max(num_w, den_w) + 8.0
+        total_w = lhs_w + frac_w
+        max_avail_w = max(240.0, (bx1 - bx0) + 36.0)
+        if total_w > max_avail_w:
+            scale_eq = max(0.82, max_avail_w / total_w)
+            eq_fsize *= scale_eq
+            lhs_w = font_obj.text_length(lhs + "  ", fontsize=eq_fsize) if lhs else 0.0
+            num_w = font_obj.text_length(num, fontsize=eq_fsize) if num else 0.0
+            den_w = font_obj.text_length(den, fontsize=eq_fsize) if den else 0.0
+            frac_w = max(num_w, den_w) + 8.0
+            total_w = lhs_w + frac_w
+        else:
+            scale_eq = 1.0
+        start_x = page_cx - (total_w / 2.0)
+        if lhs:
+            page.insert_text(
+                pymupdf.Point(start_x, cy + eq_fsize * 0.30),
+                lhs,
+                fontsize=eq_fsize,
+                fontname="F_EqSerif",
+                fontfile=font_ttf,
+                color=(0, 0, 0),
+            )
+        frac_x0 = start_x + lhs_w
+        frac_cx = frac_x0 + (frac_w / 2.0)
+        if num:
+            page.insert_text(
+                pymupdf.Point(frac_cx - (num_w / 2.0), cy - eq_fsize * 0.38),
+                num,
+                fontsize=eq_fsize,
+                fontname="F_EqSerif",
+                fontfile=font_ttf,
+                color=(0, 0, 0),
+            )
+        page.draw_line(
+            pymupdf.Point(frac_x0, cy),
+            pymupdf.Point(frac_x0 + frac_w, cy),
+            color=(0, 0, 0),
+            width=0.65,
+        )
+        if den:
+            page.insert_text(
+                pymupdf.Point(frac_cx - (den_w / 2.0), cy + eq_fsize * 0.98),
+                den,
+                fontsize=eq_fsize,
+                fontname="F_EqSerif",
+                fontfile=font_ttf,
+                color=(0, 0, 0),
+            )
+        return {"id": block["id"], "tier": 1, "scale": round(scale_eq, 3), "condensed": False}
+
+    inline_pill = block.get("_inline_pill_color")
+    pill_css = (
+        f"\ncode, .code-inline {{ background-color: {inline_pill}; padding: 1pt 3pt; }}\n"
+        if inline_pill
+        else ""
+    )
+
+    # Em blocos de 2-3 linhas onde line_height extraído (ex: 1.37 no Sumário) excede a altura estrita da bbox no CSS do insert_htmlbox,
+    # ajusta suavemente line_height para 1.15 evitando que o bloco falhe em 2 linhas e encolha para 1 linha!
+    orig_lcnt = int(block.get("orig_line_count", 1))
+    if orig_lcnt in (2, 3) and lh > 1.16 and target_rect.height < (fsize * lh * orig_lcnt + 2.0):
+        lh = 1.15
+
+    _place = measure_htmlbox_fit if measure_only else page.insert_htmlbox
+
+    # Nível 1: Tenta com a fonte principal sem comprimir além de 95%
+    css_normal = get_htmlbox_css(
+        category=cat,
+        font_size=fsize,
+        color_hex=color,
+        align=align,
+        line_height=lh,
+        condensed=False,
+        first_line_indent=indent,
+        orig_font_name=orig_font_name,
+    ) + pill_css
+    try:
+        spare, scale = _place(
+            target_rect,
+            html_content,
+            css=css_normal,
+            archive=archive,
+            scale_low=0.95,
+        )
+    except AssertionError:
+        spare, scale = -1.0, 0.95
+    if spare >= 0:
+        return {"id": block["id"], "tier": 1, "scale": round(scale, 3), "condensed": False}
+
+    # Nível 2: Se não coube em 95% com a fonte normal (e não é código monoespaçado),
+    # usa a variante SemiCondensed com entrelinha levemente mais compacta (ganha ~14% de espaço sem diminuir altura!)
+    if cat in ("serif", "sans"):
+        css_cond = get_htmlbox_css(
+            category=cat,
+            font_size=fsize,
+            color_hex=color,
+            align=align,
+            line_height=max(1.06, lh - 0.08),
+            condensed=True,
+            first_line_indent=indent,
+        ) + pill_css
+        try:
+            spare_c, scale_c = _place(
+                target_rect,
+                html_content,
+                css=css_cond,
+                archive=archive,
+                scale_low=0.90,
+            )
+        except AssertionError:
+            spare_c, scale_c = -1.0, 0.90
+        if spare_c >= 0:
+            return {"id": block["id"], "tier": 2, "scale": round(scale_c, 3), "condensed": True}
+
+        # Nível 3 (com SemiCondensed + escala livre para textos muito densos)
+        spare_f, scale_f = _place(
+            target_rect,
+            html_content,
+            css=css_cond,
+            archive=archive,
+            scale_low=0.0,
+        )
+        return {"id": block["id"], "tier": 3, "scale": round(scale_f, 3), "condensed": True}
+
+    # Nível 3 para monoespaçado (comentários de código)
+    spare_m, scale_m = _place(
+        target_rect,
+        html_content,
+        css=css_normal,
+        archive=archive,
+        scale_low=0.0,
+    )
+    return {"id": block["id"], "tier": 3, "scale": round(scale_m, 3), "condensed": False}
+
+
+def equalize_sibling_box_scales(
+    page_blocks: List[Dict[str, Any]],
+    all_page_bboxes: List[List[float]],
+    page_rect: pymupdf.Rect,
+    archive: pymupdf.Archive,
+    vector_obstacles: Optional[List[pymupdf.Rect]] = None,
+) -> int:
+    """
+    Equaliza a escala tipográfica entre caixas irmãs alinhadas horizontalmente na mesma linha de um diagrama
+    ou cabeçalho de tabela (`DIAGRAM_LABEL` / `TABLE_CELL` com mesmo `font_size` e mesma faixa Y).
+    Se uma caixa do grupo precisa reduzir a fonte para caber em PT-BR (ex: 84%) enquanto as irmãs ficam em 100%,
+    harmoniza o grupo no piso tipográfico comum para manter simetria visual de gráfica.
+    """
+    eligible = [
+        b for b in page_blocks
+        if b.get("type") in ("DIAGRAM_LABEL", "TABLE_CELL")
+        and int(b.get("orig_line_count", 1)) <= 2
+        and not b.get("skip_redact")
+        and not b.get("circular_arc")
+        and not b.get("vector_fraction")
+        and not b.get("rotation")
+        and (b.get("translated_text") or "").strip() not in ("", "[REMOVE_WATERMARK]", "[REDACT_ONLY]")
+    ]
+    if len(eligible) < 2:
+        return 0
+
+    # Agrupa irmãos por mesma faixa Y central (±6pt), mesma altura (±6pt), mesma categoria e mesmo font_size (±0.4pt)
+    used_ids = set()
+    sibling_groups: List[List[Dict[str, Any]]] = []
+    for i, b1 in enumerate(eligible):
+        if id(b1) in used_ids:
+            continue
+        x0_1, y0_1, x1_1, y1_1 = b1["bbox"]
+        cy1 = (y0_1 + y1_1) / 2.0
+        h1 = y1_1 - y0_1
+        fs1 = float(b1.get("font_size", 10.0))
+        cat1 = b1.get("font_category", "sans")
+        group = [b1]
+        used_ids.add(id(b1))
+        for b2 in eligible[i + 1:]:
+            if id(b2) in used_ids:
+                continue
+            x0_2, y0_2, x1_2, y1_2 = b2["bbox"]
+            cy2 = (y0_2 + y1_2) / 2.0
+            h2 = y1_2 - y0_2
+            fs2 = float(b2.get("font_size", 10.0))
+            cat2 = b2.get("font_category", "sans")
+            if (
+                abs(cy1 - cy2) <= 6.0
+                and abs(h1 - h2) <= 6.0
+                and abs(fs1 - fs2) <= 0.4
+                and cat1 == cat2
+                and (x1_1 < x0_2 - 2.0 or x1_2 < x0_1 - 2.0)
+            ):
+                group.append(b2)
+                used_ids.add(id(b2))
+        if len(group) >= 2:
+            sibling_groups.append(group)
+
+    if not sibling_groups:
+        return 0
+
+    equalized_groups = 0
+    scratch_doc = pymupdf.open()
+    try:
+        scratch_page = scratch_doc.new_page(width=page_rect.width, height=page_rect.height)
+        for grp in sibling_groups:
+            orig_fs = min(float(b.get("font_size", 10.0)) for b in grp)
+            measured_eff: List[float] = []
+            for b in grp:
+                # Mede em cópia rasa para evitar que compute_smart_target_rect mute type/align do bloco original
+                b_probe = dict(b)
+                t_rect = compute_smart_target_rect(b_probe, all_page_bboxes, page_rect, vector_obstacles=vector_obstacles)
+                res = typeset_block_on_page(scratch_page, b_probe, t_rect, archive, measure_only=True)
+                measured_eff.append(float(b_probe.get("font_size", orig_fs)) * float(res.get("scale", 1.0)))
+
+            max_eff = max(measured_eff)
+            min_eff = min(measured_eff)
+            if (max_eff - min_eff) >= 0.45 and min_eff >= orig_fs * 0.72:
+                common_fs = round(min_eff, 2)
+                for b in grp:
+                    b["font_size"] = common_fs
+                    b["_sibling_scale_equalized"] = True
+                equalized_groups += 1
+    finally:
+        scratch_doc.close()
+
+    return equalized_groups
+
+
+
+def _simulate_pages_chunk(
+    page_items: List[Tuple[int, List[Dict[str, Any]]]],
+    page_width: float,
+    page_height: float,
+    min_diagram_scale: float,
+    min_prose_scale: float,
+    source_pdf_str: Optional[str],
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    """Simula um lote de páginas em modo `measure_only=True` (sem gravar PDF/XObject)."""
+    from pathlib import Path
+    from .font_manager import get_font_archive
+
+    archive = get_font_archive()
+    scratch_doc = pymupdf.open()
+    src_doc = pymupdf.open(source_pdf_str) if (source_pdf_str and Path(source_pdf_str).exists()) else None
+    stats: Dict[str, Any] = {"tier_1": 0, "tier_2_condensed": 0, "tier_3_scaled": 0, "total_blocks": 0, "min_scale": 1.0}
+    over_compressed: List[Dict[str, Any]] = []
+
+    try:
+        for pnum, pblocks in page_items:
+            pw, ph = page_width, page_height
+            vec_obs = None
+            if src_doc is not None and 1 <= pnum <= len(src_doc):
+                spage = src_doc[pnum - 1]
+                pw, ph = spage.rect.width, spage.rect.height
+                vec_obs = extract_page_vector_obstacles(spage)
+            page = scratch_doc.new_page(width=pw, height=ph)
+            geom_blocks = [b for b in pblocks if b.get("bbox")]
+            all_bboxes = [b["bbox"] for b in geom_blocks]
+            for b in geom_blocks:
+                trn = b.get("translated_text")
+                if not trn or not str(trn).strip() or trn in ("[REMOVE_WATERMARK]", "[REDACT_ONLY]"):
+                    continue
+                target_rect = compute_smart_target_rect(b, all_bboxes, page.rect, vector_obstacles=vec_obs)
+                res = typeset_block_on_page(page, b, target_rect, archive, measure_only=True)
+                sc = float(res["scale"])
+                tier = int(res["tier"])
+                stats["total_blocks"] += 1
+                stats["min_scale"] = min(stats["min_scale"], sc)
+                if tier == 1:
+                    stats["tier_1"] += 1
+                elif tier == 2:
+                    stats["tier_2_condensed"] += 1
+                else:
+                    stats["tier_3_scaled"] += 1
+
+                b_type = b.get("type", "PROSE")
+                thresh = min_diagram_scale if b_type == "DIAGRAM_LABEL" else min_prose_scale
+                if tier == 3 and sc < thresh:
+                    plain_tr = re.sub(r"<[^>]+>", "", str(trn)).strip()
+                    rec_chars = max(4, int(len(plain_tr) * (sc / 0.92)))
+                    over_compressed.append({
+                        "id": b["id"],
+                        "page": pnum,
+                        "type": b_type,
+                        "scale": sc,
+                        "current_chars": len(plain_tr),
+                        "recommended_max_chars": rec_chars,
+                        "translated_text": plain_tr[:110],
+                    })
+    finally:
+        scratch_doc.close()
+        if src_doc is not None:
+            src_doc.close()
+
+    return stats, over_compressed
+
+
+def simulate_project_typesetting(
+    blocks: List[Dict[str, Any]],
+    page_width: float = 595.0,
+    page_height: float = 842.0,
+    min_diagram_scale: float = 0.85,
+    min_prose_scale: float = 0.88,
+    source_pdf: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Simulador Tipográfico no Loop (Typesetting-in-the-Loop):
+    Mede em memória (sem reconstruir o PDF nem processar imagens) o nível de ajuste (Tier 1, 2 ou 3)
+    e a escala real (`scale`) de cada bloco traduzido, apontando quais blocos ficaram longos demais
+    e qual o limite exato de caracteres (`recommended_max_chars`) para voltar a >=90% da fonte original.
+    """
+    by_page: Dict[int, List[Dict[str, Any]]] = {}
+    for b in blocks:
+        by_page.setdefault(int(b.get("page", 1)), []).append(b)
+
+    sorted_pages = sorted(by_page.items())
+    source_pdf_str = str(source_pdf) if source_pdf else None
+    workers = min(4, os.cpu_count() or 1)
+
+    if len(sorted_pages) >= 16 and workers > 1:
+        chunk_size = (len(sorted_pages) + workers - 1) // workers
+        chunks = [sorted_pages[i : i + chunk_size] for i in range(0, len(sorted_pages), chunk_size)]
+        ctx = multiprocessing.get_context("spawn")
+        stats: Dict[str, Any] = {"tier_1": 0, "tier_2_condensed": 0, "tier_3_scaled": 0, "total_blocks": 0, "min_scale": 1.0}
+        over_compressed: List[Dict[str, Any]] = []
+        with concurrent.futures.ProcessPoolExecutor(max_workers=len(chunks), mp_context=ctx) as ex:
+            futs = [
+                ex.submit(
+                    _simulate_pages_chunk,
+                    chunk,
+                    page_width,
+                    page_height,
+                    min_diagram_scale,
+                    min_prose_scale,
+                    source_pdf_str,
+                )
+                for chunk in chunks
+            ]
+            for fut in futs:
+                c_stats, c_over = fut.result()
+                stats["tier_1"] += c_stats["tier_1"]
+                stats["tier_2_condensed"] += c_stats["tier_2_condensed"]
+                stats["tier_3_scaled"] += c_stats["tier_3_scaled"]
+                stats["total_blocks"] += c_stats["total_blocks"]
+                stats["min_scale"] = min(stats["min_scale"], c_stats["min_scale"])
+                over_compressed.extend(c_over)
+    else:
+        stats, over_compressed = _simulate_pages_chunk(
+            sorted_pages,
+            page_width,
+            page_height,
+            min_diagram_scale,
+            min_prose_scale,
+            source_pdf_str,
+        )
+
+    return {
+        "typeset_stats": stats,
+        "over_compressed_count": len(over_compressed),
+        "over_compressed_blocks": over_compressed,
+    }
+

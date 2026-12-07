@@ -1,0 +1,35 @@
+{
+  "profile_id": "apress",
+  "publisher_name": "Apress / Springer Nature",
+  "detection_keywords": [
+    "apress",
+    "springer",
+    "springer nature",
+    "helveticaneueltstd",
+    "stoneinformal",
+    "all rights are reserved by the publisher",
+    "apress media"
+  ],
+  "typography": {
+    "body_serif_family": "Gelasio",
+    "heading_sans_family": "LiberationSans",
+    "code_mono_family": "JetBrainsMono",
+    "cover_display_condensed": false,
+    "cover_condense_ratio": 1.0
+  },
+  "palette": {
+    "index_letter_header_color": "#000000",
+    "toc_dingbat_square_color": "#000000",
+    "diagram_accent_color": "#0000fa",
+    "annotation_blue_color": "#0000fa"
+  },
+  "layout_rules": {
+    "index_columns": 2,
+    "balance_last_index_page": true,
+    "preserve_callout_badges": true,
+    "strict_vertical_neighbor_clamping": true,
+    "ignore_actualtext": true,
+    "booktabs_tables": true,
+    "hyphenated_cross_references": true
+  }
+}

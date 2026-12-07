@@ -1,0 +1,24 @@
+{
+  "profile_id": "oreilly",
+  "publisher_name": "O'Reilly Media",
+  "detection_keywords": ["o'reilly", "oreilly", "sebastopol", "scalasans", "bentonsans", "minionpro", "myriadpro"],
+  "typography": {
+    "body_serif_family": "Gelasio",
+    "heading_sans_family": "Inter",
+    "code_mono_family": "JetBrainsMono",
+    "cover_display_condensed": false,
+    "cover_condense_ratio": 0.88
+  },
+  "palette": {
+    "index_letter_header_color": "#231f20",
+    "toc_dingbat_square_color": "#231f20",
+    "diagram_accent_color": "#d32f2f",
+    "annotation_blue_color": "#1155cc"
+  },
+  "layout_rules": {
+    "index_columns": 2,
+    "balance_last_index_page": true,
+    "preserve_callout_badges": true,
+    "strict_vertical_neighbor_clamping": true
+  }
+}

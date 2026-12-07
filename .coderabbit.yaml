@@ -1,0 +1,24 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: "pt-BR"
+early_access: false
+reviews:
+  profile: "assertive"
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  review_status: true
+  collapse_walkthrough: false
+  auto_review:
+    enabled: true
+    drafts: false
+  path_instructions:
+    - path: "src/**/*.py"
+      instructions: |
+        Verifique preservação de layout vetorial no PyMuPDF, conformidade estrita com Português do Brasil (PT-BR, zero lusitanismos),
+        ausência de regressões em Auto-Fit de 3 níveis, hifenização silábica e proteção de blocos de código/matemática.
+    - path: "tests/**/*.py"
+      instructions: |
+        Garanta que os testes de regressão sejam determinísticos, independentes de arquivos temporários residuais
+        e validem tanto extração quanto reconstrução vetorial do PDF.
+chat:
+  auto_reply: true

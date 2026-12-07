@@ -1,0 +1,768 @@
+"""
+Orquestrador e fachada pública do Extrator Cirúrgico de PDFs (`Traduz_Livro`).
+
+Arquitetura modular (Single Responsibility):
+- `src/extractor_text_norm.py`: normalização de ligaduras/PUA, proteção de tokens inline e marcação HTML leve.
+- `src/extractor_geometry.py`: análise vetorial, fusão colinear, segmentação de parágrafos/tabelas e ordenação de 2 colunas.
+- `src/extractor_enrichment.py`: glossário automático de domínio, contexto estrutural, costura entre páginas e particionamento em lotes.
+- `src/vector_math_detector.py`: equações em curvas vetoriais, sublinhados/tachados e texto em arco circular 360°.
+"""
+import html
+import json
+import re
+from collections import Counter
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+import pymupdf
+
+from .classifier import (
+    MATH_UNICODE_CHARS,
+    classify_block,
+)
+from .config import (
+    AUTO_WATERMARK_PATTERNS,
+    PDF_EXTRACT_TEXT_FLAGS,
+    TARGET_EXPANSION_BUDGET_RATIO,
+    WORK_DIR,
+)
+from .extractor_enrichment import (
+    _enrich_blocks_with_context_and_cross_page_stitch,
+    _extract_candidate_terms,
+    _save_batch,
+    partition_and_save_batches,
+)
+from .extractor_geometry import (
+    _detect_alignment,
+    _find_table_col_for_bbox,
+    _get_vector_bullets,
+    _get_vector_diagram_regions,
+    _has_table_column_peer,
+    _has_vector_bullet_to_left,
+    _is_table_cell_continuation,
+    _line_metrics,
+    _merge_collinear_lines,
+    _rect_intersects_any,
+    _segment_block_into_logical_paragraphs,
+    _split_span_for_midline_superscript,
+    extract_page_table_regions,
+    sort_page_blocks_column_aware,
+)
+from .layout_vision import (
+    detect_page_layout_zones,
+    ensure_doclayout_model,
+    is_rect_in_vision_formula,
+    page_needs_vision_layout,
+)
+from .extractor_text_norm import (
+    BULLET_START_RE,
+    _FOOTNOTE_START_RE,
+    _build_rich_prose_payload,
+    _extract_code_comments_from_lines,
+    _is_neutral_body_color,
+    _merge_adjacent_tags,
+    _select_block_base_color,
+    auto_protect_inline_technical_tokens,
+    normalize_extracted_pdf_ligatures,
+)
+from .font_manager import (
+    detect_span_style,
+    int_color_to_hex,
+    strip_subset_prefix,
+)
+from .publisher_profiles import detect_publisher_profile
+from .math_protector import decode_math_font_text, repair_unpaired_surrogate_math_spans
+from .tm_store import FuzzyTMIndex, is_synthetic_test_stem as _is_synthetic_test_stem, load_tm_cache
+from .vector_math_detector import (
+    annotate_inline_vector_underlines_and_strikethroughs,
+    detect_and_merge_circular_arc_blocks,
+    detect_vector_outlined_equations_on_page,
+)
+
+
+def _extract_math_block_prose_labels(
+    group: List[Dict[str, Any]],
+    page_num: int,
+    seq: int,
+    tm_cache: Dict[str, str],
+) -> Tuple[List[Dict[str, Any]], int]:
+    """
+    Modo MATH_BLOCK Híbrido: mantém toda a equação e operadores intocados, mas extrai
+    sub-spans que sejam frases puras em inglês (2+ palavras de 4+ letras sem símbolos matemáticos).
+    """
+    extracted: List[Dict[str, Any]] = []
+    for m_ln in group:
+        for m_sp in m_ln.get("spans", []):
+            m_txt = (m_sp.get("text") or "").strip()
+            has_math_parens = bool(re.search(r"\b[A-Za-z]{1,3}\s*\(|\([^A-Za-z]{0,4}\)", m_txt))
+            if (
+                len(re.findall(r"\b[A-Za-z]{4,}\b", m_txt)) >= 2
+                and not any(c in MATH_UNICODE_CHARS for c in m_txt)
+                and not any(op in m_txt for op in ("=", "+", "<", ">", "[", "]", "/", "*"))
+                and not has_math_parens
+            ):
+                sb = [round(float(x), 2) for x in m_sp.get("bbox", m_ln["bbox"])]
+                st = detect_span_style(m_sp.get("font", ""), m_sp.get("flags", 0))
+                extracted.append({
+                    "id": f"p{page_num:03d}_b{seq:03d}",
+                    "page": page_num,
+                    "type": "DIAGRAM_LABEL",
+                    "source_text": html.escape(m_txt),
+                    "translated_text": tm_cache.get(html.escape(m_txt)),
+                    "orig_line_count": 1,
+                    "source_char_count": len(m_txt),
+                    "target_char_budget": int(round(len(m_txt) * TARGET_EXPANSION_BUDGET_RATIO)),
+                    "bbox": sb,
+                    "redact_bbox": sb,
+                    "font_category": "serif",
+                    "orig_font_name": strip_subset_prefix(m_sp.get("font", "")),
+                    "font_size": round(float(m_sp.get("size", 10.0)), 2),
+                    "bold": st["bold"],
+                    "italic": st["italic"],
+                    "color": int_color_to_hex(m_sp.get("color", 0)),
+                    "align": "left",
+                    "line_height": 1.15,
+                    "first_line_indent": 0.0,
+                    "dir": m_ln.get("dir", [1.0, 0.0]),
+                    "origin": [round(float(x), 2) for x in m_sp.get("origin", (sb[0], sb[3]))],
+                    "protected_tokens": {},
+                })
+                seq += 1
+    return (extracted, seq)
+
+
+_BROKEN_SMALLCAPS_WORD_RE = re.compile(
+    r"\b(?:[a-z]+[A-Z][a-zA-Z]*|[A-Z][a-z]+[A-Z][a-zA-Z]*|[A-Z]{2,}[a-z]+[A-Z][a-zA-Z]*)\b"
+)
+_KNOWN_CAMEL_TERMS = {
+    "iOS", "macOS", "iPadOS", "iPhone", "PyTorch", "TensorFlow", "JavaScript", "TypeScript",
+    "GraphQL", "PostgreSQL", "MySQL", "MongoDB", "DuckDB", "PySpark", "MLflow", "LakeFlow",
+    "GenAI", "OpenAI", "LangChain", "LangGraph", "LlamaIndex", "AutoML", "DevOps", "MLOps",
+    "DataOps", "FinOps", "GitHub", "GitLab", "BigQuery", "PowerBI", "ChatGPT", "DeepSeek",
+    "HuggingFace", "FastAPI", "NumPy", "SciPy", "Polars", "OneLake", "DeltaLake",
+}
+
+
+def _normalize_broken_smallcaps_line(r_ln: Dict[str, Any]) -> None:
+    """
+    Normaliza cabeçalhos correntes em versalete cujas fontes Apress/Springer possuem ToUnicode
+    com capitalização corrompida ao ignorar /ActualText (ex: 'abouT The auThors',
+    'Table of ConTenTs', 'Chapter 2  Generative ai on DatabriCks: FounDations...').
+    """
+    bbox = r_ln.get("bbox") or (0, 0, 0, 0)
+    if float(bbox[1]) >= 85.0:
+        return
+    spans = r_ln.get("spans") or []
+    if not spans:
+        return
+    max_sz = max(float(s.get("size", 10.0)) for s in spans)
+    if max_sz > 11.8:
+        return
+    full_txt = "".join(s.get("text", "") for s in spans).strip()
+    if len(full_txt) < 4:
+        return
+    weird_hits = [
+        w for w in _BROKEN_SMALLCAPS_WORD_RE.findall(full_txt)
+        if w not in _KNOWN_CAMEL_TERMS
+    ]
+    if weird_hits:
+        for r_sp in spans:
+            if r_sp.get("text"):
+                r_sp["text"] = r_sp["text"].upper()
+
+
+def deduplicate_contained_overlapping_blocks(
+    page_blocks: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """
+    Remove blocos filhos curtos (<= 4 palavras) extraídos em duplicidade dentro da bbox de um
+    bloco pai maior na mesma página (comum em PDFs exportados do Google Docs com linhas justificadas).
+    Só descarta quando >= 80% da área do filho está contida no pai e todas as palavras do filho
+    já constam no texto do pai.
+    """
+    if len(page_blocks) < 2:
+        return page_blocks
+
+    drop_indices = set()
+    plain_texts = [
+        re.sub(r"<[^>]+>", "", str(b.get("source_text") or "")).strip().lower()
+        for b in page_blocks
+    ]
+    word_lists = [re.findall(r"[a-zà-ÿ0-9]+", t) for t in plain_texts]
+
+    for i, child in enumerate(page_blocks):
+        if child.get("type", "PROSE") != "PROSE":
+            continue
+        c_words = word_lists[i]
+        if not c_words or len(c_words) > 4:
+            continue
+        cb = child.get("bbox")
+        if not cb or len(cb) != 4:
+            continue
+        cx0, cy0, cx1, cy1 = [float(v) for v in cb]
+        c_area = max(1e-3, (cx1 - cx0) * (cy1 - cy0))
+        c_len = len(plain_texts[i])
+        c_fs = child.get("font_size")
+
+        for j, parent in enumerate(page_blocks):
+            if i == j or parent.get("type", "PROSE") != "PROSE":
+                continue
+            if len(plain_texts[j]) <= max(c_len * 2, c_len + 12):
+                continue
+            p_fs = parent.get("font_size")
+            if c_fs is not None and p_fs is not None and abs(float(c_fs) - float(p_fs)) > 2.0:
+                continue
+            pb = parent.get("bbox")
+            if not pb or len(pb) != 4:
+                continue
+            px0, py0, px1, py1 = [float(v) for v in pb]
+            ix = max(0.0, min(cx1, px1) - max(cx0, px0))
+            iy = max(0.0, min(cy1, py1) - max(cy0, py0))
+            if (ix * iy) / c_area < 0.80:
+                continue
+            p_word_set = set(word_lists[j])
+            if all(w in p_word_set for w in c_words):
+                drop_indices.add(i)
+                break
+
+    if not drop_indices:
+        return page_blocks
+    return [b for idx, b in enumerate(page_blocks) if idx not in drop_indices]
+
+
+def _extract_single_page_blocks(
+    page: pymupdf.Page,
+    page_num: int,
+    tm_cache: Dict[str, str],
+    skipped_stats: Dict[str, int],
+    vision_model_path: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """Extrai, classifica e normaliza todos os blocos traduzíveis de uma única página do PDF."""
+    vector_regions = _get_vector_diagram_regions(page)
+    vector_bullets = _get_vector_bullets(page)
+    table_regions = extract_page_table_regions(page)
+    vision_zones = (
+        detect_page_layout_zones(page, model_path=vision_model_path)
+        if (vision_model_path is not None and page_needs_vision_layout(page))
+        else []
+    )
+    # Ignora âncoras invisíveis de navegadores/plataformas (ex.: Manning LiveBook `?potentialInternalRefId=...`
+    # ou âncoras estreitas `?refid=...` coladas à borda de títulos) sem descartar links reais largos.
+    link_rects: List[pymupdf.Rect] = []
+    for lnk in page.get_links():
+        if not lnk.get("from") or not lnk.get("uri"):
+            continue
+        uri_str = str(lnk.get("uri") or "")
+        lr = pymupdf.Rect(lnk["from"])
+        if lr.width < 8.0 or lr.height < 3.0:
+            continue
+        if "potentialInternalRefId=" in uri_str or ("?refid=" in uri_str and lr.width < 20.0):
+            continue
+        link_rects.append(lr)
+    text_dict = page.get_text("dict", flags=PDF_EXTRACT_TEXT_FLAGS)
+    if page.parent is not None:
+        repair_unpaired_surrogate_math_spans(page.parent, page, text_dict)
+
+    # Coleta divisórias verticais altas (ex: barra vermelha '|' em aberturas de capítulo da Manning)
+    # para impedir que o título à esquerda e o número gigante do capítulo à direita sejam fundidos na mesma linha.
+    page_drawings = page.get_drawings()
+    vertical_dividers = [
+        pymupdf.Rect(dr["rect"])
+        for dr in page_drawings
+        if dr.get("rect")
+        and (dr["rect"][2] - dr["rect"][0]) <= 3.0
+        and (dr["rect"][3] - dr["rect"][1]) >= 20.0
+    ]
+    horizontal_rules = [
+        (float(dr["rect"][0]), float(dr["rect"][2]), (float(dr["rect"][1]) + float(dr["rect"][3])) * 0.5)
+        for dr in page_drawings
+        if dr.get("rect")
+        and (dr["rect"][3] - dr["rect"][1]) <= 2.5
+        and (dr["rect"][2] - dr["rect"][0]) >= 20.0
+    ]
+
+    page_raw_lines: List[Dict[str, Any]] = []
+    for raw_b in text_dict.get("blocks", []):
+        if raw_b.get("type") != 0:
+            continue
+        for r_ln in raw_b.get("lines", []):
+            # Ignora spans invisíveis (ex.: âncoras idx_<hex> da Packt com alpha=0 ou size < 1pt)
+            # e números decorativos gigantes de abertura de capítulo (size >= 70pt, dígitos puros)
+            # que nunca devem ser traduzidos nem fundidos com bullets/prosa adjacente.
+            r_ln["spans"] = [
+                sp for sp in r_ln.get("spans", [])
+                if int(sp.get("alpha", 255)) > 0
+                and float(sp.get("size", 10.0)) >= 1.0
+                and not (
+                    float(sp.get("size", 10.0)) >= 70.0
+                    and re.fullmatch(r"\d{1,3}", (sp.get("text") or "").strip())
+                )
+            ]
+            for r_sp in r_ln["spans"]:
+                if r_sp.get("text"):
+                    r_sp["text"] = decode_math_font_text(
+                        r_sp.get("font", ""),
+                        normalize_extracted_pdf_ligatures(r_sp["text"]),
+                    )
+            # Remove espaços em branco iniciais/finais (ex: '\u2003', ' ', '\t') do bbox da linha
+            # para evitar deslocar x0 para a esquerda sobre logos/margens (ex: página de copyright Manning).
+            non_ws_spans = [
+                sp for sp in r_ln["spans"]
+                if (sp.get("text") or "").strip() and sp.get("bbox")
+            ]
+            if not non_ws_spans:
+                continue
+            # Se a linha cruza uma divisória vertical (ex: título | 1 gigante) ou tem salto de fonte >=2x
+            # para um número/letra de capítulo isolado à direita, divide em 2 linhas independentes!
+            split_done = False
+            if len(non_ws_spans) >= 2:
+                lx0 = min(float(sp["bbox"][0]) for sp in non_ws_spans)
+                ly0 = min(float(sp["bbox"][1]) for sp in non_ws_spans)
+                lx1 = max(float(sp["bbox"][2]) for sp in non_ws_spans)
+                ly1 = max(float(sp["bbox"][3]) for sp in non_ws_spans)
+                split_x = None
+                for vd in vertical_dividers:
+                    if lx0 + 4.0 < vd.x0 < lx1 - 4.0 and min(ly1, vd.y1) - max(ly0, vd.y0) >= 8.0:
+                        split_x = vd.x0
+                        break
+                if split_x is not None:
+                    # Só divide se nenhum span único atravessar a barra com folga relevante nos dois lados;
+                    # particiona de forma mutuamente exclusiva pelo ponto médio X (sem duplicar nem descartar spans).
+                    straddling = any(
+                        float(sp["bbox"][0]) < split_x - 4.0 and float(sp["bbox"][2]) > split_x + 4.0
+                        for sp in non_ws_spans
+                    )
+                    if not straddling:
+                        left_sp = [
+                            sp for sp in non_ws_spans
+                            if ((float(sp["bbox"][0]) + float(sp["bbox"][2])) / 2.0) < split_x
+                        ]
+                        right_sp = [
+                            sp for sp in non_ws_spans
+                            if ((float(sp["bbox"][0]) + float(sp["bbox"][2])) / 2.0) >= split_x
+                        ]
+                    else:
+                        left_sp, right_sp = [], []
+                    if left_sp and right_sp:
+                        for sub_spans in (left_sp, right_sp):
+                            sub_ln = dict(r_ln)
+                            sub_ln["spans"] = sub_spans
+                            sub_ln["bbox"] = (
+                                min(float(sp["bbox"][0]) for sp in sub_spans),
+                                min(float(sp["bbox"][1]) for sp in sub_spans),
+                                max(float(sp["bbox"][2]) for sp in sub_spans),
+                                max(float(sp["bbox"][3]) for sp in sub_spans),
+                            )
+                            _normalize_broken_smallcaps_line(sub_ln)
+                            page_raw_lines.append(sub_ln)
+                        split_done = True
+            if split_done:
+                continue
+            if non_ws_spans:
+                r_ln["bbox"] = (
+                    min(float(sp["bbox"][0]) for sp in non_ws_spans),
+                    min(float(sp["bbox"][1]) for sp in non_ws_spans),
+                    max(float(sp["bbox"][2]) for sp in non_ws_spans),
+                    max(float(sp["bbox"][3]) for sp in non_ws_spans),
+                )
+            _normalize_broken_smallcaps_line(r_ln)
+            page_raw_lines.append(r_ln)
+
+    merged_page_lines = _merge_collinear_lines(page_raw_lines, table_regions=table_regions)
+    page_left_margin = min((ln["bbox"][0] for ln in merged_page_lines), default=72.0)
+    body_sizes = [
+        round(float(sp.get("size", 10.0)), 1)
+        for ln in merged_page_lines
+        if len("".join(s.get("text", "") for s in ln.get("spans", []))) >= 25
+        for sp in ln.get("spans", [])
+        if sp.get("text", "").strip()
+    ]
+    page_body_fsize = Counter(body_sizes).most_common(1)[0][0] if body_sizes else 10.0
+    logical_groups = _segment_block_into_logical_paragraphs(
+        {"lines": merged_page_lines},
+        vector_bullets=vector_bullets,
+        all_page_lines=merged_page_lines,
+        table_regions=table_regions,
+        horizontal_rules=horizontal_rules,
+    )
+
+    page_blocks: List[Dict[str, Any]] = []
+    seq = 1
+    for group in logical_groups:
+        all_spans = [sp for ln in group for sp in ln.get("spans", [])]
+        group_text = "\n".join(ln["text"] for ln in group).strip()
+        if not group_text:
+            continue
+
+        x0 = min(ln["bbox"][0] for ln in group)
+        y0 = min(ln["bbox"][1] for ln in group)
+        x1 = max(ln["bbox"][2] for ln in group)
+        y1 = max(ln["bbox"][3] for ln in group)
+        group_rect = pymupdf.Rect(x0, y0, x1, y1)
+        in_diagram = _rect_intersects_any(group_rect, vector_regions)
+
+        b_type = classify_block(all_spans, group_text, in_vector_drawing_region=in_diagram)
+        if (
+            b_type == "PROSE"
+            and vision_zones
+            and len(group_text) <= 220
+            and len(re.findall(r"\b[A-Za-z]{4,}\b", group_text)) < 8
+            and is_rect_in_vision_formula(group_rect, vision_zones)
+        ):
+            b_type = "MATH_BLOCK"
+        if b_type == "SKIP":
+            skipped_stats[b_type] += 1
+            continue
+
+        if b_type == "MATH_BLOCK":
+            skipped_stats[b_type] += 1
+            math_labels, seq = _extract_math_block_prose_labels(group, page_num, seq, tm_cache)
+            page_blocks.extend(math_labels)
+            continue
+
+        if b_type == "CODE_BLOCK":
+            skipped_stats["CODE_BLOCK_LOCKED"] += 1
+            comment_items = _extract_code_comments_from_lines(group, page_num, seq)
+            page_blocks.extend(comment_items)
+            seq += len(comment_items)
+            continue
+
+        dom_line = max(group, key=lambda ln: len(ln["text"]))
+        dom_span = max((dom_line.get("spans") or [{}]), key=lambda s: len(s.get("text", "")), default={})
+        orig_font_name = strip_subset_prefix(dom_span.get("font", ""))
+        base_bold = all(ln["bold"] for ln in group)
+        base_italic = all(ln["italic"] for ln in group)
+        base_color = _select_block_base_color(group)
+        page_w = float(page.rect.width)
+        align, first_indent = _detect_alignment(
+            group,
+            [x0, y0, x1, y1],
+            in_diagram,
+            vector_regions=vector_regions,
+            page_left_margin=page_left_margin,
+            page_width=page_w,
+        )
+
+        rich_text, protected = _build_rich_prose_payload(
+            group,
+            base_bold=base_bold,
+            base_italic=base_italic,
+            base_mono=(dom_line["category"] == "mono"),
+            base_color=base_color,
+            link_rects=link_rects,
+        )
+        if not rich_text.strip():
+            continue
+
+        if len(group) >= 2:
+            v_dist = (group[-1]["bbox"][1] - group[0]["bbox"][1]) / (len(group) - 1)
+            line_height = round(max(1.08, min(1.55, v_dist / max(dom_line["size"], 1.0))), 2)
+        else:
+            line_height = 1.20
+
+        if (
+            b_type == "PROSE"
+            and y0 >= page.rect.height * 0.76
+            and dom_line["size"] <= min(9.0, page_body_fsize - 0.8)
+            and _FOOTNOTE_START_RE.match(rich_text.strip())
+        ):
+            b_type = "FOOTNOTE"
+            line_height = min(line_height, 1.10)
+
+        plain_source = re.sub(r"<[^>]+>", "", rich_text).strip()
+        is_auto_watermark = any(pat in plain_source.lower() for pat in AUTO_WATERMARK_PATTERNS) and len(plain_source) <= 45
+        tm_hit = tm_cache.get(rich_text)
+
+        tcol_info = _find_table_col_for_bbox([x0, y0, x1, y1], table_regions)
+        render_x0, render_x1 = x0, x1
+        if (
+            align == "center"
+            and len(group) == 1
+            and not in_diagram
+            and tcol_info is None
+            and abs(((x0 + x1) / 2.0) - (page_w / 2.0)) <= 8.0
+        ):
+            sym_margin = max(56.0, min(x0, 72.0))
+            cand_x0 = min(x0, sym_margin)
+            cand_x1 = max(x1, page_w - sym_margin)
+            g0_bbox = group[0]["bbox"]
+            has_same_band_peer = any(
+                not (
+                    abs(ln["bbox"][0] - g0_bbox[0]) <= 1.0
+                    and abs(ln["bbox"][1] - g0_bbox[1]) <= 1.0
+                    and abs(ln["bbox"][2] - g0_bbox[2]) <= 1.0
+                    and abs(ln["bbox"][3] - g0_bbox[3]) <= 1.0
+                )
+                and ln["bbox"][3] >= y0 - 4.0
+                and ln["bbox"][1] <= y1 + 4.0
+                and ln["bbox"][2] > cand_x0
+                and ln["bbox"][0] < cand_x1
+                for ln in merged_page_lines
+            )
+            if not has_same_band_peer:
+                render_x0, render_x1 = cand_x0, cand_x1
+            else:
+                # Há outro bloco na mesma faixa horizontal (ex.: 'Part I.' à esquerda do título da Parte):
+                # não centralizar para evitar deslocamento visual em relação ao prefixo!
+                align = "left"
+
+        raw_last_line_txt = "".join(s.get("text", "") for s in group[-1].get("spans", []))
+        has_toc_dots = bool(re.search(r"(?:\.\s*){3,}\s*(?:\d{1,4}|[ivxlcdm]{1,6})\s*$", raw_last_line_txt))
+        has_wide_toc_gap = bool(re.search(r"\s{6,}(?:\d{1,4}|[ivxlcdm]{1,6})\s*$", raw_last_line_txt))
+        is_toc_entry_block = (
+            b_type == "PROSE"
+            and len(group) <= 3
+            and x1 >= page_w * 0.72
+            and (has_toc_dots or has_wide_toc_gap)
+        )
+
+        blk_entry: Dict[str, Any] = {
+            "id": f"p{page_num:03d}_b{seq:03d}",
+            "page": page_num,
+            "type": b_type,
+            "source_text": rich_text,
+            "translated_text": "[REMOVE_WATERMARK]" if is_auto_watermark else tm_hit,
+            "orig_line_count": len(group),
+            "source_char_count": len(plain_source),
+            "target_char_budget": int(round(len(plain_source) * TARGET_EXPANSION_BUDGET_RATIO)),
+            "bbox": [round(render_x0, 2), round(y0, 2), round(render_x1, 2), round(y1, 2)],
+            "redact_bbox": [round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)],
+            "font_category": dom_line["category"] if dom_line["category"] != "math" else "serif",
+            "orig_font_name": orig_font_name,
+            "font_size": round(dom_line["size"], 2),
+            "bold": base_bold,
+            "italic": base_italic,
+            "color": base_color,
+            "align": align,
+            "line_height": line_height,
+            "first_line_indent": round(first_indent, 2),
+            "dir": dom_line.get("dir", [1.0, 0.0]),
+            "origin": dom_line.get("origin", [round(x0, 2), round(y1, 2)]),
+            "protected_tokens": protected,
+        }
+        if is_toc_entry_block:
+            blk_entry["toc_entry"] = True
+            blk_entry["toc_has_dots"] = has_toc_dots
+        if tcol_info is not None:
+            blk_entry["table_col_bounds"] = [round(tcol_info[2][0], 2), round(tcol_info[2][1], 2)]
+        page_blocks.append(blk_entry)
+        seq += 1
+
+    annotate_inline_vector_underlines_and_strikethroughs(page, page_blocks)
+    page_blocks = deduplicate_contained_overlapping_blocks(page_blocks)
+    page_blocks = detect_and_merge_circular_arc_blocks(page_blocks)
+    page_blocks = sort_page_blocks_column_aware(page_blocks, page_width=page.rect.width)
+
+    vec_eq_blocks = detect_vector_outlined_equations_on_page(
+        page, page_num, seq_start=seq, tm_cache=tm_cache
+    )
+    if vec_eq_blocks:
+        page_blocks.extend(vec_eq_blocks)
+
+    return page_blocks
+
+
+def _compute_extraction_health(
+    doc: pymupdf.Document,
+    all_blocks: List[Dict[str, Any]],
+    skipped_stats: Dict[str, int],
+    start_p: int,
+    end_p: int,
+) -> Dict[str, Any]:
+    """
+    Preflight automático de saúde da extração:
+    - Detecta se o PDF possui tags `/ActualText` corrompidas (típico de livros Apress/Springer)
+      comparando uma amostra de até 12 páginas com e sem `TEXT_IGNORE_ACTUALTEXT`.
+    - Alerta se a taxa de `MATH_BLOCK` exceder 5% do total de blocos (forte sinal de fonte/encoding anômalo).
+    """
+    sample_step = max(1, (end_p - start_p + 1) // 12)
+    sample_pages = list(range(start_p, end_p + 1, sample_step))[:12]
+    actualtext_corrupted_pages: List[int] = []
+    default_flags = pymupdf.TEXTFLAGS_TEXT
+    for pno in sample_pages:
+        try:
+            page = doc[pno - 1]
+            raw_default = page.get_text("text", flags=default_flags)
+            raw_clean = page.get_text("text", flags=PDF_EXTRACT_TEXT_FLAGS)
+            if ("\x07" in raw_default or "\x08" in raw_default) and ("\x07" not in raw_clean and "\x08" not in raw_clean):
+                actualtext_corrupted_pages.append(pno)
+            elif abs(len(raw_clean) - len(raw_default)) >= max(25, int(len(raw_clean) * 0.08)):
+                actualtext_corrupted_pages.append(pno)
+        except Exception:
+            continue
+
+    math_skipped = int(skipped_stats.get("MATH_BLOCK", 0)) + int(skipped_stats.get("MATH_BLOCK_LOCKED", 0))
+    total_considered = max(1, len(all_blocks) + math_skipped)
+    math_ratio = round(math_skipped / float(total_considered), 4)
+    warnings: List[str] = []
+    if math_skipped >= 5 and math_ratio > 0.05:
+        warnings.append(
+            f"Taxa alta de MATH_BLOCK ({math_skipped}/{total_considered} = {math_ratio*100:.1f}%): verifique se há falsos positivos de títulos/prosa."
+        )
+    if actualtext_corrupted_pages:
+        warnings.append(
+            f"Tags /ActualText divergentes detectadas em {len(actualtext_corrupted_pages)} página(s) da amostra (mitigadas via TEXT_IGNORE_ACTUALTEXT)."
+        )
+
+    from .layout_vision import score_page_layout_confidence
+
+    by_page: Dict[int, List[Dict[str, Any]]] = {}
+    for b in all_blocks:
+        by_page.setdefault(int(b.get("page", 0)), []).append(b)
+    low_conf_pages: List[Dict[str, Any]] = []
+    for pno, pblks in sorted(by_page.items()):
+        if pno < 1 or pno > len(doc):
+            continue
+        pw = float(doc[pno - 1].rect.width)
+        sc = score_page_layout_confidence(pblks, page_width=pw)
+        if sc["needs_layout_vision"]:
+            low_conf_pages.append({"page": pno, "confidence": sc["confidence"], "reasons": sc["reasons"]})
+
+    return {
+        "status": "WARNING" if (math_skipped >= 5 and math_ratio > 0.05) else "HEALTHY",
+        "math_block_count": math_skipped,
+        "math_block_ratio": math_ratio,
+        "actualtext_corrupted_sample_pages": actualtext_corrupted_pages,
+        "low_confidence_pages_count": len(low_conf_pages),
+        "low_confidence_pages": low_conf_pages[:30],
+        "warnings": warnings,
+    }
+
+
+def extract_pdf_project(
+    pdf_path: Path,
+    book_id: Optional[str] = None,
+    page_range: Optional[Tuple[int, int]] = None,
+    use_vision: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """
+    Desmonta o PDF completo em uma pasta de trabalho estruturada (`work/<book_id>/`),
+    gerando lotes de tradução JSON com `batch_context`, estrutura de TOC, glossário e metadados tipográficos.
+    Se `use_vision=True`, baixa/usa o modelo ONNX `DocLayout-YOLO` em CPU; se `None`, ativa automaticamente se o `.onnx` já existir.
+    """
+    pdf_path = Path(pdf_path).resolve()
+    if not pdf_path.exists():
+        raise FileNotFoundError(f"Arquivo PDF não encontrado: {pdf_path}")
+
+    if not book_id:
+        book_id = re.sub(r"[^a-zA-Z0-9_\-]", "_", pdf_path.stem).strip("_").lower()
+
+    project_dir = WORK_DIR / book_id
+    batches_dir = project_dir / "batches"
+    batches_dir.mkdir(parents=True, exist_ok=True)
+
+    vision_model_path: Optional[Path] = None
+    if use_vision is True:
+        vision_model_path = ensure_doclayout_model(download=True)
+    elif use_vision is None:
+        vision_model_path = ensure_doclayout_model(download=False)
+
+    all_blocks: List[Dict[str, Any]] = []
+    skipped_stats = {"MATH_BLOCK": 0, "CODE_BLOCK_LOCKED": 0, "SKIP": 0}
+    tm_cache = load_tm_cache(pdf_path.stem)
+
+    with pymupdf.open(str(pdf_path)) as doc:
+        total_pages = len(doc)
+        start_p = page_range[0] if page_range else 1
+        end_p = min(page_range[1], total_pages) if page_range else total_pages
+
+        for page_idx in range(start_p - 1, end_p):
+            page_blocks = _extract_single_page_blocks(
+                doc[page_idx],
+                page_idx + 1,
+                tm_cache,
+                skipped_stats,
+                vision_model_path=vision_model_path,
+            )
+            all_blocks.extend(page_blocks)
+
+        raw_toc = doc.get_toc(simple=True)
+        toc_items = [
+            {"index": idx, "level": item[0], "title_en": item[1], "title_pt_br": None, "page": item[2]}
+            for idx, item in enumerate(raw_toc)
+        ]
+        extraction_health = _compute_extraction_health(doc, all_blocks, skipped_stats, start_p, end_p)
+
+    _enrich_blocks_with_context_and_cross_page_stitch(all_blocks)
+    # Injeta sugestões fuzzy (`tm_hint`) da Memória de Tradução em blocos não traduzidos (score >= 88%)
+    if tm_cache:
+        fuzzy_tm = FuzzyTMIndex(tm_cache)
+        for blk in all_blocks:
+            if blk.get("translated_text"):
+                continue
+            src_txt = (blk.get("source_text") or "").strip()
+            if 18 <= len(src_txt) <= 320:
+                hint = fuzzy_tm.lookup(src_txt, min_score=88.0)
+                if hint is not None:
+                    blk["tm_hint"] = hint
+    candidate_terms = _extract_candidate_terms(all_blocks)
+    batches_meta = partition_and_save_batches(all_blocks, batches_dir, candidate_terms)
+
+    (project_dir / "toc.json").write_text(json.dumps(toc_items, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    from .glossary_enforcer import build_or_load_glossary, inject_batch_glossary_hints
+    build_or_load_glossary(
+        project_dir,
+        candidate_terms=candidate_terms,
+        toc_items=toc_items,
+        all_blocks=all_blocks,
+    )
+    inject_batch_glossary_hints(book_id, work_dir=project_dir.parent)
+
+    import hashlib
+    h_pdf = hashlib.sha256()
+    with pdf_path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h_pdf.update(chunk)
+    source_sha256 = h_pdf.hexdigest()
+
+    pub_profile = detect_publisher_profile(pdf_path)
+    manifest = {
+        "book_id": book_id,
+        "source_pdf": str(pdf_path),
+        "source_sha256": source_sha256,
+        "publisher_profile": pub_profile["profile_id"],
+        "publisher_name": pub_profile["publisher_name"],
+        "total_pages": total_pages,
+        "extracted_page_range": [start_p, end_p],
+        "total_translatable_blocks": len(all_blocks),
+        "total_batches": len(batches_meta),
+        "toc_entries": len(toc_items),
+        "protected_elements_preserved": skipped_stats,
+        "extraction_health": extraction_health,
+        "batches": batches_meta,
+    }
+    (project_dir / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    return manifest
+
+
+__all__ = [
+    "BULLET_START_RE",
+    "extract_pdf_project",
+    "normalize_extracted_pdf_ligatures",
+    "auto_protect_inline_technical_tokens",
+    "sort_page_blocks_column_aware",
+    "load_tm_cache",
+    "annotate_inline_vector_underlines_and_strikethroughs",
+    "detect_and_merge_circular_arc_blocks",
+    "detect_vector_outlined_equations_on_page",
+    "_is_synthetic_test_stem",
+    "_line_metrics",
+    "_merge_collinear_lines",
+    "_segment_block_into_logical_paragraphs",
+    "_detect_alignment",
+    "_extract_candidate_terms",
+    "_enrich_blocks_with_context_and_cross_page_stitch",
+    "_save_batch",
+    "_rect_intersects_any",
+    "_get_vector_bullets",
+    "_has_vector_bullet_to_left",
+    "_has_table_column_peer",
+    "_split_span_for_midline_superscript",
+    "_get_vector_diagram_regions",
+    "_is_table_cell_continuation",
+    "_is_neutral_body_color",
+    "_select_block_base_color",
+    "_merge_adjacent_tags",
+    "_build_rich_prose_payload",
+    "_extract_code_comments_from_lines",
+]

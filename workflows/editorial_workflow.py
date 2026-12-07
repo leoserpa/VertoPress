@@ -1,0 +1,144 @@
+"""
+Pipeline Multi-Agente de Mesa Editorial Blindada (6 Fases Especializadas) para `run_workflow`:
+Orquestra 6 papéis especializados para evitar 100% dos defeitos visuais, estruturais e terminológicos:
+  1. Terminology & TOC Lead (Glossário e Sumário Interativo)
+  2. Parallel Batch Technical Translators (Tradução de lotes + portão check-batch)
+  3. Vector Chart & Hybrid Screenshot Inspector (Gráficos Matplotlib em curvas vetoriais + caixas sobre screenshots)
+  4. Diagram & Raster Image Specialist (Tipografia Subpixel 2x LANCZOS em imagens rasterizadas)
+  5. Structure & Layout Doctor (Autocura estrutural: `doctor --apply`, `harmonize-terms`, `sync-titles`, `check-code-comments`)
+  6. Stratified Visual QA & Self-Healing Chief Reviewer (Inspeção visual estratificada das 5 categorias críticas + autocura incremental `build --pages`)
+
+Como executar via ferramenta `run_workflow`:
+  run_workflow(
+      ScriptPath="/home/leonado/Área de trabalho/livros/workflows/editorial_workflow.py",
+      Args={"book_id": "build_llm_scratch", "batch_files": ["batch_001.json", "batch_002.json"]},
+      Description="Mesa Editorial Multi-Agente Blindada (6 Fases) EN -> PT-BR"
+  )
+"""
+
+book_id = args.get("book_id", "rag_guide")
+batch_files = args.get("batch_files", [])
+skip_images = bool(args.get("skip_images", False))
+
+# ---------------------------------------------------------------------------
+# FASE 1: Editor de Terminologia & Sumário (Terminology & TOC Lead)
+# ---------------------------------------------------------------------------
+phase("1. Padronização de Glossário & Sumário (Terminology & TOC Lead)")
+term_res = await agent(
+    prompt=(
+        f"Você é o Editor-Chefe de Terminologia da mesa editorial para o livro '{book_id}'.\n"
+        f"1. Verifique `work/{book_id}/glossary.json` e `work/{book_id}/toc.json`.\n"
+        f"2. Garanta que todas as entradas de `toc.json` possuam `title_pt_br` traduzido em Português do Brasil (PT-BR) natural e conciso.\n"
+        f"3. Garanta que os termos técnicos em `glossary.json` estejam padronizados em PT-BR.\n"
+        f"Retorne um resumo curto confirmando a prontidão do glossário e do sumário."
+    ),
+    schema={"type": "string"},
+    role=f"Terminology Lead ({book_id})",
+)
+log(f"[Fase 1] {term_res}")
+
+# ---------------------------------------------------------------------------
+# FASE 2: Tradutores Técnicos de Lotes em Paralelo (Batch Technical Translators)
+# ---------------------------------------------------------------------------
+if batch_files:
+    phase("2. Tradução Técnica Paralela de Lotes + Portão check-batch")
+
+    def _run_batch_translator(bfile):
+        return agent(
+            prompt=(
+                f"Você é o Tradutor Editorial Técnico responsável pelo lote `work/{book_id}/batches/{bfile}`.\n"
+                f"1. Leia `work/{book_id}/glossary.json` e `work/{book_id}/batches/{bfile}`.\n"
+                f"2. Traduza todos os blocos para Português do Brasil (PT-BR) de nível editorial, respeitando:\n"
+                f"   - `target_char_budget` e `orig_line_count` para manter o layout idêntico ao original.\n"
+                f"   - Preservação intocável de `<c id=\"...\">` e `<m id=\"...\">`.\n"
+                f"   - Para texto colorido com negrito/sublinhado, coloque `<span style=\"color:#HEX\">` como tag MAIS INTERNA: `<u><b><span style=\"color:#0a509c\">...</span></b></u>`.\n"
+                f"3. OBRIGATÓRIO: Execute `.venv/bin/traduz-livro check-batch {book_id} {bfile}` e corrija qualquer aviso até obter `\"status\": \"PASSED\"`.\n"
+                f"Retorne o status final do comando check-batch para `{bfile}`."
+            ),
+            schema={"type": "string"},
+            role=f"Batch Translator ({bfile})",
+        )
+
+    batch_results = await parallel(batch_files, _run_batch_translator)
+    for br in batch_results:
+        log(f"[Fase 2] {br}")
+
+# ---------------------------------------------------------------------------
+# FASE 3: Inspetor de Gráficos Vetoriais & Capturas Híbridas (Vector Chart & Hybrid Screenshot Inspector)
+# ---------------------------------------------------------------------------
+phase("3. Auditoria de Gráficos Vetoriais sem Fonte & Caixas sobre Capturas de Tela")
+vec_hybrid_res = await agent(
+    prompt=(
+        f"Você é o Inspetor Especialista em Gráficos Vetoriais e Capturas de Tela Híbridas para o livro '{book_id}'.\n"
+        f"1. Verifique todos os blocos `DIAGRAM_LABEL` com `\"erase_vector_drawings\": true` ou `\"rotation\": 90` nos lotes de `work/{book_id}/batches/` "
+        f"(rótulos de gráficos Matplotlib/Illustrator exportados como curvas vetoriais, como `Examples seen`, `Training loss`, `Validation accuracy`, `Epochs`, `Accuracy`, `Loss`).\n"
+        f"2. Confirme que 100% desses rótulos vetoriais estão traduzidos de forma concisa em PT-BR e cabem dentro das caixas de legenda dos gráficos.\n"
+        f"3. Execute `.venv/bin/traduz-livro doctor {book_id}` e verifique `hybrid_screenshot_callouts_over_budget`: se houver qualquer texto vetorial sobreposto "
+        f"a uma captura de tela (como caixas brancas de chamada sobre screenshots) que exceda o `target_char_budget`, enxugue a frase no lote JSON correspondente para não estourar a caixa branca da imagem.\n"
+        f"Retorne o diagnóstico de gráficos vetoriais e capturas híbridas."
+    ),
+    schema={"type": "string"},
+    role=f"Vector Chart & Hybrid Inspector ({book_id})",
+)
+log(f"[Fase 3] {vec_hybrid_res}")
+
+# ---------------------------------------------------------------------------
+# FASE 4: Especialista Visual de Figuras e Diagramas Raster (Diagram & Image Specialist)
+# ---------------------------------------------------------------------------
+if not skip_images:
+    phase("4. Tipografia Subpixel 2x LANCZOS em Figuras e Diagramas Rasterizados")
+    img_res = await agent(
+        prompt=(
+            f"Você é o Especialista Visual de Diagramas e Imagens para o livro '{book_id}'.\n"
+            f"1. Verifique `work/{book_id}/images/images_manifest.json`.\n"
+            f"2. Se houver regiões pendentes em imagens com `has_translatable_text: true`, inspecione a imagem original com `read_file`, traduza com concisão e preserve tags `<span style=\"color:#HEX\">`.\n"
+            f"3. Execute `.venv/bin/traduz-livro render-images {book_id}` (que aplica Supersampling 2x LANCZOS) e inspecione visualmente as pranchas `proof_xref_*.png`.\n"
+            f"Retorne o resumo das imagens processadas."
+        ),
+        schema={"type": "string"},
+        role=f"Diagram Specialist ({book_id})",
+    )
+    log(f"[Fase 4] {img_res}")
+
+# ---------------------------------------------------------------------------
+# FASE 5: Doutor Estrutural e de Layout Pré-Build (Structure & Layout Doctor)
+# ---------------------------------------------------------------------------
+phase("5. Autocura Estrutural Pré-Build (Structure & Layout Doctor)")
+doctor_res = await agent(
+    prompt=(
+        f"Você é o Doutor Estrutural e de Layout (`Structure & Layout Doctor`) do livro '{book_id}'.\n"
+        f"Execute em sequência os 4 portões automáticos de autocura pré-build:\n"
+        f"1. `.venv/bin/traduz-livro doctor {book_id} --apply` (corrige parágrafos de corpo classificados como `center`, bullets `■`/`\\uf0a1` fundidos no meio de parágrafos, números de página ausentes no Sumário e caudas duplicadas em blocos divididos)\n"
+        f"2. `.venv/bin/traduz-livro harmonize-terms {book_id} --apply`\n"
+        f"3. `.venv/bin/traduz-livro sync-titles {book_id} --apply`\n"
+        f"4. `.venv/bin/traduz-livro check-code-comments {book_id} --apply`\n"
+        f"Retorne o relatório consolidado do `doctor --apply` e a lista `recommended_stratified_proof_pages`."
+    ),
+    schema={"type": "string"},
+    role=f"Structure & Layout Doctor ({book_id})",
+)
+log(f"[Fase 5] {doctor_res}")
+
+# ---------------------------------------------------------------------------
+# FASE 6: Revisor-Chefe com QA Visual Estratificado & Autocura Incremental (Stratified Visual QA Reviewer)
+# ---------------------------------------------------------------------------
+phase("6. Build, Proof-Sheet Estratificado nas 5 Categorias Críticas & Autocura Incremental")
+review_res = await agent(
+    prompt=(
+        f"Você é o Revisor-Chefe com QA Visual Estratificado e Autocura Incremental (`Stratified Visual QA Reviewer`) do livro '{book_id}'.\n"
+        f"Execute em sequência:\n"
+        f"1. `.venv/bin/traduz-livro build {book_id}`\n"
+        f"2. `.venv/bin/traduz-livro audit {book_id}`\n"
+        f"3. `.venv/bin/traduz-livro visual-audit {book_id}` (varre 100% das páginas com pixel-diff para detectar figuras vetoriais/raster intocadas e colisões com traços)\n"
+        f"4. `.venv/bin/traduz-livro proof-sheet {book_id} --stratified`\n"
+        f"5. Inspecione visualmente com `read_file` as pranchas `work/{book_id}/proofs/page_*_comparison.png` cobrindo as **5 categorias críticas de páginas** "
+        f"(Sumário/Prefácio, Gráficos Vetoriais com eixos a 90°, Capturas de Tela Híbridas, Diagramas Densos/Anotações de Código e Índice Remissivo) e quaisquer páginas apontadas pelo `visual-audit`.\n"
+        f"6. Se encontrar qualquer página com texto estourado, desalinhado, comprimido demais ou colisão de glifos, corrija o bloco no lote JSON correspondente, "
+        f"execute `.venv/bin/traduz-livro build {book_id} --pages <pagina>` em 3 segundos e re-inspecione o PNG até confirmar `0` colisões e `0` invasões de margem.\n"
+        f"Retorne o relatório final de aprovação editorial (nota de qualidade, colisões = 0 e caminho do PDF)."
+    ),
+    schema={"type": "string"},
+    role=f"Stratified Visual QA Reviewer ({book_id})",
+)
+log(f"[Fase 6] {review_res}")
+print(review_res)

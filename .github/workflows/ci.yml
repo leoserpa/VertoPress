@@ -1,0 +1,85 @@
+name: CI — VertoPress Regression & Quality Gate
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  regression-suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system OCR & PT-BR dictionary packages (Tesseract + Hunspell)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tesseract-ocr tesseract-ocr-eng tesseract-ocr-por hunspell-pt-br
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Python dependencies & CLI package
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install --no-deps -e .
+
+      - name: Verify CLI entrypoints (vertopress & traduz-livro)
+        run: |
+          vertopress --help
+          traduz-livro --help
+
+      - name: Run Full Automated Regression Test Suite
+        run: |
+          python -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Check Documentation Links & CLI Drift
+        run: |
+          python -c '
+          import pathlib, re, subprocess, sys
+          root = pathlib.Path(".")
+          md_files = [root / "README.md", root / "README.en.md", root / "AGENTS.md", root / "CHANGELOG.md"] + sorted((root / "docs").rglob("*.md"))
+          broken = []
+          for f in md_files:
+              txt = f.read_text(encoding="utf-8")
+              for m in re.finditer(r"\[[^\]]+\]\(([^)]+)\)", txt):
+                  href = m.group(1).split("#")[0].strip()
+                  if not href or href.startswith(("http://", "https://", "mailto:", "file://")):
+                      continue
+                  if not (f.parent / href).resolve().exists():
+                      broken.append((str(f), href))
+          help_out = subprocess.check_output([sys.executable, "cli.py", "--help"], text=True)
+          m_sub = re.search(r"\{([a-z0-9,\-]+)\}", help_out)
+          sub_count = len(m_sub.group(1).split(",")) if m_sub else 0
+          src_mods = len([p for p in (root / "src").glob("*.py") if p.name != "__init__.py"])
+          readme_pt = (root / "README.md").read_text(encoding="utf-8")
+          readme_en = (root / "README.en.md").read_text(encoding="utf-8")
+          drift = []
+          if f"{sub_count} subcomandos" not in readme_pt:
+              drift.append(f"README.md missing {sub_count} subcomandos")
+          if f"{sub_count} CLI subcommands" not in readme_en:
+              drift.append(f"README.en.md missing {sub_count} CLI subcommands")
+          if f"{src_mods} módulos" not in readme_pt:
+              drift.append(f"README.md missing {src_mods} módulos")
+          if f"{src_mods} modules" not in readme_en:
+              drift.append(f"README.en.md missing {src_mods} modules")
+          print(f"Checked {len(md_files)} docs | CLI subcommands={sub_count} | src modules={src_mods}")
+          if broken or drift:
+              print("Broken links:", broken)
+              print("Doc drift:", drift)
+              sys.exit(1)
+          '

@@ -1,0 +1,32 @@
+{
+  "profile_id": "springer",
+  "publisher_name": "Springer / LNCS",
+  "detection_keywords": [
+    "springer-verlag",
+    "springer international publishing",
+    "lecture notes in computer science",
+    "undergraduate texts in computer science",
+    "springer nature switzerland",
+    "springerlink"
+  ],
+  "typography": {
+    "body_serif_family": "Gelasio",
+    "heading_sans_family": "LiberationSans",
+    "code_mono_family": "JetBrainsMono",
+    "cover_display_condensed": false,
+    "cover_condense_ratio": 1.0
+  },
+  "palette": {
+    "index_letter_header_color": "#000000",
+    "toc_dingbat_square_color": "#004b87",
+    "diagram_accent_color": "#004b87",
+    "annotation_blue_color": "#004b87"
+  },
+  "layout_rules": {
+    "index_columns": 2,
+    "balance_last_index_page": true,
+    "preserve_callout_badges": true,
+    "strict_vertical_neighbor_clamping": true,
+    "booktabs_tables": true
+  }
+}
