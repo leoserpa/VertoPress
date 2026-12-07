@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 156" width="760" height="156" fill="none">
+  <!-- Clean Light Card -->
+  <rect x="1" y="1" width="758" height="154" rx="20" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.2"/>
+
+  <!-- Emblem Mark -->
+  <g transform="translate(28, 18)">
+    <rect x="4" y="4" width="112" height="112" rx="26" fill="#0F172A"/>
+    <rect x="4.75" y="4.75" width="110.5" height="110.5" rx="25.25" stroke="#334155" stroke-width="1.5"/>
+    <line x1="22" y1="95.5" x2="98" y2="95.5" stroke="#334155" stroke-width="1.2"/>
+    <circle cx="60" cy="95.5" r="2.4" fill="#10B981"/>
+    <path d="M27 28L46.5 28L60 76.5L52.5 91.5L27 28Z" fill="#CBD5E1"/>
+    <path d="M40.5 28L46.5 28L60 76.5L56.5 83.5L40.5 28Z" fill="#64748B"/>
+    <line x1="33.5" y1="38.5" x2="43" y2="38.5" stroke="#0F172A" stroke-width="2.2" stroke-linecap="round"/>
+    <line x1="36.5" y1="45.5" x2="45.5" y2="45.5" stroke="#0F172A" stroke-width="2.2" stroke-linecap="round"/>
+    <path d="M93 28L73.5 28L52.5 91.5L67.5 91.5L93 28Z" fill="#10B981"/>
+    <path d="M93 28L84.5 28L61.5 91.5L67.5 91.5L93 28Z" fill="#38BDF8" fill-opacity="0.85"/>
+    <path d="M60 76.5L52.5 91.5L67.5 91.5L60 76.5Z" fill="#065F46"/>
+    <line x1="73.5" y1="28" x2="52.5" y2="91.5" stroke="#E2E8F0" stroke-width="1.3"/>
+    <rect x="24.5" y="25.5" width="5" height="5" rx="1" fill="#0F172A" stroke="#CBD5E1" stroke-width="1.5"/>
+    <rect x="90.5" y="25.5" width="5" height="5" rx="1" fill="#0F172A" stroke="#38BDF8" stroke-width="1.5"/>
+  </g>
+
+  <!-- Crisp Editorial Wordmark -->
+  <text x="174" y="84" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="54" letter-spacing="-1.6">
+    <tspan font-weight="800" fill="#0F172A">Verto</tspan><tspan font-weight="400" fill="#059669">Press</tspan>
+  </text>
+
+  <!-- Technical Spec Rule + Tagline -->
+  <line x1="176" y1="99" x2="556" y2="99" stroke="#E2E8F0" stroke-width="1.2"/>
+  <text x="176" y="121" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="600" letter-spacing="2.0" fill="#475569">
+    VECTOR PDF TRANSLATION ENGINE · EN → PT-BR
+  </text>
+
+  <!-- Right-side Minimalist Spec Pill -->
+  <rect x="604" y="52" width="132" height="30" rx="15" fill="#ECFDF5" stroke="#059669" stroke-opacity="0.45" stroke-width="1.2"/>
+  <circle cx="621" cy="67" r="3.6" fill="#059669"/>
+  <text x="632" y="71.5" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="11.5" font-weight="700" letter-spacing="0.8" fill="#065F46">100% VECTOR</text>
+  <text x="670" y="102" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="11.5" font-weight="600" letter-spacing="1.2" fill="#64748B">AGPL-3.0 · CLI</text>
+</svg>

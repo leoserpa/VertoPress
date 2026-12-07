@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/vertopress-logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/brand/vertopress-logo-light.svg" />
+    <img alt="VertoPress — Vector PDF Translation Engine" src="assets/brand/vertopress-logo-light.svg" width="760" />
+  </picture>
+</p>
+
 # VertoPress — Editorial CLI Engine for Vector Technical PDF Book Translation (EN → PT-BR)
 
 > *(Formerly `Traduz_Livro` — the legacy `.venv/bin/traduz-livro` entrypoint remains available as a backwards-compatible alias for `.venv/bin/vertopress`.)*
