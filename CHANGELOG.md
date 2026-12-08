@@ -10,6 +10,9 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
   - Adicionado `_extract_yake_keyphrases` (Python puro em CPU, zero PyTorch e fallback gracioso) para descobrir automaticamente expressões técnicas de 2–3 palavras no `glossary.json` durante o `extract` (**226 testes passando**).
 
 ### Fixed
+- **Refinamentos de auditoria validados em produção** (`src/image_auditor.py`, `src/verifier_pdf_scans.py`, `tests/test_ocr_review_fixes.py`):
+  - `_extract_normalized_integers` passa a extrair dígitos de horários brasileiros (`10h06`, `6h30`) em diagramas.
+  - `scan_compiled_pdf_for_layout_collisions` evita falso positivo de badge em cabeçalhos de tabela brancos de 2–3 letras (`"How"`). (**228 testes passando**)
 - **Robustez, concorrência e paridade de dependências (Open Code Review)** (`src/image_inpaint.py`, `src/image_inpaint_lama.py`, `src/layout_doctor.py`, `src/pdf_builder.py`, `src/image_pipeline.py`, `src/verifier.py`, `src/term_fixer.py`, `src/tm_store.py`, `src/glossary_enforcer.py`, `pyproject.toml`, `requirements.txt`, `tests/test_ocr_review_fixes.py`):
   - Acionamento automático do LaMa ONNX no caminho padrão de `complex_art` com cache de sessão thread-safe (`threading.Lock`).
   - Proteção de tokens `<c>`/`<m>`/`<code>` no `layout_doctor` e em `verifier.py`, além de fechamento seguro de handles PDF e consistência de `--pages` em `pdf_builder.py`.

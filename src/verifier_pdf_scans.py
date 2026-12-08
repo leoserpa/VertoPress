@@ -115,7 +115,12 @@ def scan_compiled_pdf_for_layout_collisions(
                 for rl in rb.get("lines", []):
                     for sp in rl.get("spans", []):
                         stxt = (sp.get("text") or "").strip()
-                        if stxt and len(stxt) <= 3 and int(sp.get("color", 0)) == 0xFFFFFF:
+                        is_badge_token = bool(
+                            stxt
+                            and len(stxt) <= 3
+                            and (not stxt.isalpha() or len(stxt) == 1)
+                        )
+                        if is_badge_token and int(sp.get("color", 0)) == 0xFFFFFF:
                             white_callouts.append((stxt, pymupdf.Rect(sp["bbox"])))
 
             # Audita colisões de callout contra os glifos efetivamente renderizados no PDF compilado

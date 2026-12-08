@@ -326,6 +326,41 @@ class TestOpenCodeReviewFixes(unittest.TestCase):
         term_names = [t["term_en"] for t in terms]
         self.assertIn("Large Language Model (LLM)", term_names)
 
+    def test_image_auditor_extract_normalized_integers_supports_br_time_format(self) -> None:
+        from src.image_auditor import _extract_normalized_integers
+
+        self.assertEqual(_extract_normalized_integers("10h06 - Cancela corrida"), {"10", "06"})
+        self.assertEqual(_extract_normalized_integers("6h30 · 11 de out. de 2020"), {"30", "11", "2020"})
+
+    def test_layout_collision_scanner_ignores_3char_alphabetic_white_table_headers(self) -> None:
+        from src.verifier_pdf_scans import scan_compiled_pdf_for_layout_collisions
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_pdf = root / "src.pdf"
+            out_pdf = root / "out.pdf"
+            for pdf_p, txt in ((src_pdf, "How"), (out_pdf, "Como")):
+                with pymupdf.open() as d:
+                    d.new_page()  # p1 (capa ignorada)
+                    pg = d.new_page()
+                    pg.draw_rect(pymupdf.Rect(100, 100, 180, 120), fill=(0.1, 0.1, 0.1))
+                    pg.insert_text((105, 114), txt, fontsize=10, color=(1, 1, 1))
+                    d.save(str(pdf_p))
+
+            blocks = [
+                {
+                    "id": "p002_b001",
+                    "page": 2,
+                    "type": "DIAGRAM_LABEL",
+                    "color": "#ffffff",
+                    "bbox": [105.0, 104.0, 150.0, 116.0],
+                    "source_text": "How",
+                    "translated_text": "Como",
+                }
+            ]
+            col = scan_compiled_pdf_for_layout_collisions(src_pdf, out_pdf, blocks)
+            self.assertEqual(col["callout_badge_collisions"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

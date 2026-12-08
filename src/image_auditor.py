@@ -99,9 +99,14 @@ def _strip_tags(text: str) -> str:
 
 
 def _extract_normalized_integers(text: str) -> set:
-    """Extrai inteiros >= 2 dígitos normalizando separadores de milhar (ex: `1,000` / `1.000` -> `1000`) sem fundir decimais."""
+    """Extrai inteiros >= 2 dígitos normalizando separadores de milhar (ex: `1,000` / `1.000` -> `1000`) e horários BR (`10h06`)."""
     norm = _THOUSANDS_RE.sub(lambda m: m.group(0).replace(",", "").replace(".", ""), text or "")
-    return set(re.findall(r"\b\d{2,}\b", norm))
+    nums = set(re.findall(r"\b\d{2,}\b", norm))
+    for hh, mm in re.findall(r"\b(\d{1,2})h(\d{2})\b", norm):
+        if len(hh) >= 2:
+            nums.add(hh)
+        nums.add(mm)
+    return nums
 
 
 def _check_span_markup(raw: str) -> Optional[Dict[str, Any]]:
