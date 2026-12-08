@@ -489,7 +489,14 @@ def _surgical_erase_region(
 
         mask[(ry1 - py1):(ry2 - py1), (rx1 - px1):(rx2 - px1)] = inner_mask
 
-        patch_bgr = cv2.cvtColor(patch, cv2.COLOR_RGB2BGR)
-        inpainted_bgr = cv2.inpaint(patch_bgr, mask, inpaintRadius=4, flags=cv2.INPAINT_NS)
-        img_rgb[py1:py2, px1:px2] = cv2.cvtColor(inpainted_bgr, cv2.COLOR_BGR2RGB)
+        lama_out = None
+        if region.get("bg_type") == "complex_art" and (px2 - px1) * (py2 - py1) >= 1200:
+            from .image_inpaint_lama import inpaint_patch_lama_onnx
+            lama_out = inpaint_patch_lama_onnx(patch, mask)
+        if lama_out is not None:
+            img_rgb[py1:py2, px1:px2] = lama_out
+        else:
+            patch_bgr = cv2.cvtColor(patch, cv2.COLOR_RGB2BGR)
+            inpainted_bgr = cv2.inpaint(patch_bgr, mask, inpaintRadius=4, flags=cv2.INPAINT_NS)
+            img_rgb[py1:py2, px1:px2] = cv2.cvtColor(inpainted_bgr, cv2.COLOR_BGR2RGB)
 

@@ -59,6 +59,18 @@ def parse_term_fix_rules(raw_lines: Sequence[str]) -> List[TermFixRule]:
     if not parsed:
         raise ValueError("Nenhuma regra válida informada.")
 
+    # Garante unicidade: uma mesma forma de busca não pode apontar para substituições conflitantes
+    seen_forms: Dict[str, str] = {}
+    for rule in parsed:
+        for form in rule.find_forms:
+            low = form.lower()
+            prev = seen_forms.get(low)
+            if prev is not None and prev != rule.replace:
+                raise ValueError(
+                    f"Regra conflitante para {form!r}: {prev!r} vs {rule.replace!r}."
+                )
+            seen_forms[low] = rule.replace
+
     # Garante idempotência: nenhum `replace` pode casar com nenhum `find` de qualquer regra
     all_patterns: List[Tuple[str, re.Pattern]] = [
         (form, _compile_form_pattern(form))
@@ -197,7 +209,9 @@ def run_term_fix(
                         blk["translated_text"] = new_trn
                         bf_dirty = True
             if apply and bf_dirty:
-                bf.write_text(json.dumps(bdata, indent=2, ensure_ascii=False), encoding="utf-8")
+                from .tm_store import _atomic_write_json
+
+                _atomic_write_json(bf, bdata)
 
     # 2. Sumário (toc.json)
     toc_path = project_dir / "toc.json"
@@ -229,7 +243,9 @@ def run_term_fix(
                         ent[toc_key] = new_tt
                         toc_dirty = True
         if apply and toc_dirty:
-            toc_path.write_text(json.dumps(tdata, indent=2, ensure_ascii=False), encoding="utf-8")
+            from .tm_store import _atomic_write_json
+
+            _atomic_write_json(toc_path, tdata)
 
     # 3. Diagramas (images_manifest.json)
     im_path = project_dir / "images" / "images_manifest.json"
@@ -263,7 +279,9 @@ def run_term_fix(
                         reg["translated_text"] = new_tt
                         im_dirty = True
         if apply and im_dirty:
-            im_path.write_text(json.dumps(mdata, indent=2, ensure_ascii=False), encoding="utf-8")
+            from .tm_store import _atomic_write_json
+
+            _atomic_write_json(im_path, mdata)
 
     sorted_pages = sorted(affected_pages)
     return {

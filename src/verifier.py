@@ -420,25 +420,34 @@ def verify_single_batch(
             })
 
         # Detector de títulos de passos em inglês antes de ':' (regex + lingua-language-detector)
-        if b.get("type") == "PROSE" and ":" in plain_cur_chk[:100]:
-            step_head = plain_cur_chk.split(":", 1)[0].strip()
-            regex_hit = (
-                _en_step_verb_re.match(step_head)
-                and not _pt_step_follow_re.match(step_head)
-                and len(step_head.split()) >= 2
-                and _en_step_cue_re.search(step_head)
+        # Remove blocos protegidos (<c>/<m>/<code>) antes de fatiar em ':' para evitar falsos positivos em código/URLs
+        if b.get("type") == "PROSE":
+            unprotected_cur = re.sub(
+                r"<(?:c|m|code)\b[^>]*>.*?</(?:c|m|code)>",
+                " ",
+                cur,
+                flags=re.IGNORECASE | re.DOTALL,
             )
-            lingua_hit = (
-                detect_residual_english(step_head, min_confidence=0.90, min_words=2)
-                if not regex_hit and len(step_head.split()) >= 2
-                else None
-            )
-            if regex_hit or lingua_hit is not None:
-                english_step_heading_warnings.append({
-                    "id": bid,
-                    "heading": step_head,
-                    "en_confidence": lingua_hit["en_confidence"] if lingua_hit else 1.0,
-                })
+            unprotected_plain = re.sub(r"<[^>]+>", "", unprotected_cur).strip()
+            if ":" in unprotected_plain[:100]:
+                step_head = unprotected_plain.split(":", 1)[0].strip()
+                regex_hit = (
+                    _en_step_verb_re.match(step_head)
+                    and not _pt_step_follow_re.match(step_head)
+                    and len(step_head.split()) >= 2
+                    and _en_step_cue_re.search(step_head)
+                )
+                lingua_hit = (
+                    detect_residual_english(step_head, min_confidence=0.90, min_words=2)
+                    if not regex_hit and len(step_head.split()) >= 2
+                    else None
+                )
+                if regex_hit or lingua_hit is not None:
+                    english_step_heading_warnings.append({
+                        "id": bid,
+                        "heading": step_head,
+                        "en_confidence": lingua_hit["en_confidence"] if lingua_hit else 1.0,
+                    })
 
         # Detector estatístico (lingua) de frases/parágrafos de prosa inteiros ainda em inglês
         if b.get("type") == "PROSE":

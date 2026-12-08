@@ -130,6 +130,11 @@ def build_translated_pdf(
                     src_probe.close()
                     out_probe.close()
                     doc = pymupdf.open(str(source_pdf))
+                    incremental_mode = True
+                    try:
+                        orig_page_labels = doc.get_page_labels() or []
+                    except Exception:
+                        orig_page_labels = []
             except Exception:
                 src_probe.close()
                 if out_probe is not None:
@@ -147,435 +152,436 @@ def build_translated_pdf(
         except Exception:
             orig_page_labels = []
 
-    archive = get_font_archive()
+    try:
+        archive = get_font_archive()
 
-    # 1. Substitui imagens rasterizadas traduzidas (capa, diagramas, figuras)
-    images_dir = project_dir / "images"
-    images_manifest_path = images_dir / "images_manifest.json"
-    replaced_images_count = 0
+        # 1. Substitui imagens rasterizadas traduzidas (capa, diagramas, figuras)
+        images_dir = project_dir / "images"
+        images_manifest_path = images_dir / "images_manifest.json"
+        replaced_images_count = 0
 
-    if images_manifest_path.exists():
-        img_manifest = json.loads(images_manifest_path.read_text(encoding="utf-8"))
-        for img_entry in img_manifest.get("images", []):
-            if not img_entry.get("has_translatable_text"):
+        if images_manifest_path.exists():
+            img_manifest = json.loads(images_manifest_path.read_text(encoding="utf-8"))
+            for img_entry in img_manifest.get("images", []):
+                if not img_entry.get("has_translatable_text"):
+                    continue
+                if incremental_mode and only_pages_set and not any(p in only_pages_set for p in img_entry.get("pages", [])):
+                    continue
+                trans_file = img_entry.get("translated_file")
+                if not trans_file:
+                    continue
+                trans_path = images_dir / trans_file
+                img_pages = [int(p) for p in (img_entry.get("pages") or [])]
+                if trans_path.exists() and img_pages:
+                    xref = int(img_entry["xref"])
+                    pages_to_update = (
+                        [p for p in img_pages if p in only_pages_set]
+                        if (incremental_mode and only_pages_set)
+                        else [img_pages[0]]
+                    )
+                    replaced_this_img = False
+                    for target_pnum in pages_to_update:
+                        if not (1 <= target_pnum <= len(doc)):
+                            continue
+                        page_obj = doc[target_pnum - 1]
+                        # Em modo incremental, doc.insert_pdf() reatribui o xref da imagem na página recém-copiada;
+                        # resolve o xref real caso o xref original não exista na página.
+                        page_xrefs = [im[0] for im in page_obj.get_images(full=True)]
+                        target_xref = xref
+                        if target_xref not in page_xrefs and len(page_xrefs) == 1:
+                            target_xref = page_xrefs[0]
+                        elif target_xref not in page_xrefs and src_doc_for_incremental is not None:
+                            # Compara dimensões/bbox com a página original para identificar o xref correspondente
+                            orig_page = src_doc_for_incremental[target_pnum - 1]
+                            orig_rects = orig_page.get_image_rects(xref)
+                            if orig_rects:
+                                o_r = orig_rects[0]
+                                for cand_xref in page_xrefs:
+                                    c_rects = page_obj.get_image_rects(cand_xref)
+                                    if c_rects and abs(c_rects[0].x0 - o_r.x0) < 2.0 and abs(c_rects[0].y0 - o_r.y0) < 2.0:
+                                        target_xref = cand_xref
+                                        break
+                        try:
+                            page_obj.replace_image(target_xref, filename=str(trans_path))
+                            replaced_this_img = True
+                        except Exception:
+                            pass
+                    if replaced_this_img:
+                        replaced_images_count += 1
+                        if replaced_images_count % 25 == 0:
+                            pymupdf.TOOLS.store_shrink(100)
+
+        # 2. Agrupa blocos de texto por página e atualiza o cache de Memória de Tradução deste livro
+        all_blocks = load_all_project_blocks(book_id)
+        tm_total_entries = update_tm_cache(all_blocks, pdf_stem=source_pdf.stem)
+        blocks_by_page: Dict[int, List[Dict[str, Any]]] = {}
+        for b in all_blocks:
+            p_b = int(b["page"])
+            if incremental_mode and only_pages_set and p_b not in only_pages_set:
                 continue
-            if incremental_mode and only_pages_set and not any(p in only_pages_set for p in img_entry.get("pages", [])):
-                continue
-            trans_file = img_entry.get("translated_file")
-            if not trans_file:
-                continue
-            trans_path = images_dir / trans_file
-            img_pages = [int(p) for p in (img_entry.get("pages") or [])]
-            if trans_path.exists() and img_pages:
-                xref = int(img_entry["xref"])
-                pages_to_update = (
-                    [p for p in img_pages if p in only_pages_set]
-                    if (incremental_mode and only_pages_set)
-                    else [img_pages[0]]
-                )
-                replaced_this_img = False
-                for target_pnum in pages_to_update:
-                    if not (1 <= target_pnum <= len(doc)):
-                        continue
-                    page_obj = doc[target_pnum - 1]
-                    # Em modo incremental, doc.insert_pdf() reatribui o xref da imagem na página recém-copiada;
-                    # resolve o xref real caso o xref original não exista na página.
-                    page_xrefs = [im[0] for im in page_obj.get_images(full=True)]
-                    target_xref = xref
-                    if target_xref not in page_xrefs and len(page_xrefs) == 1:
-                        target_xref = page_xrefs[0]
-                    elif target_xref not in page_xrefs and src_doc_for_incremental is not None:
-                        # Compara dimensões/bbox com a página original para identificar o xref correspondente
-                        orig_page = src_doc_for_incremental[target_pnum - 1]
-                        orig_rects = orig_page.get_image_rects(xref)
-                        if orig_rects:
-                            o_r = orig_rects[0]
-                            for cand_xref in page_xrefs:
-                                c_rects = page_obj.get_image_rects(cand_xref)
-                                if c_rects and abs(c_rects[0].x0 - o_r.x0) < 2.0 and abs(c_rects[0].y0 - o_r.y0) < 2.0:
-                                    target_xref = cand_xref
-                                    break
-                    try:
-                        page_obj.replace_image(target_xref, filename=str(trans_path))
-                        replaced_this_img = True
-                    except Exception:
-                        pass
-                if replaced_this_img:
-                    replaced_images_count += 1
-                    if replaced_images_count % 25 == 0:
-                        pymupdf.TOOLS.store_shrink(100)
+            blocks_by_page.setdefault(p_b, []).append(b)
 
-    # 2. Agrupa blocos de texto por página e atualiza o cache de Memória de Tradução deste livro
-    all_blocks = load_all_project_blocks(book_id)
-    tm_total_entries = update_tm_cache(all_blocks, pdf_stem=source_pdf.stem)
-    blocks_by_page: Dict[int, List[Dict[str, Any]]] = {}
-    for b in all_blocks:
-        p_b = int(b["page"])
-        if incremental_mode and only_pages_set and p_b not in only_pages_set:
-            continue
-        blocks_by_page.setdefault(p_b, []).append(b)
+        typeset_stats = {"tier_1": 0, "tier_2_condensed": 0, "tier_3_scaled": 0, "total_blocks": 0, "min_scale": 1.0}
 
-    typeset_stats = {"tier_1": 0, "tier_2_condensed": 0, "tier_3_scaled": 0, "total_blocks": 0, "min_scale": 1.0}
+        for page_num, page_blocks in sorted(blocks_by_page.items()):
+            page = doc[page_num - 1]
 
-    for page_num, page_blocks in sorted(blocks_by_page.items()):
-        page = doc[page_num - 1]
-
-        # Coleta todas as bboxes de texto existentes na página (incluindo blocos travados como código/matemática
-        # e spans SKIP não traduzidos como números de página inline no Sumário), EXCLUINDO blocos marcados como
-        # [REDACT_ONLY] ou [REMOVE_WATERMARK] para que caixas apagadas/mescladas jamais travem blocos vizinhos!
-        raw_dict = page.get_text("dict", flags=PDF_EXTRACT_TEXT_FLAGS)
-        redacted_only_rects = [
-            pymupdf.Rect(pb["bbox"])
-            for pb in page_blocks
-            if pb.get("translated_text") in ("[REDACT_ONLY]", "[REMOVE_WATERMARK]")
-        ]
-        pb_rects = [pymupdf.Rect(pb["bbox"]) for pb in page_blocks]
-        all_page_bboxes: List[List[float]] = []
-        for rb in raw_dict.get("blocks", []):
-            if rb.get("type") != 0:
-                continue
-            rb_r = pymupdf.Rect(rb["bbox"])
-            if not any(rb_r.intersects(rr) for rr in redacted_only_rects) and not any(rb_r.intersects(pr) for pr in pb_rects):
-                all_page_bboxes.append(list(rb["bbox"]))
-            for r_ln in rb.get("lines", []):
-                for r_sp in r_ln.get("spans", []):
-                    if not (r_sp.get("text") or "").strip() or not r_sp.get("bbox"):
-                        continue
-                    sp_r = pymupdf.Rect(r_sp["bbox"])
-                    if any(sp_r.intersects(rr) for rr in redacted_only_rects):
-                        continue
-                    # Se um span isolado (ex: número de página '1', '17', '128' no Sumário) não está dentro de nenhum
-                    # bloco traduzido, adiciona sua bbox exata para que o texto traduzido trave antes dele!
-                    if not any(sp_r.intersects(pr) for pr in pb_rects):
-                        all_page_bboxes.append([float(v) for v in r_sp["bbox"]])
-        for pb in page_blocks:
-            if pb.get("translated_text") in ("[REDACT_ONLY]", "[REMOVE_WATERMARK]"):
-                continue
-            if pb["bbox"] not in all_page_bboxes:
-                all_page_bboxes.append(pb["bbox"])
-
-        # 2a. Preserva números gigantes decorativos de abertura de capítulo (ex: '1', '2' em cinza claro sz >= 70pt)
-        # que ficam atrás do título do capítulo e seriam apagados pela redaction da bbox do título!
-        bg_watermark_glyphs: List[Dict[str, Any]] = []
-        redact_rects_for_page = [
-            pymupdf.Rect(b.get("redact_bbox", b["bbox"]))
-            for b in page_blocks
-            if b.get("translated_text") != "[REMOVE_WATERMARK]"
-        ]
-        if page_num > 1:
+            # Coleta todas as bboxes de texto existentes na página (incluindo blocos travados como código/matemática
+            # e spans SKIP não traduzidos como números de página inline no Sumário), EXCLUINDO blocos marcados como
+            # [REDACT_ONLY] ou [REMOVE_WATERMARK] para que caixas apagadas/mescladas jamais travem blocos vizinhos!
+            raw_dict = page.get_text("dict", flags=PDF_EXTRACT_TEXT_FLAGS)
+            redacted_only_rects = [
+                pymupdf.Rect(pb["bbox"])
+                for pb in page_blocks
+                if pb.get("translated_text") in ("[REDACT_ONLY]", "[REMOVE_WATERMARK]")
+            ]
+            pb_rects = [pymupdf.Rect(pb["bbox"]) for pb in page_blocks]
+            all_page_bboxes: List[List[float]] = []
             for rb in raw_dict.get("blocks", []):
                 if rb.get("type") != 0:
                     continue
-                for ln in rb.get("lines", []):
-                    for sp in ln.get("spans", []):
-                        sp_sz = float(sp.get("size", 0.0))
-                        sp_txt = sp.get("text", "").strip()
-                        if sp_sz >= 70.0 and sp_txt and len(sp_txt) <= 3:
-                            sp_r = pymupdf.Rect(sp.get("bbox", (0, 0, 0, 0)))
-                            if any(sp_r.intersects(rr) for rr in redact_rects_for_page):
-                                c_int = int(sp.get("color", 0))
-                                rgb = (
-                                    ((c_int >> 16) & 255) / 255.0,
-                                    ((c_int >> 8) & 255) / 255.0,
-                                    (c_int & 255) / 255.0,
-                                )
-                                bg_watermark_glyphs.append({
-                                    "origin": sp.get("origin", (sp_r.x0, sp_r.y1 - sp_sz * 0.15)),
-                                    "bbox": sp_r,
-                                    "text": sp_txt,
-                                    "fontsize": sp_sz,
-                                    "color": rgb,
-                                })
-
-        # Coleta clusters matemáticos vetoriais inline (operadores grandes ∑/∫/∏/√ com limites,
-        # símbolos de fontes matemáticas puras como ∂/∇/∞ e frações empilhadas com barra vetorial)
-        # para impedir que redactions retangulares de parágrafos vizinhos apaguem glifos matemáticos!
-        protected_math_clusters = collect_protected_inline_math_clusters(page, raw_dict)
-        protected_math_rects_used: List[pymupdf.Rect] = []
-
-        # Adiciona anotações de redaction sem preenchimento (fill=None) apenas nos blocos que serão substituídos
-        watermark_rects: List[pymupdf.Rect] = []
-        for b in page_blocks:
-            src_plain = (b.get("source_text") or "").strip()
-            trn_plain = (b.get("translated_text") or "").strip()
-            # Na capa e folhas de rosto (páginas 1..5), se o texto traduzido é idêntico ao original
-            # (ex: 'grokking', 'Machine', 'Learning', 'Luis G. Serrano', 'M A N N I N G'), preserva
-            # os glifos originais da fonte display embutida — desde que nenhum outro bloco traduzido
-            # da mesma página tenha redact_bbox colado a <2.0pt (o que apagaria seus glifos).
-            if page_num <= 5 and src_plain and trn_plain == src_plain and "<" not in src_plain:
-                if page_num == 1:
-                    b["skip_redact"] = True
-                else:
-                    br = pymupdf.Rect(b["bbox"])
-                    near_other = False
-                    for ob in page_blocks:
-                        if ob is b or ob.get("skip_redact"):
+                rb_r = pymupdf.Rect(rb["bbox"])
+                if not any(rb_r.intersects(rr) for rr in redacted_only_rects) and not any(rb_r.intersects(pr) for pr in pb_rects):
+                    all_page_bboxes.append(list(rb["bbox"]))
+                for r_ln in rb.get("lines", []):
+                    for r_sp in r_ln.get("spans", []):
+                        if not (r_sp.get("text") or "").strip() or not r_sp.get("bbox"):
                             continue
-                        osrc = (ob.get("source_text") or "").strip()
-                        otrn = (ob.get("translated_text") or "").strip()
-                        if osrc and otrn == osrc and "<" not in osrc:
+                        sp_r = pymupdf.Rect(r_sp["bbox"])
+                        if any(sp_r.intersects(rr) for rr in redacted_only_rects):
                             continue
-                        or_rect = pymupdf.Rect(ob.get("redact_bbox", ob["bbox"]))
-                        if pymupdf.Rect(or_rect.x0 - 2.0, or_rect.y0 - 2.0, or_rect.x1 + 2.0, or_rect.y1 + 2.0).intersects(br):
-                            near_other = True
-                            break
-                    if not near_other:
-                        b["skip_redact"] = True
-            if b.get("skip_redact"):
-                continue
-            rx0, ry0, rx1, ry1 = b.get("redact_bbox", b["bbox"])
-            if b.get("translated_text") == "[REMOVE_WATERMARK]":
-                w_rect = pymupdf.Rect(rx0 - 2.0, ry0 - 2.0, rx1 + 2.0, ry1 + 4.0)
-                watermark_rects.append(w_rect)
-                page.add_redact_annot(w_rect, fill=(1, 1, 1))
-            elif b.get("translated_text") == "[REDACT_ONLY]":
-                page.add_redact_annot(pymupdf.Rect(rx0, ry0, rx1, ry1), fill=None)
-            else:
-                # Encolhe verticalmente 1.2pt quando a caixa tem altura normal (>5pt) para que a redaction
-                # de uma linha jamais apague glifos de uma linha vizinha colada acima ou abaixo!
-                v_inset = 1.2 if (ry1 - ry0) > 5.0 else 0.0
-                r_rect = pymupdf.Rect(rx0 - 0.3, ry0 + v_inset, rx1 + 0.3, ry1 - v_inset)
-                # Nunca apaga operadores/símbolos matemáticos vetoriais inline (∑, ∫, ∏, √, ∂, ∇, ∞, frações)
-                # que não constam no texto traduzido do bloco
-                block_holes = [
-                    hr for hr, hsyms in protected_math_clusters
-                    if r_rect.intersects(hr) and should_preserve_math_cluster(hsyms, trn_plain)
-                ]
-                if block_holes:
-                    protected_math_rects_used.extend(block_holes)
-                    sub_rects = subtract_protected_rects(r_rect, block_holes)
-                    if not sub_rects:
-                        # Bloco 100% coberto por cluster matemático protegido: não redige nem redesenha por cima
+                        # Se um span isolado (ex: número de página '1', '17', '128' no Sumário) não está dentro de nenhum
+                        # bloco traduzido, adiciona sua bbox exata para que o texto traduzido trave antes dele!
+                        if not any(sp_r.intersects(pr) for pr in pb_rects):
+                            all_page_bboxes.append([float(v) for v in r_sp["bbox"]])
+            for pb in page_blocks:
+                if pb.get("translated_text") in ("[REDACT_ONLY]", "[REMOVE_WATERMARK]"):
+                    continue
+                if pb["bbox"] not in all_page_bboxes:
+                    all_page_bboxes.append(pb["bbox"])
+
+            # 2a. Preserva números gigantes decorativos de abertura de capítulo (ex: '1', '2' em cinza claro sz >= 70pt)
+            # que ficam atrás do título do capítulo e seriam apagados pela redaction da bbox do título!
+            bg_watermark_glyphs: List[Dict[str, Any]] = []
+            redact_rects_for_page = [
+                pymupdf.Rect(b.get("redact_bbox", b["bbox"]))
+                for b in page_blocks
+                if b.get("translated_text") != "[REMOVE_WATERMARK]"
+            ]
+            if page_num > 1:
+                for rb in raw_dict.get("blocks", []):
+                    if rb.get("type") != 0:
+                        continue
+                    for ln in rb.get("lines", []):
+                        for sp in ln.get("spans", []):
+                            sp_sz = float(sp.get("size", 0.0))
+                            sp_txt = sp.get("text", "").strip()
+                            if sp_sz >= 70.0 and sp_txt and len(sp_txt) <= 3:
+                                sp_r = pymupdf.Rect(sp.get("bbox", (0, 0, 0, 0)))
+                                if any(sp_r.intersects(rr) for rr in redact_rects_for_page):
+                                    c_int = int(sp.get("color", 0))
+                                    rgb = (
+                                        ((c_int >> 16) & 255) / 255.0,
+                                        ((c_int >> 8) & 255) / 255.0,
+                                        (c_int & 255) / 255.0,
+                                    )
+                                    bg_watermark_glyphs.append({
+                                        "origin": sp.get("origin", (sp_r.x0, sp_r.y1 - sp_sz * 0.15)),
+                                        "bbox": sp_r,
+                                        "text": sp_txt,
+                                        "fontsize": sp_sz,
+                                        "color": rgb,
+                                    })
+
+            # Coleta clusters matemáticos vetoriais inline (operadores grandes ∑/∫/∏/√ com limites,
+            # símbolos de fontes matemáticas puras como ∂/∇/∞ e frações empilhadas com barra vetorial)
+            # para impedir que redactions retangulares de parágrafos vizinhos apaguem glifos matemáticos!
+            protected_math_clusters = collect_protected_inline_math_clusters(page, raw_dict)
+            protected_math_rects_used: List[pymupdf.Rect] = []
+
+            # Adiciona anotações de redaction sem preenchimento (fill=None) apenas nos blocos que serão substituídos
+            watermark_rects: List[pymupdf.Rect] = []
+            for b in page_blocks:
+                src_plain = (b.get("source_text") or "").strip()
+                trn_plain = (b.get("translated_text") or "").strip()
+                # Na capa e folhas de rosto (páginas 1..5), se o texto traduzido é idêntico ao original
+                # (ex: 'grokking', 'Machine', 'Learning', 'Luis G. Serrano', 'M A N N I N G'), preserva
+                # os glifos originais da fonte display embutida — desde que nenhum outro bloco traduzido
+                # da mesma página tenha redact_bbox colado a <2.0pt (o que apagaria seus glifos).
+                if page_num <= 5 and src_plain and trn_plain == src_plain and "<" not in src_plain:
+                    if page_num == 1:
                         b["skip_redact"] = True
                     else:
-                        for sub_r in sub_rects:
-                            page.add_redact_annot(sub_r, fill=None)
-                else:
-                    page.add_redact_annot(r_rect, fill=None)
-
-        # Aplica a remoção APENAS do texto, preservando 100% de imagens e gráficos vetoriais de fundo
-        # Captura links ANTES de apply_redactions(), pois o PyMuPDF remove anotações /Link sobre texto redigido!
-        pre_redact_links = [
-            dict(lnk) for lnk in page.get_links() if lnk.get("from")
-        ]
-        pre_redact_link_rects = [pymupdf.Rect(lnk["from"]) for lnk in pre_redact_links]
-        pre_redact_span_rects = [
-            pymupdf.Rect(sp["bbox"])
-            for rb in raw_dict.get("blocks", [])
-            if rb.get("type") == 0
-            for ln in rb.get("lines", [])
-            for sp in ln.get("spans", [])
-            if (sp.get("text") or "").strip() and sp.get("bbox")
-        ]
-        page.apply_redactions(
-            images=pymupdf.PDF_REDACT_IMAGE_NONE,
-            graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
-        )
-        page_light_fills = _strip_underlines_and_inline_pills(
-            page,
-            page_blocks,
-            pre_redact_span_rects=pre_redact_span_rects,
-            pre_redact_link_rects=pre_redact_link_rects,
-            protected_math_rects=protected_math_rects_used,
-        )
-
-        # Cobre mini-ícones raster inline (<=24x24pt, ex.: ícone de engrenagem no meio de uma frase)
-        # completamente embutidos no redact_bbox de um parágrafo PROSE traduzido, evitando que o ícone
-        # na coordenada X original em inglês fique sobreposto às palavras traduzidas em PT-BR.
-        prose_redact_rects = [
-            pymupdf.Rect(b.get("redact_bbox", b["bbox"]))
-            for b in page_blocks
-            if b.get("type") == "PROSE"
-            and not b.get("skip_redact")
-            and not b.get("is_image_overlay")
-            and b.get("translated_text") not in ("[REDACT_ONLY]", "[REMOVE_WATERMARK]")
-        ]
-        if prose_redact_rects:
-            for img_info in page.get_images(full=True):
-                ixref = img_info[0]
-                for ir in page.get_image_rects(ixref):
-                    if ir.is_empty or ir.width > 24.0 or ir.height > 24.0:
-                        continue
-                    if any(pr.contains(ir) for pr in prose_redact_rects):
-                        icon_bg = resolve_background_fill_rgb(ir, page_light_fills)
-                        pad_ir = pymupdf.Rect(ir.x0 - 0.5, ir.y0 - 0.5, ir.x1 + 0.5, ir.y1 + 0.5)
-                        page.draw_rect(pad_ir, color=icon_bg, fill=icon_bg)
-
-        # Restaura números gigantes decorativos de capítulo no fundo (100% vetoriais na fonte original!)
-        if bg_watermark_glyphs:
-            with pymupdf.open(str(source_pdf)) as orig_wm_doc:
-                for bg_g in bg_watermark_glyphs:
-                    bg_bbox = bg_g.get("bbox")
-                    restored_vec = False
-                    if bg_bbox is not None:
-                        bg_r = pymupdf.Rect(bg_bbox) & page.rect
-                        # Recorta abaixo do topo da primeira caixa redigida que intersecta o glifo gigante
-                        # (descendentes vazios de fontes display >=70pt não devem copiar texto original abaixo!)
-                        hit_rrs = [rr for rr in redact_rects_for_page if bg_r.intersects(rr)]
-                        if hit_rrs:
-                            min_rr_y0 = min(rr.y0 for rr in hit_rrs)
-                            if min_rr_y0 > bg_r.y0 + 30.0:
-                                bg_r = pymupdf.Rect(bg_r.x0, bg_r.y0, bg_r.x1, min(bg_r.y1, min_rr_y0 - 1.5))
-                        vis_rects = subtract_protected_rects(bg_r, redact_rects_for_page)
-                        if vis_rects:
-                            for vr in vis_rects:
-                                if vr.width >= 4.0 and vr.height >= 4.0:
-                                    page.show_pdf_page(vr, orig_wm_doc, page_num - 1, clip=vr)
-                            restored_vec = True
-                    if not restored_vec:
-                        page.insert_text(
-                            bg_g["origin"],
-                            bg_g["text"],
-                            fontsize=bg_g["fontsize"],
-                            fontname="tibo",
-                            color=bg_g["color"],
-                        )
-
-        # Se houver marcas d'água removidas, cobre também o sublinhado vetorial e remove o hyperlink da marca d'água
-        for w_rect in watermark_rects:
-            w_bg = resolve_background_fill_rgb(w_rect, page_light_fills)
-            page.draw_rect(w_rect, color=w_bg, fill=w_bg)
-            for lnk in page.get_links():
-                if pymupdf.Rect(lnk.get("from", (0, 0, 0, 0))).intersects(w_rect):
-                    page.delete_link(lnk)
-
-        # 2b. Diagrama cada bloco traduzido em Português do Brasil guiado pelas barreiras vetoriais reais da página
-        sync_dropcap_paragraph_scales(page_blocks)
-        try:
-            page_drawings = page.get_drawings()
-        except Exception:
-            page_drawings = []
-        vec_obstacles = extract_page_vector_obstacles(page, drawings=page_drawings)
-        partial_img_rects = [
-            ir
-            for im in page.get_images(full=True)
-            for ir in page.get_image_rects(im[0])
-            if ir.width < page.rect.width * 0.92 or ir.height < page.rect.height * 0.88
-        ]
-        all_page_fills: List[Tuple[pymupdf.Rect, Tuple[float, float, float]]] = list(page_light_fills)
-        for d in page_drawings:
-            dr = pymupdf.Rect(d.get("rect", (0, 0, 0, 0)))
-            fill = d.get("fill")
-            if fill and len(fill) >= 3 and dr.width >= 10.0 and dr.height >= 8.0 and not (dr.width > page.rect.width * 0.92 and dr.height > page.rect.height * 0.88):
-                all_page_fills.append((dr, (float(fill[0]), float(fill[1]), float(fill[2]))))
-        for pb in page_blocks:
-            pb_r = pymupdf.Rect(pb["bbox"])
-            if partial_img_rects and any(pb_r.intersects(ir) for ir in partial_img_rects):
-                pb["_in_raster_image"] = True
-        equalize_sibling_box_scales(page_blocks, all_page_bboxes, page.rect, archive, vector_obstacles=vec_obstacles)
-        for b in page_blocks:
-            if b.get("erase_vector_drawings"):
-                er = b.get("erase_rect") or [b["bbox"][0] - 6.0, b["bbox"][1] - 4.0, b["bbox"][2] + 6.0, b["bbox"][3] + 4.0]
-                er_rect = pymupdf.Rect(er[0], er[1], er[2], er[3])
-                er_bg = resolve_background_fill_rgb(er_rect, all_page_fills)
-                page.draw_rect(
-                    er_rect,
-                    color=er_bg,
-                    fill=er_bg,
-                )
-            target_rect = compute_smart_target_rect(b, all_page_bboxes, page.rect, vector_obstacles=vec_obstacles)
-            res = typeset_block_on_page(page, b, target_rect, archive)
-            if b.get("index_letter_rule"):
-                bx0, by0, bx1, by1 = b["bbox"]
-                page.draw_line(
-                    pymupdf.Point(bx0, by1 + 0.5),
-                    pymupdf.Point(bx1, by1 + 0.5),
-                    color=(0.76, 0.78, 0.80),
-                    width=0.55,
-                )
-            typeset_stats["total_blocks"] += 1
-            typeset_stats["min_scale"] = min(typeset_stats["min_scale"], res["scale"])
-            if res["tier"] == 1:
-                typeset_stats["tier_1"] += 1
-            elif res["tier"] == 2:
-                typeset_stats["tier_2_condensed"] += 1
-            else:
-                typeset_stats["tier_3_scaled"] += 1
-
-        # 2c. Restaura hyperlinks externos (LINK_URI) removidos por apply_redactions (exceto marcas d'água)
-        # e reancora todos sobre as novas coordenadas exatas em PT-BR
-        def _link_key(uri_val: str, r_obj: pymupdf.Rect) -> Tuple[str, float, float, float, float]:
-            return (uri_val, round(r_obj.x0, 1), round(r_obj.y0, 1), round(r_obj.x1, 1), round(r_obj.y1, 1))
-
-        existing_uris = {
-            _link_key(str(lnk.get("uri") or ""), pymupdf.Rect(lnk["from"]))
-            for lnk in page.get_links()
-            if lnk.get("kind") == pymupdf.LINK_URI and lnk.get("from")
-        }
-        for plnk in pre_redact_links:
-            if plnk.get("kind") != pymupdf.LINK_URI or not plnk.get("uri"):
-                continue
-            p_rect = pymupdf.Rect(plnk["from"])
-            if any(p_rect.intersects(wr) for wr in watermark_rects):
-                continue
-            key = _link_key(str(plnk.get("uri")), p_rect)
-            if key not in existing_uris:
-                try:
-                    page.insert_link({"kind": pymupdf.LINK_URI, "from": p_rect, "uri": str(plnk["uri"])})
-                    existing_uris.add(key)
-                except Exception:
-                    pass
-        reanchor_page_hyperlinks(page)
-        if page_num % 25 == 0:
-            pymupdf.TOOLS.store_shrink(100)
-
-    if is_partial:
-        doc.select(list(range(start_p - 1, end_p)))
-
-    # 3. Atualiza o Sumário / Bookmarks interativos (TOC) para Português do Brasil
-    toc_path = project_dir / "toc.json"
-    updated_toc_count = 0
-    if toc_path.exists():
-        toc_items = json.loads(toc_path.read_text(encoding="utf-8"))
-        if toc_items:
-            new_toc = []
-            for item in toc_items:
-                p_item = int(item["page"])
-                if is_partial and not (start_p <= p_item <= end_p):
+                        br = pymupdf.Rect(b["bbox"])
+                        near_other = False
+                        for ob in page_blocks:
+                            if ob is b or ob.get("skip_redact"):
+                                continue
+                            osrc = (ob.get("source_text") or "").strip()
+                            otrn = (ob.get("translated_text") or "").strip()
+                            if osrc and otrn == osrc and "<" not in osrc:
+                                continue
+                            or_rect = pymupdf.Rect(ob.get("redact_bbox", ob["bbox"]))
+                            if pymupdf.Rect(or_rect.x0 - 2.0, or_rect.y0 - 2.0, or_rect.x1 + 2.0, or_rect.y1 + 2.0).intersects(br):
+                                near_other = True
+                                break
+                        if not near_other:
+                            b["skip_redact"] = True
+                if b.get("skip_redact"):
                     continue
-                mapped_page = (p_item - start_p + 1) if is_partial else p_item
-                title_pt = (item.get("title_pt_br") or item.get("title_en") or "").strip()
-                new_toc.append([int(item["level"]), title_pt, mapped_page])
-                if item.get("title_pt_br"):
-                    updated_toc_count += 1
-            if new_toc:
-                # Normaliza níveis de hierarquia do TOC (o PDF exige que o item 0 tenha nível 1 e que cada item suba no máximo +1)
-                min_lvl = new_toc[0][0]
-                if min_lvl > 1:
-                    shift = min_lvl - 1
-                    for entry in new_toc:
-                        entry[0] = max(1, entry[0] - shift)
-                new_toc[0][0] = 1
-                for idx in range(1, len(new_toc)):
-                    if new_toc[idx][0] > new_toc[idx - 1][0] + 1:
-                        new_toc[idx][0] = new_toc[idx - 1][0] + 1
-                doc.set_toc(new_toc)
+                rx0, ry0, rx1, ry1 = b.get("redact_bbox", b["bbox"])
+                if b.get("translated_text") == "[REMOVE_WATERMARK]":
+                    w_rect = pymupdf.Rect(rx0 - 2.0, ry0 - 2.0, rx1 + 2.0, ry1 + 4.0)
+                    watermark_rects.append(w_rect)
+                    page.add_redact_annot(w_rect, fill=(1, 1, 1))
+                elif b.get("translated_text") == "[REDACT_ONLY]":
+                    page.add_redact_annot(pymupdf.Rect(rx0, ry0, rx1, ry1), fill=None)
+                else:
+                    # Encolhe verticalmente 1.2pt quando a caixa tem altura normal (>5pt) para que a redaction
+                    # de uma linha jamais apague glifos de uma linha vizinha colada acima ou abaixo!
+                    v_inset = 1.2 if (ry1 - ry0) > 5.0 else 0.0
+                    r_rect = pymupdf.Rect(rx0 - 0.3, ry0 + v_inset, rx1 + 0.3, ry1 - v_inset)
+                    # Nunca apaga operadores/símbolos matemáticos vetoriais inline (∑, ∫, ∏, √, ∂, ∇, ∞, frações)
+                    # que não constam no texto traduzido do bloco
+                    block_holes = [
+                        hr for hr, hsyms in protected_math_clusters
+                        if r_rect.intersects(hr) and should_preserve_math_cluster(hsyms, trn_plain)
+                    ]
+                    if block_holes:
+                        protected_math_rects_used.extend(block_holes)
+                        sub_rects = subtract_protected_rects(r_rect, block_holes)
+                        if not sub_rects:
+                            # Bloco 100% coberto por cluster matemático protegido: não redige nem redesenha por cima
+                            b["skip_redact"] = True
+                        else:
+                            for sub_r in sub_rects:
+                                page.add_redact_annot(sub_r, fill=None)
+                    else:
+                        page.add_redact_annot(r_rect, fill=None)
 
-    # 4. Atualiza metadados XMP/Info com título em PT-BR, /Lang (pt-BR), /PageLabels e hyperlinks internos clicáveis!
-    apply_pt_br_pdf_metadata(doc, manifest=manifest, page_blocks_p1=blocks_by_page.get(1))
-    page_offset = (
-        ensure_pdf_page_labels(doc, blocks_by_page=blocks_by_page, source_page_labels=orig_page_labels)
-        if not is_partial
-        else 0
-    )
-    internal_links_stats = activate_internal_book_links(
-        doc,
-        blocks_by_page=blocks_by_page,
-        page_offset=page_offset,
-        only_pages_set=only_pages_set,
-    )
-    if theme and theme.lower() not in ("default", "white", "none"):
-        apply_reading_theme_to_pdf(doc, theme=theme)
+            # Aplica a remoção APENAS do texto, preservando 100% de imagens e gráficos vetoriais de fundo
+            # Captura links ANTES de apply_redactions(), pois o PyMuPDF remove anotações /Link sobre texto redigido!
+            pre_redact_links = [
+                dict(lnk) for lnk in page.get_links() if lnk.get("from")
+            ]
+            pre_redact_link_rects = [pymupdf.Rect(lnk["from"]) for lnk in pre_redact_links]
+            pre_redact_span_rects = [
+                pymupdf.Rect(sp["bbox"])
+                for rb in raw_dict.get("blocks", [])
+                if rb.get("type") == 0
+                for ln in rb.get("lines", [])
+                for sp in ln.get("spans", [])
+                if (sp.get("text") or "").strip() and sp.get("bbox")
+            ]
+            page.apply_redactions(
+                images=pymupdf.PDF_REDACT_IMAGE_NONE,
+                graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+            )
+            page_light_fills = _strip_underlines_and_inline_pills(
+                page,
+                page_blocks,
+                pre_redact_span_rects=pre_redact_span_rects,
+                pre_redact_link_rects=pre_redact_link_rects,
+                protected_math_rects=protected_math_rects_used,
+            )
 
-    pymupdf.TOOLS.store_shrink(100)
-    save_garbage = 2 if (replaced_images_count > 100 and len(doc) > 250) else 4
-    tmp_out = output_path.with_name(f".{output_path.stem}_{os.getpid()}.tmp.pdf")
-    try:
-        doc.save(str(tmp_out), garbage=save_garbage, deflate=True)
-    except Exception:
-        if tmp_out.exists():
-            tmp_out.unlink()
-        raise
+            # Cobre mini-ícones raster inline (<=24x24pt, ex.: ícone de engrenagem no meio de uma frase)
+            # completamente embutidos no redact_bbox de um parágrafo PROSE traduzido, evitando que o ícone
+            # na coordenada X original em inglês fique sobreposto às palavras traduzidas em PT-BR.
+            prose_redact_rects = [
+                pymupdf.Rect(b.get("redact_bbox", b["bbox"]))
+                for b in page_blocks
+                if b.get("type") == "PROSE"
+                and not b.get("skip_redact")
+                and not b.get("is_image_overlay")
+                and b.get("translated_text") not in ("[REDACT_ONLY]", "[REMOVE_WATERMARK]")
+            ]
+            if prose_redact_rects:
+                for img_info in page.get_images(full=True):
+                    ixref = img_info[0]
+                    for ir in page.get_image_rects(ixref):
+                        if ir.is_empty or ir.width > 24.0 or ir.height > 24.0:
+                            continue
+                        if any(pr.contains(ir) for pr in prose_redact_rects):
+                            icon_bg = resolve_background_fill_rgb(ir, page_light_fills)
+                            pad_ir = pymupdf.Rect(ir.x0 - 0.5, ir.y0 - 0.5, ir.x1 + 0.5, ir.y1 + 0.5)
+                            page.draw_rect(pad_ir, color=icon_bg, fill=icon_bg)
+
+            # Restaura números gigantes decorativos de capítulo no fundo (100% vetoriais na fonte original!)
+            if bg_watermark_glyphs:
+                with pymupdf.open(str(source_pdf)) as orig_wm_doc:
+                    for bg_g in bg_watermark_glyphs:
+                        bg_bbox = bg_g.get("bbox")
+                        restored_vec = False
+                        if bg_bbox is not None:
+                            bg_r = pymupdf.Rect(bg_bbox) & page.rect
+                            # Recorta abaixo do topo da primeira caixa redigida que intersecta o glifo gigante
+                            # (descendentes vazios de fontes display >=70pt não devem copiar texto original abaixo!)
+                            hit_rrs = [rr for rr in redact_rects_for_page if bg_r.intersects(rr)]
+                            if hit_rrs:
+                                min_rr_y0 = min(rr.y0 for rr in hit_rrs)
+                                if min_rr_y0 > bg_r.y0 + 30.0:
+                                    bg_r = pymupdf.Rect(bg_r.x0, bg_r.y0, bg_r.x1, min(bg_r.y1, min_rr_y0 - 1.5))
+                            vis_rects = subtract_protected_rects(bg_r, redact_rects_for_page)
+                            if vis_rects:
+                                for vr in vis_rects:
+                                    if vr.width >= 4.0 and vr.height >= 4.0:
+                                        page.show_pdf_page(vr, orig_wm_doc, page_num - 1, clip=vr)
+                                restored_vec = True
+                        if not restored_vec:
+                            page.insert_text(
+                                bg_g["origin"],
+                                bg_g["text"],
+                                fontsize=bg_g["fontsize"],
+                                fontname="tibo",
+                                color=bg_g["color"],
+                            )
+
+            # Se houver marcas d'água removidas, cobre também o sublinhado vetorial e remove o hyperlink da marca d'água
+            for w_rect in watermark_rects:
+                w_bg = resolve_background_fill_rgb(w_rect, page_light_fills)
+                page.draw_rect(w_rect, color=w_bg, fill=w_bg)
+                for lnk in page.get_links():
+                    if pymupdf.Rect(lnk.get("from", (0, 0, 0, 0))).intersects(w_rect):
+                        page.delete_link(lnk)
+
+            # 2b. Diagrama cada bloco traduzido em Português do Brasil guiado pelas barreiras vetoriais reais da página
+            sync_dropcap_paragraph_scales(page_blocks)
+            try:
+                page_drawings = page.get_drawings()
+            except Exception:
+                page_drawings = []
+            vec_obstacles = extract_page_vector_obstacles(page, drawings=page_drawings)
+            partial_img_rects = [
+                ir
+                for im in page.get_images(full=True)
+                for ir in page.get_image_rects(im[0])
+                if ir.width < page.rect.width * 0.92 or ir.height < page.rect.height * 0.88
+            ]
+            all_page_fills: List[Tuple[pymupdf.Rect, Tuple[float, float, float]]] = list(page_light_fills)
+            for d in page_drawings:
+                dr = pymupdf.Rect(d.get("rect", (0, 0, 0, 0)))
+                fill = d.get("fill")
+                if fill and len(fill) >= 3 and dr.width >= 10.0 and dr.height >= 8.0 and not (dr.width > page.rect.width * 0.92 and dr.height > page.rect.height * 0.88):
+                    all_page_fills.append((dr, (float(fill[0]), float(fill[1]), float(fill[2]))))
+            for pb in page_blocks:
+                pb_r = pymupdf.Rect(pb["bbox"])
+                if partial_img_rects and any(pb_r.intersects(ir) for ir in partial_img_rects):
+                    pb["_in_raster_image"] = True
+            equalize_sibling_box_scales(page_blocks, all_page_bboxes, page.rect, archive, vector_obstacles=vec_obstacles)
+            for b in page_blocks:
+                if b.get("erase_vector_drawings"):
+                    er = b.get("erase_rect") or [b["bbox"][0] - 6.0, b["bbox"][1] - 4.0, b["bbox"][2] + 6.0, b["bbox"][3] + 4.0]
+                    er_rect = pymupdf.Rect(er[0], er[1], er[2], er[3])
+                    er_bg = resolve_background_fill_rgb(er_rect, all_page_fills)
+                    page.draw_rect(
+                        er_rect,
+                        color=er_bg,
+                        fill=er_bg,
+                    )
+                target_rect = compute_smart_target_rect(b, all_page_bboxes, page.rect, vector_obstacles=vec_obstacles)
+                res = typeset_block_on_page(page, b, target_rect, archive)
+                if b.get("index_letter_rule"):
+                    bx0, by0, bx1, by1 = b["bbox"]
+                    page.draw_line(
+                        pymupdf.Point(bx0, by1 + 0.5),
+                        pymupdf.Point(bx1, by1 + 0.5),
+                        color=(0.76, 0.78, 0.80),
+                        width=0.55,
+                    )
+                typeset_stats["total_blocks"] += 1
+                typeset_stats["min_scale"] = min(typeset_stats["min_scale"], res["scale"])
+                if res["tier"] == 1:
+                    typeset_stats["tier_1"] += 1
+                elif res["tier"] == 2:
+                    typeset_stats["tier_2_condensed"] += 1
+                else:
+                    typeset_stats["tier_3_scaled"] += 1
+
+            # 2c. Restaura hyperlinks externos (LINK_URI) removidos por apply_redactions (exceto marcas d'água)
+            # e reancora todos sobre as novas coordenadas exatas em PT-BR
+            def _link_key(uri_val: str, r_obj: pymupdf.Rect) -> Tuple[str, float, float, float, float]:
+                return (uri_val, round(r_obj.x0, 1), round(r_obj.y0, 1), round(r_obj.x1, 1), round(r_obj.y1, 1))
+
+            existing_uris = {
+                _link_key(str(lnk.get("uri") or ""), pymupdf.Rect(lnk["from"]))
+                for lnk in page.get_links()
+                if lnk.get("kind") == pymupdf.LINK_URI and lnk.get("from")
+            }
+            for plnk in pre_redact_links:
+                if plnk.get("kind") != pymupdf.LINK_URI or not plnk.get("uri"):
+                    continue
+                p_rect = pymupdf.Rect(plnk["from"])
+                if any(p_rect.intersects(wr) for wr in watermark_rects):
+                    continue
+                key = _link_key(str(plnk.get("uri")), p_rect)
+                if key not in existing_uris:
+                    try:
+                        page.insert_link({"kind": pymupdf.LINK_URI, "from": p_rect, "uri": str(plnk["uri"])})
+                        existing_uris.add(key)
+                    except Exception:
+                        pass
+            reanchor_page_hyperlinks(page)
+            if page_num % 25 == 0:
+                pymupdf.TOOLS.store_shrink(100)
+
+        if is_partial:
+            doc.select(list(range(start_p - 1, end_p)))
+
+        # 3. Atualiza o Sumário / Bookmarks interativos (TOC) para Português do Brasil
+        toc_path = project_dir / "toc.json"
+        updated_toc_count = 0
+        if toc_path.exists():
+            toc_items = json.loads(toc_path.read_text(encoding="utf-8"))
+            if toc_items:
+                new_toc = []
+                for item in toc_items:
+                    p_item = int(item["page"])
+                    if is_partial and not (start_p <= p_item <= end_p):
+                        continue
+                    mapped_page = (p_item - start_p + 1) if is_partial else p_item
+                    title_pt = (item.get("title_pt_br") or item.get("title_en") or "").strip()
+                    new_toc.append([int(item["level"]), title_pt, mapped_page])
+                    if item.get("title_pt_br"):
+                        updated_toc_count += 1
+                if new_toc:
+                    # Normaliza níveis de hierarquia do TOC (o PDF exige que o item 0 tenha nível 1 e que cada item suba no máximo +1)
+                    min_lvl = new_toc[0][0]
+                    if min_lvl > 1:
+                        shift = min_lvl - 1
+                        for entry in new_toc:
+                            entry[0] = max(1, entry[0] - shift)
+                    new_toc[0][0] = 1
+                    for idx in range(1, len(new_toc)):
+                        if new_toc[idx][0] > new_toc[idx - 1][0] + 1:
+                            new_toc[idx][0] = new_toc[idx - 1][0] + 1
+                    doc.set_toc(new_toc)
+
+        # 4. Atualiza metadados XMP/Info com título em PT-BR, /Lang (pt-BR), /PageLabels e hyperlinks internos clicáveis!
+        apply_pt_br_pdf_metadata(doc, manifest=manifest, page_blocks_p1=blocks_by_page.get(1))
+        page_offset = (
+            ensure_pdf_page_labels(doc, blocks_by_page=blocks_by_page, source_page_labels=orig_page_labels)
+            if not is_partial
+            else 0
+        )
+        internal_links_stats = activate_internal_book_links(
+            doc,
+            blocks_by_page=blocks_by_page,
+            page_offset=page_offset,
+            only_pages_set=only_pages_set,
+        )
+        if theme and theme.lower() not in ("default", "white", "none"):
+            apply_reading_theme_to_pdf(doc, theme=theme)
+
+        pymupdf.TOOLS.store_shrink(100)
+        save_garbage = 2 if (replaced_images_count > 100 and len(doc) > 250) else 4
+        tmp_out = output_path.with_name(f".{output_path.stem}_{os.getpid()}.tmp.pdf")
+        try:
+            doc.save(str(tmp_out), garbage=save_garbage, deflate=True)
+        except Exception:
+            if tmp_out.exists():
+                tmp_out.unlink()
+            raise
     finally:
         doc.close()
         if src_doc_for_incremental is not None:

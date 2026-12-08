@@ -3,6 +3,15 @@
 Todas as mudanças relevantes do **VertoPress** são registradas neste arquivo.
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+- **Robustez, concorrência e paridade de dependências (Open Code Review)** (`src/image_inpaint.py`, `src/image_inpaint_lama.py`, `src/layout_doctor.py`, `src/pdf_builder.py`, `src/image_pipeline.py`, `src/verifier.py`, `src/term_fixer.py`, `src/tm_store.py`, `src/glossary_enforcer.py`, `pyproject.toml`, `requirements.txt`, `tests/test_ocr_review_fixes.py`):
+  - Acionamento automático do LaMa ONNX no caminho padrão de `complex_art` com cache de sessão thread-safe (`threading.Lock`).
+  - Proteção de tokens `<c>`/`<m>`/`<code>` no `layout_doctor` e em `verifier.py`, além de fechamento seguro de handles PDF e consistência de `--pages` em `pdf_builder.py`.
+  - Proteção contra regressão em `sync_duplicate_image_translations`, rejeição de regras conflitantes em `term_fixer.py` e escrita atômica JSON via `_atomic_write_json`.
+  - Alinhamento de dependências (`fonttools`, `lingua-language-detector`) entre `pyproject.toml` e `requirements.txt`, com 8 novos testes de regressão (**224 testes passando**).
+
 ## [1.0.0] — 2026-12-07
 
 ### Added

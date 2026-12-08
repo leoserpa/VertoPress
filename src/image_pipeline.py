@@ -859,14 +859,14 @@ def sync_duplicate_image_translations(
 
     def _entry_score(entry: Dict[str, Any]) -> tuple:
         regs = entry.get("regions") or []
+        resolved = [r for r in regs if r.get("skip_region") or (r.get("translated_text") or "").strip()]
         tr_regs = [r for r in regs if not r.get("skip_region") and (r.get("translated_text") or "").strip()]
         styled = sum(
             1 for r in tr_regs
             if "<span" in str(r.get("translated_text") or "").lower()
             or "<b>" in str(r.get("translated_text") or "").lower()
         )
-        chars = sum(len(str(r.get("translated_text") or "")) for r in tr_regs)
-        return (len(tr_regs), styled, chars)
+        return (len(resolved), styled)
 
     duplicate_groups = 0
     clones_synced = 0
@@ -896,7 +896,9 @@ def sync_duplicate_image_translations(
                 dirty = True
 
     if dirty:
-        manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+        from .tm_store import _atomic_write_json
+
+        _atomic_write_json(manifest_path, manifest)
 
     return {
         "book_id": book_id,

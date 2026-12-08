@@ -1,0 +1,295 @@
+"""Testes de regressão para os achados corrigidos na rodada de Open Code Review (19de514..HEAD)."""
+import json
+import tempfile
+import threading
+import time
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+import pymupdf
+
+from src.glossary_enforcer import extract_recurring_structural_labels
+from src.image_inpaint import _surgical_erase_region
+from src.image_pipeline import sync_duplicate_image_translations
+from src.layout_doctor import diagnose_and_heal_project_layout
+from src.pdf_builder import build_translated_pdf
+from src.term_fixer import parse_term_fix_rules
+from src.verifier import verify_single_batch
+
+
+class TestOpenCodeReviewFixes(unittest.TestCase):
+    def test_lama_inpaint_runs_for_standard_complex_art_without_erase_fg_color(self) -> None:
+        # Imagem 100x100 com fundo complexo/texturizado (alto desvio-padrão) e texto escuro no miolo
+        rng = np.random.default_rng(42)
+        img = rng.integers(140, 240, size=(100, 100, 3), dtype=np.uint8)
+        img[30:70, 20:80] = (15, 15, 15)
+
+        region = {
+            "bbox": [20, 30, 80, 70],
+            "bg_color": "#c0c0c0",
+            "fg_color": "#0f0f0f",
+            "bg_std": 45.0,
+            "bg_type": "complex_art",
+        }
+        sentinel = np.full((60, 80, 3), 200, dtype=np.uint8)
+        with mock.patch("src.image_inpaint_lama.inpaint_patch_lama_onnx", return_value=sentinel) as m_lama:
+            _surgical_erase_region(img, region, structural_mask=None)
+            self.assertEqual(m_lama.call_count, 1)
+            # Confirma que a saída do LaMa foi gravada na área do patch (pad_e=2 + pad=8 => 10px cada lado)
+            self.assertTrue(np.array_equal(img[20:80, 10:90], sentinel))
+
+    def test_lama_session_cache_is_thread_safe_single_load(self) -> None:
+        import src.image_inpaint_lama as lama_mod
+
+        created = []
+        fake_session = object()
+
+        class _FakeSessionOptions:
+            graph_optimization_level = None
+            intra_op_num_threads = 0
+            inter_op_num_threads = 0
+
+        class _FakeGraphOpt:
+            ORT_ENABLE_ALL = 99
+
+        def _slow_session(*args, **kwargs):
+            time.sleep(0.05)
+            created.append(1)
+            return fake_session
+
+        fake_ort = types.SimpleNamespace(
+            SessionOptions=_FakeSessionOptions,
+            GraphOptimizationLevel=_FakeGraphOpt,
+            InferenceSession=_slow_session,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_model = Path(td) / "lama_fp32.onnx"
+            fake_model.write_bytes(b"0" * 1024)
+            orig_cache = dict(lama_mod._LAMA_SESSION_CACHE)
+            lama_mod._LAMA_SESSION_CACHE["session"] = None
+            lama_mod._LAMA_SESSION_CACHE["path"] = None
+            try:
+                results = []
+                with mock.patch.dict("sys.modules", {"onnxruntime": fake_ort}):
+                    threads = [
+                        threading.Thread(
+                            target=lambda: results.append(lama_mod._get_lama_session(model_path=fake_model))
+                        )
+                        for _ in range(4)
+                    ]
+                    for t in threads:
+                        t.start()
+                    for t in threads:
+                        t.join()
+                self.assertEqual(len(created), 1)
+                self.assertEqual(len(results), 4)
+                self.assertTrue(all(r is fake_session for r in results))
+            finally:
+                lama_mod._LAMA_SESSION_CACHE.update(orig_cache)
+
+    def test_layout_doctor_preserves_protected_code_and_math_bullets(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            work_root = Path(td)
+            pdir = work_root / "doc_bul"
+            bdir = pdir / "batches"
+            bdir.mkdir(parents=True)
+            (pdir / "manifest.json").write_text(json.dumps({"book_id": "doc_bul", "source_pdf": ""}), encoding="utf-8")
+
+            batch = {
+                "batch_id": "batch_001",
+                "blocks": [
+                    {
+                        "id": "p001_b001",
+                        "page": 1,
+                        "type": "PROSE",
+                        "source_text": 'Product <m id="m1">a • b</m> and <c id="c1">x • y</c> plus • item',
+                        "translated_text": 'Produto <m id="m1">a • b</m> e <c id="c1">x • y</c> mais • item',
+                        "bbox": [50, 50, 400, 80],
+                        "orig_line_count": 1,
+                        "font_size": 10.0,
+                        "align": "left",
+                    },
+                    {
+                        "id": "p001_b002",
+                        "page": 1,
+                        "type": "CODE_COMMENT",
+                        "source_text": "# alpha • beta",
+                        "translated_text": "# alfa • beta",
+                        "bbox": [50, 90, 400, 110],
+                        "orig_line_count": 1,
+                        "font_size": 9.0,
+                        "align": "left",
+                    },
+                ],
+            }
+            bf = bdir / "batch_001.json"
+            bf.write_text(json.dumps(batch, ensure_ascii=False), encoding="utf-8")
+
+            with mock.patch("src.layout_doctor.WORK_DIR", work_root):
+                diagnose_and_heal_project_layout("doc_bul", auto_fix=True)
+
+            saved = json.loads(bf.read_text(encoding="utf-8"))
+            b1_trn = saved["blocks"][0]["translated_text"]
+            b2_trn = saved["blocks"][1]["translated_text"]
+            self.assertIn('<m id="m1">a • b</m>', b1_trn)
+            self.assertIn('<c id="c1">x • y</c>', b1_trn)
+            self.assertIn("mais<br/>• item", b1_trn)
+            self.assertEqual(b2_trn, "# alfa • beta")
+
+    def test_pdf_builder_incremental_mode_on_page_count_mismatch_and_closes_on_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_pdf = root / "src.pdf"
+            out_pdf = root / "out.pdf"
+            with pymupdf.open() as d:
+                for i in range(3):
+                    pg = d.new_page()
+                    pg.insert_text((72, 72), f"Page {i + 1} English")
+                d.save(str(src_pdf))
+            # PDF de saída existente com contagem de páginas diferente (1 página vs 3)
+            with pymupdf.open() as d2:
+                d2.new_page().insert_text((72, 72), "Stale partial")
+                d2.save(str(out_pdf))
+
+            work_root = root / "work"
+            pdir = work_root / "inc_book"
+            bdir = pdir / "batches"
+            bdir.mkdir(parents=True)
+            (pdir / "manifest.json").write_text(
+                json.dumps({
+                    "book_id": "inc_book",
+                    "source_pdf": str(src_pdf),
+                    "total_pages": 3,
+                    "extracted_page_range": [1, 3],
+                }),
+                encoding="utf-8",
+            )
+            (bdir / "batch_001.json").write_text(
+                json.dumps({"batch_id": "batch_001", "blocks": []}),
+                encoding="utf-8",
+            )
+
+            with mock.patch("src.pdf_builder.WORK_DIR", work_root), mock.patch("src.pdf_builder.OUTPUT_DIR", root):
+                rep = build_translated_pdf("inc_book", output_path=out_pdf, only_pages=[2], write_build_report=False)
+                self.assertTrue(rep["incremental"])
+                self.assertEqual(rep["only_pages"], [2])
+
+            # Confirma que doc.close() é chamado mesmo quando ocorre exceção no meio do build
+            opened_docs = []
+            real_open = pymupdf.open
+
+            def _tracking_open(*args, **kwargs):
+                d = real_open(*args, **kwargs)
+                opened_docs.append(d)
+                return d
+
+            with mock.patch("src.pdf_builder.WORK_DIR", work_root), mock.patch(
+                "src.pdf_builder.OUTPUT_DIR", root
+            ), mock.patch("src.pdf_builder.pymupdf.open", side_effect=_tracking_open), mock.patch(
+                "src.pdf_builder.load_all_project_blocks", side_effect=RuntimeError("boom")
+            ):
+                with self.assertRaises(RuntimeError):
+                    build_translated_pdf("inc_book", output_path=out_pdf, write_build_report=False)
+
+            self.assertTrue(opened_docs)
+            self.assertTrue(all(d.is_closed for d in opened_docs))
+
+    def test_sync_duplicate_image_translations_does_not_overwrite_concise_or_skipped_master(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            work_root = Path(td)
+            img_dir = work_root / "dup_book" / "images"
+            img_dir.mkdir(parents=True)
+            png_bytes = b"\x89PNG\r\n\x1a\nIDENTICAL"
+            (img_dir / "orig_10.png").write_bytes(png_bytes)
+            (img_dir / "orig_20.png").write_bytes(png_bytes)
+
+            # xref 10 foi refinado (mais conciso + 1 região marcada skip_region=True)
+            # xref 20 ainda tem o texto antigo mais longo e sem skip_region
+            manifest = {
+                "images": [
+                    {
+                        "xref": 10,
+                        "pages": [5],
+                        "original_file": "orig_10.png",
+                        "regions": [
+                            {"region_id": "r1", "source_text": "Long label", "translated_text": "Curto"},
+                            {"region_id": "r2", "source_text": "Widget", "translated_text": "Widget", "skip_region": True},
+                        ],
+                    },
+                    {
+                        "xref": 20,
+                        "pages": [9],
+                        "original_file": "orig_20.png",
+                        "regions": [
+                            {"region_id": "r1", "source_text": "Long label", "translated_text": "Texto antigo muito mais longo"},
+                            {"region_id": "r2", "source_text": "Widget", "translated_text": "Componente antigo"},
+                        ],
+                    },
+                ]
+            }
+            mpath = img_dir / "images_manifest.json"
+            mpath.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+            res = sync_duplicate_image_translations("dup_book", work_dir=work_root)
+            self.assertEqual(res["clones_synced"], 0)
+            after = json.loads(mpath.read_text(encoding="utf-8"))
+            self.assertEqual(after["images"][0]["regions"][0]["translated_text"], "Curto")
+            self.assertTrue(after["images"][0]["regions"][1].get("skip_region"))
+
+    def test_verify_single_batch_ignores_english_inside_protected_c_tags_before_colon(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            work_root = Path(td)
+            pdir = work_root / "v_book"
+            bdir = pdir / "batches"
+            bdir.mkdir(parents=True)
+            bf = bdir / "batch_001.json"
+            bf.write_text(
+                json.dumps(
+                    {
+                        "batch_id": "batch_001",
+                        "blocks": [
+                            {
+                                "id": "p001_b001",
+                                "page": 1,
+                                "type": "PROSE",
+                                "source_text": '<c id="c1">Create Table</c>: creates the table in the catalog.',
+                                "translated_text": '<c id="c1">Create Table</c>: cria a tabela no catálogo.',
+                                "protected_tokens": {"c1": "Create Table"},
+                                "bbox": [50, 50, 450, 75],
+                                "orig_line_count": 1,
+                                "font_size": 10.0,
+                            }
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch("src.verifier.WORK_DIR", work_root):
+                rep = verify_single_batch("v_book", "batch_001.json", auto_fix=False)
+            self.assertEqual(rep["english_step_heading_warnings_count"], 0)
+
+    def test_term_fix_rejects_conflicting_duplicate_forms(self) -> None:
+        with self.assertRaises(ValueError):
+            parse_term_fix_rules(["lote -> batch", "Lote -> pacote"])
+
+    def test_extract_recurring_structural_labels_ignores_code_block(self) -> None:
+        blocks = [
+            {"type": "CODE_BLOCK", "source_text": "return None"},
+            {"type": "CODE_BLOCK", "source_text": "return None"},
+            {"type": "CODE_BLOCK", "source_text": "return None"},
+            {"type": "PROSE", "source_text": "TRY IT NOW"},
+            {"type": "PROSE", "source_text": "TRY IT NOW"},
+            {"type": "PROSE", "source_text": "TRY IT NOW"},
+        ]
+        labels = [item["source_label"] for item in extract_recurring_structural_labels(blocks, min_count=3)]
+        self.assertIn("TRY IT NOW", labels)
+        self.assertNotIn("return None", labels)
+
+
+if __name__ == "__main__":
+    unittest.main()

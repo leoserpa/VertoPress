@@ -170,7 +170,7 @@ def extract_recurring_structural_labels(
     """
     counts: Dict[str, int] = {}
     for b in blocks or []:
-        if b.get("type") in ("CODE", "CODE_COMMENT", "MATH_BLOCK"):
+        if b.get("type") in ("CODE", "CODE_BLOCK", "CODE_COMMENT", "MATH_BLOCK"):
             continue
         raw_src = str(b.get("source_text") or "").strip()
         if not raw_src or "<c " in raw_src or "<m " in raw_src:
@@ -383,7 +383,9 @@ def inject_batch_glossary_hints(book_id: str, work_dir: Optional[Path] = None) -
                 hints[term_en] = canon
         if bdata.get("batch_glossary_hints") != hints:
             bdata["batch_glossary_hints"] = hints
-            bf.write_text(json.dumps(bdata, indent=2, ensure_ascii=False), encoding="utf-8")
+            from .tm_store import _atomic_write_json
+
+            _atomic_write_json(bf, bdata)
             batches_updated += 1
         total_hints += len(hints)
 

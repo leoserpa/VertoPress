@@ -133,7 +133,7 @@ def diagnose_and_heal_project_layout(
                 if b.get("type") == "DIAGRAM_LABEL":
                     dense_diagram_pages[pno] = dense_diagram_pages.get(pno, 0) + 1
                 if (
-                    b.get("type") in ("CODE", "CODE_COMMENT")
+                    b.get("type") in ("CODE", "CODE_BLOCK", "CODE_COMMENT")
                     or b.get("font_category") == "mono"
                     or re.match(r"^(?:listing|listagem)\s+\d+", plain_s, re.IGNORECASE)
                 ):
@@ -273,13 +273,21 @@ def diagnose_and_heal_project_layout(
                             affected_pages.add(pno)
 
                 # 2. Marcadores de lista (<span style="color:...">■</span>, \n• ou • inline) fundidos no meio do bloco sem <br>
-                if pno not in toc_pages:
-                    new_trn = trn
-                    if _MID_BLOCK_SPAN_BULLET_RE.search(new_trn):
-                        new_trn = _MID_BLOCK_SPAN_BULLET_RE.sub(r"<br>\1", new_trn)
-                    if "\n•" in new_trn or re.search(r"(?<!^)(?<!<br>)(?<!<br/>)\s+•\s+", new_trn):
-                        new_trn = new_trn.replace("\n•", "<br/>•")
-                        new_trn = re.sub(r"(?<!^)(?<!<br>)(?<!<br/>)\s+•\s+", "<br/>• ", new_trn)
+                if pno not in toc_pages and btype in ("PROSE", "LIST_ITEM"):
+                    _bul_parts = re.split(
+                        r"(<(?:c|m|code)\b[^>]*>.*?</(?:c|m|code)>)",
+                        trn,
+                        flags=re.IGNORECASE | re.DOTALL,
+                    )
+                    for _bi in range(0, len(_bul_parts), 2):
+                        seg = _bul_parts[_bi]
+                        if _MID_BLOCK_SPAN_BULLET_RE.search(seg):
+                            seg = _MID_BLOCK_SPAN_BULLET_RE.sub(r"<br>\1", seg)
+                        if "\n•" in seg or re.search(r"(?<!^)(?<!<br>)(?<!<br/>)\s+•\s+", seg):
+                            seg = seg.replace("\n•", "<br/>•")
+                            seg = re.sub(r"(?<!^)(?<!<br>)(?<!<br/>)\s+•\s+", "<br/>• ", seg)
+                        _bul_parts[_bi] = seg
+                    new_trn = "".join(_bul_parts)
                     if new_trn != trn:
                         mid_block_bullet_fixes.append({"id": bid, "page": pno})
                         if auto_fix:

@@ -6,6 +6,8 @@ Acionado seletivamente por `src/image_inpaint.py` apenas em regiões de arte com
 Caso o modelo não exista no disco (ou ocorra qualquer erro), retorna `None` para que o
 motor use o fallback instantâneo OpenCV `INPAINT_TELEA` de forma transparente.
 """
+import os
+import threading
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -22,6 +24,7 @@ LAMA_MODEL_URL = (
 _LAMA_INPUT_SIZE = 512
 
 _LAMA_SESSION_CACHE: Dict[str, Any] = {"session": None, "path": None}
+_LAMA_SESSION_LOCK = threading.Lock()
 
 
 def ensure_lama_model(download: bool = False) -> Optional[Path]:
@@ -54,23 +57,29 @@ def _get_lama_session(model_path: Optional[Path] = None) -> Optional[Any]:
     mpath = model_path or ensure_lama_model(download=False)
     if mpath is None or not mpath.exists():
         return None
-    if _LAMA_SESSION_CACHE["session"] is not None and _LAMA_SESSION_CACHE["path"] == str(mpath):
+    mpath_str = str(mpath)
+    if _LAMA_SESSION_CACHE["session"] is not None and _LAMA_SESSION_CACHE["path"] == mpath_str:
         return _LAMA_SESSION_CACHE["session"]
-    try:
-        import onnxruntime as ort
+    with _LAMA_SESSION_LOCK:
+        if _LAMA_SESSION_CACHE["session"] is not None and _LAMA_SESSION_CACHE["path"] == mpath_str:
+            return _LAMA_SESSION_CACHE["session"]
+        try:
+            import onnxruntime as ort
 
-        sess_opts = ort.SessionOptions()
-        sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        session = ort.InferenceSession(
-            str(mpath),
-            sess_options=sess_opts,
-            providers=["CPUExecutionProvider"],
-        )
-        _LAMA_SESSION_CACHE["session"] = session
-        _LAMA_SESSION_CACHE["path"] = str(mpath)
-        return session
-    except Exception:
-        return None
+            sess_opts = ort.SessionOptions()
+            sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            sess_opts.intra_op_num_threads = max(1, min(4, os.cpu_count() or 1))
+            sess_opts.inter_op_num_threads = 1
+            session = ort.InferenceSession(
+                mpath_str,
+                sess_options=sess_opts,
+                providers=["CPUExecutionProvider"],
+            )
+            _LAMA_SESSION_CACHE["path"] = mpath_str
+            _LAMA_SESSION_CACHE["session"] = session
+            return session
+        except Exception:
+            return None
 
 
 def is_lama_available() -> bool:

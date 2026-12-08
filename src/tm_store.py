@@ -18,7 +18,7 @@ _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _NUM_PARAM_RE = re.compile(r"\b\d+(?:[.,\-]\d+)*\b")
 
 
-def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
+def _atomic_write_json(path: Path, payload: Any) -> None:
     """Grava JSON de forma atômica via arquivo temporário no mesmo diretório + `os.replace`."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.stem}_", suffix=".tmp", dir=str(path.parent))
