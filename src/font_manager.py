@@ -19,7 +19,9 @@ SANS_FONT_KEYWORDS = (
     "sans", "arial", "helvetica", "inter", "calibri", "futura",
     "myriad", "tahoma", "verdana", "gill", "franklin", "trebuchet",
     "cmss", "roboto", "ubuntu", "lato", "avenir", "din", "gothic",
-    "nimbussans", "liberationsans",
+    "nimbussans", "liberationsans", "gilroy", "guardian", "proxima",
+    "montserrat", "poppins", "nunito", "opensans", "sourcesans",
+    "plexsans", "notosans", "segoe",
 )
 
 SERIF_FONT_KEYWORDS = (
@@ -172,6 +174,10 @@ body, p, i, b, span {{
     margin: 0;
     padding: 0;
     {indent_Rule}
+}}
+a {{
+    text-decoration: none;
+    color: inherit;
 }}
 code, .code-inline {{
     font-family: JetBrainsMono, DejaVuMath;

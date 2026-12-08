@@ -419,6 +419,9 @@ def compute_smart_target_rect(
                 right_limit = min(right_limit, max(x0 + 40.0, ox0 - 14.0))
             elif peer_gap < 22.0:
                 right_limit = min(right_limit, max(x0 + 12.0, ox0 - 4.0))
+            elif is_single_line_orig and font_size <= 9.5 and peer_gap < 65.0:
+                # Célula de tabela com coluna vizinha à direita: usa folga limpa de tabela (6pt) em vez de calha larga (18pt)
+                right_limit = min(right_limit, max(x1 + 2.0, ox0 - 6.0))
             else:
                 right_limit = min(right_limit, max(x1 + 2.0, ox0 - 18.0))
             has_right_peer = True

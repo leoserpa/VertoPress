@@ -54,6 +54,10 @@ def measure_htmlbox_fit(
     if scale < scale_low:
         raise AssertionError(f"{scale_low=} {scale=}")
     filled = pymupdf.Rect(fit.filled)
+    # Guarda contra bug do MuPDF Story.fit_scale onde big_enough=True mas filled.y1 excede fit.rect.y1
+    # (o que trunca silenciosamente a última linha dentro do clip do retângulo no insert_htmlbox!)
+    if filled.y1 > fit.rect.y1 + 0.5:
+        return (-1.0, scale)
     spare_height = max((fit.rect.y1 - filled.y1) * scale, 0.0)
     return (spare_height, scale)
 
@@ -207,7 +211,30 @@ def typeset_block_on_page(
     if orig_lcnt in (2, 3) and lh > 1.16 and target_rect.height < (fsize * lh * orig_lcnt + 2.0):
         lh = 1.15
 
-    _place = measure_htmlbox_fit if measure_only else page.insert_htmlbox
+    def _safe_place(
+        rect_use: pymupdf.Rect,
+        css_use: str,
+        scale_low_use: float,
+    ) -> Tuple[float, float]:
+        """Valida via `measure_htmlbox_fit` antes de gravar, evitando o truncamento silencioso do MuPDF."""
+        m_spare, m_scale = measure_htmlbox_fit(
+            rect_use,
+            html_content,
+            css=css_use,
+            archive=archive,
+            scale_low=scale_low_use,
+        )
+        if m_spare < 0:
+            return (m_spare, m_scale)
+        if measure_only:
+            return (m_spare, m_scale)
+        return page.insert_htmlbox(
+            rect_use,
+            html_content,
+            css=css_use,
+            archive=archive,
+            scale_low=scale_low_use,
+        )
 
     # Nível 1: Tenta com a fonte principal sem comprimir além de 95%
     css_normal = get_htmlbox_css(
@@ -221,13 +248,7 @@ def typeset_block_on_page(
         orig_font_name=orig_font_name,
     ) + pill_css
     try:
-        spare, scale = _place(
-            target_rect,
-            html_content,
-            css=css_normal,
-            archive=archive,
-            scale_low=0.95,
-        )
+        spare, scale = _safe_place(target_rect, css_normal, 0.95)
     except AssertionError:
         spare, scale = -1.0, 0.95
     if spare >= 0:
@@ -246,36 +267,70 @@ def typeset_block_on_page(
             first_line_indent=indent,
         ) + pill_css
         try:
-            spare_c, scale_c = _place(
-                target_rect,
-                html_content,
-                css=css_cond,
-                archive=archive,
-                scale_low=0.90,
-            )
+            spare_c, scale_c = _safe_place(target_rect, css_cond, 0.90)
         except AssertionError:
             spare_c, scale_c = -1.0, 0.90
         if spare_c >= 0:
             return {"id": block["id"], "tier": 2, "scale": round(scale_c, 3), "condensed": True}
 
-        # Nível 3 (com SemiCondensed + escala livre para textos muito densos)
-        spare_f, scale_f = _place(
+        # Nível 3 (com SemiCondensed + redução explícita se MuPDF fit_scale não detectar overflow vertical)
+        eff_fsize = fsize
+        css_fit = css_cond
+        spare_f, scale_f = measure_htmlbox_fit(
             target_rect,
             html_content,
-            css=css_cond,
+            css=css_fit,
             archive=archive,
             scale_low=0.0,
         )
-        return {"id": block["id"], "tier": 3, "scale": round(scale_f, 3), "condensed": True}
+        for _ in range(8):
+            if spare_f >= 0:
+                break
+            eff_fsize = max(5.5, eff_fsize * 0.90)
+            css_fit = get_htmlbox_css(
+                category=cat,
+                font_size=eff_fsize,
+                color_hex=color,
+                align=align,
+                line_height=max(1.04, lh - 0.10),
+                condensed=True,
+                first_line_indent=indent,
+            ) + pill_css
+            spare_f, scale_f = measure_htmlbox_fit(
+                target_rect,
+                html_content,
+                css=css_fit,
+                archive=archive,
+                scale_low=0.0,
+            )
+        if not measure_only:
+            page.insert_htmlbox(
+                target_rect,
+                html_content,
+                css=css_fit,
+                archive=archive,
+                scale_low=0.0,
+            )
+        eff_scale = (eff_fsize / max(fsize, 0.1)) * float(scale_f)
+        return {"id": block["id"], "tier": 3, "scale": round(eff_scale, 3), "condensed": True}
 
     # Nível 3 para monoespaçado (comentários de código)
-    spare_m, scale_m = _place(
-        target_rect,
-        html_content,
-        css=css_normal,
-        archive=archive,
-        scale_low=0.0,
-    )
+    if measure_only:
+        spare_m, scale_m = measure_htmlbox_fit(
+            target_rect,
+            html_content,
+            css=css_normal,
+            archive=archive,
+            scale_low=0.0,
+        )
+    else:
+        spare_m, scale_m = page.insert_htmlbox(
+            target_rect,
+            html_content,
+            css=css_normal,
+            archive=archive,
+            scale_low=0.0,
+        )
     return {"id": block["id"], "tier": 3, "scale": round(scale_m, 3), "condensed": False}
 
 

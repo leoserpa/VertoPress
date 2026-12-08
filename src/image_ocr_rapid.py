@@ -547,6 +547,17 @@ def _detect_inline_word_colors(
             base_s = float(np.median(valid_strokes[: max(1, len(valid_strokes) // 2 + 1)]))
             if base_s >= 0.8:
                 raw_b = [bool(s is not None and s >= base_s * 1.32 and s >= 1.75) for s in word_strokes]
+                # Evita falso positivo de negrito em preposições/palavras isoladas de 1–2 letras (ex.: 'in', 'of', 'to')
+                # cujas hastes verticais elevam artificialmente o percentil de espessura em fontes pequenas de gráficos.
+                for idx_w, (w_txt, is_b) in enumerate(zip(words, raw_b)):
+                    if not is_b:
+                        continue
+                    alnum_w = re.sub(r"[^A-Za-zÀ-ÿ0-9]", "", w_txt)
+                    if len(alnum_w) <= 2:
+                        prev_b = raw_b[idx_w - 1] if idx_w > 0 else False
+                        next_b = raw_b[idx_w + 1] if (idx_w + 1) < len(raw_b) else False
+                        if not prev_b and not next_b:
+                            raw_b[idx_w] = False
                 if 0 < sum(raw_b) < len(words):
                     bold_flags = raw_b
 

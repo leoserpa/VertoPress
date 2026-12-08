@@ -182,6 +182,19 @@ def _merge_adjacent_tags(tagged_text: str) -> str:
     return cleaned
 
 
+def _should_underline_link_color(color_hex: str) -> bool:
+    """Links vermelhos estilo O'Reilly (`#990000`) não usam sublinhado no original; links azuis (ex.: Manning) preservam."""
+    h = (color_hex or "").lstrip("#")
+    if len(h) == 6:
+        try:
+            r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+            if r > 110 and g < 60 and b < 60:
+                return False
+        except ValueError:
+            pass
+    return True
+
+
 def _build_rich_prose_payload(
     lines: List[Dict[str, Any]],
     base_bold: bool,
@@ -278,7 +291,11 @@ def _build_rich_prose_payload(
                     if is_mono_link or (sp_col_m != base_col_norm and not _is_neutral_body_color(sp_col_m)):
                         lead = " " if raw_t[0].isspace() else ""
                         trail = " " if raw_t[-1].isspace() else ""
-                        style_m = f"color:{sp_col_m};text-decoration:underline" if is_mono_link else f"color:{sp_col_m}"
+                        style_m = (
+                            f"color:{sp_col_m};text-decoration:underline"
+                            if (is_mono_link and _should_underline_link_color(sp_col_m))
+                            else f"color:{sp_col_m}"
+                        )
                         line_parts.append(f'{lead}<code><span style="{style_m}">{escaped.strip()}</span></code>{trail}')
                     else:
                         line_parts.append(f"<code>{escaped}</code>")
@@ -338,7 +355,11 @@ def _build_rich_prose_payload(
                 lead = " " if raw_t[0].isspace() else ""
                 trail = " " if raw_t[-1].isspace() else ""
                 inner = escaped.strip()
-                style_str = f"color:{sp_col};text-decoration:underline" if is_link_span else f"color:{sp_col}"
+                style_str = (
+                    f"color:{sp_col};text-decoration:underline"
+                    if (is_link_span and _should_underline_link_color(sp_col))
+                    else f"color:{sp_col}"
+                )
                 colored = f'<span style="{style_str}">{inner}</span>'
                 if use_b and use_i:
                     colored = f"<b><i>{colored}</i></b>"

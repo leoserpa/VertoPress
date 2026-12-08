@@ -10,6 +10,9 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
   - Adicionado `_extract_yake_keyphrases` (Python puro em CPU, zero PyTorch e fallback gracioso) para descobrir automaticamente expressões técnicas de 2–3 palavras no `glossary.json` durante o `extract` (**226 testes passando**).
 
 ### Fixed
+- **Fidelidade tipográfica na raiz do motor** (`src/font_manager.py`, `src/pdf_extractor.py`, `src/extractor_geometry.py`, `src/extractor_text_norm.py`, `src/typesetter_special.py`, `src/typesetter_geometry.py`, `src/pdf_typesetter.py`, `src/image_ocr_rapid.py`, `tests/test_ocr_review_fixes.py`):
+  - Fontes sans-serif modernas (`Gilroy`, `Guardian`, etc.), preservação de `align`/`bold` em display condensado, promoção seletiva de `-Medium` contrastante e `base_bold`/`base_italic` fiel em linhas mistas (`<b>Rótulo:</b> Nome`).
+  - Separação automática de assinaturas itálicas após citações, guarda anti-truncamento contra overflow silencioso do MuPDF `insert_htmlbox`, folga de `6pt` em colunas de tabela, remoção de sublinhado artificial em links vermelhos O'Reilly e bloqueio de negrito falso em preposições de 1–2 letras em gráficos (**232 testes passando**).
 - **Refinamentos de auditoria validados em produção** (`src/image_auditor.py`, `src/verifier_pdf_scans.py`, `tests/test_ocr_review_fixes.py`):
   - `_extract_normalized_integers` passa a extrair dígitos de horários brasileiros (`10h06`, `6h30`) em diagramas.
   - `scan_compiled_pdf_for_layout_collisions` evita falso positivo de badge em cabeçalhos de tabela brancos de 2–3 letras (`"How"`). (**228 testes passando**)

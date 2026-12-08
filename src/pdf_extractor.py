@@ -229,6 +229,49 @@ def deduplicate_contained_overlapping_blocks(
     return [b for idx, b in enumerate(page_blocks) if idx not in drop_indices]
 
 
+def _promote_contrasting_medium_fonts_to_bold(text_dict: Dict[str, Any]) -> None:
+    """
+    Em editoras como a O'Reilly (ex.: `GuardianSans-Medium` vs `GuardianSans-Regular`/`GuardianSans-Light`),
+    o peso `-Medium` atua visualmente como negrito (títulos de bullets, nomes de autores, créditos),
+    mas o PDF não marca o bit `flags & 16`. Promove `-Medium` para `bold` (`flags |= 16`) apenas quando
+    a mesma família de fonte também aparece em `-Regular`/`-Light`/`-Book` na mesma página — evitando
+    marcar em negrito citações inteiras em `Gilroy-Medium` sem variante regular contrastante.
+    """
+    family_has_light_or_reg: set = set()
+    family_has_medium: set = set()
+    all_spans: List[Dict[str, Any]] = []
+
+    for rb in text_dict.get("blocks", []):
+        if rb.get("type") != 0:
+            continue
+        for ln in rb.get("lines", []):
+            for sp in ln.get("spans", []):
+                if not (sp.get("text") or "").strip():
+                    continue
+                all_spans.append(sp)
+                fn = strip_subset_prefix(str(sp.get("font") or "")).lower()
+                if "-" in fn:
+                    fam, weight = fn.split("-", 1)
+                else:
+                    continue
+                if any(k in weight for k in ("regular", "light", "book", "roman", "thin")):
+                    family_has_light_or_reg.add(fam)
+                elif "medium" in weight or weight == "med":
+                    family_has_medium.add(fam)
+
+    contrasting_families = family_has_light_or_reg & family_has_medium
+    if not contrasting_families:
+        return
+
+    for sp in all_spans:
+        fn = strip_subset_prefix(str(sp.get("font") or "")).lower()
+        if "-" not in fn:
+            continue
+        fam, weight = fn.split("-", 1)
+        if fam in contrasting_families and ("medium" in weight or weight == "med"):
+            sp["flags"] = int(sp.get("flags", 0)) | 16
+
+
 def _extract_single_page_blocks(
     page: pymupdf.Page,
     page_num: int,
@@ -261,6 +304,7 @@ def _extract_single_page_blocks(
     text_dict = page.get_text("dict", flags=PDF_EXTRACT_TEXT_FLAGS)
     if page.parent is not None:
         repair_unpaired_surrogate_math_spans(page.parent, page, text_dict)
+    _promote_contrasting_medium_fonts_to_bold(text_dict)
 
     # Coleta divisórias verticais altas (ex: barra vermelha '|' em aberturas de capítulo da Manning)
     # para impedir que o título à esquerda e o número gigante do capítulo à direita sejam fundidos na mesma linha.
@@ -429,8 +473,18 @@ def _extract_single_page_blocks(
         dom_line = max(group, key=lambda ln: len(ln["text"]))
         dom_span = max((dom_line.get("spans") or [{}]), key=lambda s: len(s.get("text", "")), default={})
         orig_font_name = strip_subset_prefix(dom_span.get("font", ""))
-        base_bold = all(ln["bold"] for ln in group)
-        base_italic = all(ln["italic"] for ln in group)
+        non_ws_group_spans = [
+            sp
+            for ln in group
+            for sp in ln.get("spans", [])
+            if (sp.get("text") or "").strip() and any(ch.isalnum() for ch in (sp.get("text") or ""))
+        ]
+        if non_ws_group_spans:
+            base_bold = all(detect_span_style(sp.get("font", ""), sp.get("flags", 0))["bold"] for sp in non_ws_group_spans)
+            base_italic = all(detect_span_style(sp.get("font", ""), sp.get("flags", 0))["italic"] for sp in non_ws_group_spans)
+        else:
+            base_bold = all(ln["bold"] for ln in group)
+            base_italic = all(ln["italic"] for ln in group)
         base_color = _select_block_base_color(group)
         page_w = float(page.rect.width)
         align, first_indent = _detect_alignment(

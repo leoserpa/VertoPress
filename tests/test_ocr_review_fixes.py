@@ -361,6 +361,82 @@ class TestOpenCodeReviewFixes(unittest.TestCase):
             col = scan_compiled_pdf_for_layout_collisions(src_pdf, out_pdf, blocks)
             self.assertEqual(col["callout_badge_collisions"], [])
 
+    def test_font_manager_classifies_gilroy_and_guardian_as_sans(self) -> None:
+        from src.font_manager import detect_font_category
+
+        self.assertEqual(detect_font_category("Gilroy-SemiBold", flags=20), "sans")
+        self.assertEqual(detect_font_category("Gilroy-Medium", flags=4), "sans")
+        self.assertEqual(detect_font_category("GuardianSansNarrow-Regul", flags=4), "sans")
+
+    def test_promote_contrasting_medium_fonts_to_bold_only_when_regular_exists(self) -> None:
+        from src.pdf_extractor import _promote_contrasting_medium_fonts_to_bold
+
+        text_dict = {
+            "blocks": [
+                {
+                    "type": 0,
+                    "lines": [
+                        {"spans": [{"font": "GuardianSans-Regular", "flags": 4, "text": "body"}]},
+                        {"spans": [{"font": "GuardianSans-Medium", "flags": 4, "text": "Chip Huyen"}]},
+                        {"spans": [{"font": "Gilroy-Medium", "flags": 4, "text": "Quote text"}]},
+                    ],
+                }
+            ]
+        }
+        _promote_contrasting_medium_fonts_to_bold(text_dict)
+        spans = [ln["spans"][0] for ln in text_dict["blocks"][0]["lines"]]
+        self.assertEqual(spans[0]["flags"] & 16, 0)
+        self.assertNotEqual(spans[1]["flags"] & 16, 0)
+        # Gilroy não tem Regular/Light na página, logo Gilroy-Medium não vira negrito
+        self.assertEqual(spans[2]["flags"] & 16, 0)
+
+    def test_segment_paragraphs_splits_italic_attribution_after_quote(self) -> None:
+        from src.extractor_geometry import _segment_block_into_logical_paragraphs
+
+        raw_block = {
+            "bbox": [77.0, 215.0, 432.0, 281.0],
+            "lines": [
+                {
+                    "bbox": [85.2, 251.4, 432.0, 264.9],
+                    "spans": [{"font": "MinionPro-Regular", "size": 10.0, "flags": 4, "text": "this book is essential."}],
+                },
+                {
+                    "bbox": [249.3, 267.3, 432.0, 280.9],
+                    "spans": [{"font": "MinionPro-It", "size": 10.0, "flags": 6, "text": "—Laurence Moroney, Google"}],
+                },
+            ],
+        }
+        groups = _segment_block_into_logical_paragraphs(raw_block, [], [], [])
+        self.assertEqual(len(groups), 2)
+        self.assertIn("Laurence Moroney", groups[1][0]["text"])
+
+    def test_typeset_block_never_silently_truncates_when_mupdf_filled_exceeds_rect(self) -> None:
+        from src.font_manager import get_font_archive
+        from src.pdf_typesetter import typeset_block_on_page
+
+        block = {
+            "id": "p005_b003",
+            "page": 5,
+            "type": "PROSE",
+            "font_category": "serif",
+            "orig_font_name": "MinionPro-SemiboldIt",
+            "font_size": 18.0,
+            "bold": True,
+            "italic": True,
+            "color": "#000000",
+            "align": "right",
+            "line_height": 1.2,
+            "orig_line_count": 1,
+            "bbox": [234.99, 207.31, 431.99, 228.91],
+            "source_text": "An Iterative Process for",
+            "translated_text": "Um processo iterativo para",
+        }
+        with pymupdf.open() as d:
+            pg = d.new_page(width=504.0, height=661.5)
+            typeset_block_on_page(pg, block, pymupdf.Rect(234.99, 207.31, 431.99, 228.91), get_font_archive())
+            rendered = " ".join(pg.get_text("text").split())
+        self.assertEqual(rendered, "Um processo iterativo para")
+
 
 if __name__ == "__main__":
     unittest.main()

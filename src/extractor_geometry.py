@@ -239,6 +239,22 @@ def _segment_block_into_logical_paragraphs(
             or (block_x1 - prev_bbox[2]) > 35.0
         ):
             split = True
+        elif (
+            not prev["italic"]
+            and curr["italic"]
+            and all(
+                detect_span_style(s.get("font", ""), s.get("flags", 0))["italic"]
+                for s in curr.get("spans", [])
+                if s.get("text", "").strip()
+            )
+            and (
+                curr_s.startswith(("—", "–", "-"))
+                or (curr_bbox[0] - prev_bbox[0]) >= 28.0
+                or v_gap >= 1.8
+            )
+        ):
+            # Assinaturas/atribuições em itálico após citação (ex.: "—Laurence Moroney, AI and ML Lead, Google")
+            split = True
         elif v_gap > avg_size * 0.85 or v_gap < min_v_gap:
             split = True
         elif BULLET_START_RE.match(curr["text"]) or _has_vector_bullet_to_left(curr_bbox, v_bullets):

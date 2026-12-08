@@ -9,7 +9,7 @@ from .config import PILLOW_FONTS
 from .font_manager import get_htmlbox_css, get_pillow_font_path
 from .typesetter_geometry import parse_toc_entry_parts
 
-_ULTRA_CONDENSED_KEYS = ("bodega", "bebas", "anton", "oswald", "impact", "compressed", "extracond", "narrow")
+_ULTRA_CONDENSED_KEYS = ("bodega", "bebas", "anton", "oswald", "impact", "compressed", "extracond")
 
 
 def _hex_to_norm_rgb(color: str, fallback: Tuple[float, float, float] = (0.0, 0.0, 0.0)) -> Tuple[float, float, float]:
@@ -249,7 +249,11 @@ def _try_typeset_ultra_condensed_display_block(
 
     bx0, by0, bx1, by1 = block["bbox"]
     is_dropcap_char = len(plain_tr) == 1 and fsize >= 30.0
-    is_light_weight = "light" in clean_orig_font or "thin" in clean_orig_font
+    is_light_weight = (
+        "light" in clean_orig_font
+        or "thin" in clean_orig_font
+        or (not bool(block.get("bold")) and "bold" not in clean_orig_font and "medium" not in clean_orig_font)
+    )
     cond_ttf = (
         PILLOW_FONTS["sans"]["ultra_condensed_light"]
         if is_light_weight
@@ -262,21 +266,36 @@ def _try_typeset_ultra_condensed_display_block(
     unscaled_w = font_obj.text_length(plain_tr, fontsize=eff_fsize)
     # BodegaSans tem proporção ultra-condensada (~0.72x da largura da RobotoCondensed)
     base_condense = 0.70 if is_light_weight else 0.73
+    block_align = str(block.get("align") or "left").lower()
     block_cx = (bx0 + bx1) / 2.0
-    is_full_page_centered = abs(block_cx - (page.rect.width / 2.0)) <= 25.0
+    is_full_page_centered = block_align == "center" and abs(block_cx - (page.rect.width / 2.0)) <= 25.0
     if is_dropcap_char:
         max_avail_w = max(24.0, (bx1 - bx0) + 12.0)
-        anchor_cx = bx0 + (unscaled_w * base_condense) / 2.0
+        condense_x = min(base_condense, max_avail_w / max(unscaled_w, 1.0))
+        anchor_x = bx0
+        start_x = bx0
     elif is_full_page_centered:
         max_avail_w = max(200.0, page.rect.width - 64.0)
-        anchor_cx = page.rect.width / 2.0
+        condense_x = min(base_condense, max_avail_w / max(unscaled_w, 1.0))
+        anchor_x = page.rect.width / 2.0
+        start_x = anchor_x - (unscaled_w / 2.0)
+    elif block_align == "right":
+        max_avail_w = max(140.0, (bx1 - bx0) + 16.0)
+        condense_x = min(base_condense, max_avail_w / max(unscaled_w, 1.0))
+        anchor_x = bx1
+        start_x = bx1 - unscaled_w
+    elif block_align == "center":
+        max_avail_w = max(140.0, (bx1 - bx0) + 16.0)
+        condense_x = min(base_condense, max_avail_w / max(unscaled_w, 1.0))
+        anchor_x = block_cx
+        start_x = anchor_x - (unscaled_w / 2.0)
     else:
         max_avail_w = max(140.0, (bx1 - bx0) + 16.0)
-        anchor_cx = block_cx
-    condense_x = min(base_condense, max_avail_w / max(unscaled_w, 1.0))
+        condense_x = min(base_condense, max_avail_w / max(unscaled_w, 1.0))
+        anchor_x = bx0
+        start_x = bx0
     baseline_y = by0 + (by1 - by0) * (0.76 if is_dropcap_char else (0.72 if is_light_weight else 0.78))
-    start_x = anchor_cx - (unscaled_w / 2.0)
-    pivot = pymupdf.Point(anchor_cx, baseline_y)
+    pivot = pymupdf.Point(anchor_x, baseline_y)
     rgb = _hex_to_norm_rgb(color)
     fname_alias = "F_CondLight" if is_light_weight else "F_CondBold"
     page.insert_text(
