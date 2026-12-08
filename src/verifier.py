@@ -649,6 +649,15 @@ def audit_project_quality(
         }
         lm = scan_compiled_pdf_for_lost_math_symbols(source_pdf, compiled_pdf, start_page=start_p, end_page=end_p) if source_pdf.exists() else []
         ecb = scan_compiled_pdf_for_emptied_colored_boxes(source_pdf, compiled_pdf, start_page=start_p, end_page=end_p) if source_pdf.exists() else []
+        from .visual_qa_onnx import audit_pdf_visual_anomalies
+
+        vqa_pages = list(range(start_p, end_p + 1)) if end_p else None
+        visual_qa_onnx = audit_pdf_visual_anomalies(source_pdf, compiled_pdf, pages=vqa_pages, top_k=15) if source_pdf.exists() else {
+            "available": False,
+            "pages_scanned": 0,
+            "flagged_count": 0,
+            "top_suspect_pages": [],
+        }
         compiled_qa = {
             "checked": True,
             "pdf_path": str(compiled_pdf),
@@ -659,6 +668,7 @@ def audit_project_quality(
             "untranslated_headings_count": hh["untranslated_headings_count"],
             "lost_math_symbols_count": len(lm),
             "emptied_colored_boxes_count": len(ecb),
+            "visual_qa_onnx": visual_qa_onnx,
             "glyph_overlaps_sample": gov[:15],
             "vector_text_overlaps_sample": vov[:15],
             "margin_overflows_sample": mov[:15],

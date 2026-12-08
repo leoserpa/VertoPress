@@ -12,6 +12,7 @@ assets/models/*.onnx
 assets/models/*.tmp
 assets/models/bilingual_qa/
 assets/models/cross_encoder_qa/
+assets/models/visual_qa/
 
 # Python packaging build artifacts
 *.egg-info/

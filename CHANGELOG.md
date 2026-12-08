@@ -6,6 +6,9 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/). Ent
 ## [Unreleased]
 
 ### Added
+- **"Olho Mecânico" de QA Visual em ONNX INT8 CPU (`MobileNetV3-Small`, ~1,7 MB)** (`src/visual_qa_onnx.py`, `src/verifier.py`, `tools/colab/export_visual_qa_dataset.py`, `tools/colab/VertoPress_Visual_QA_Colab.ipynb`, `tests/test_visual_qa_onnx.py`):
+  - Criado `src/visual_qa_onnx.py` para rodar o classificador multi-defeito destilado (`ConvNeXt-Small` $\rightarrow$ `MobileNetV3-Small` ONNX INT8 em `assets/models/visual_qa/`) sobre os 3 canais `[EN, PT, |EN-PT|]` (`320x416`), identificando 6 defeitos visuais (`clipped_or_missing`, `misaligned_or_shifted`, `overlap_or_merged`, `weight_or_font_mismatch`, `margin_overflow`, `artifact_or_underline`) com fallback gracioso.
+  - Integrado `audit_pdf_visual_anomalies` no `audit` (`compiled_pdf_qa.visual_qa_onnx`) para ranquear automaticamente as páginas visualmente mais suspeitas após o build.
 - **Auditor Semântico em Cascata (Bi-Encoder + Cross-Encoder Juiz ONNX INT8 CPU) + Kits Colab Pro** (`src/semantic_qa.py`, `src/verifier.py`, `src/tm_store.py`, `tools/colab/`, `tests/test_semantic_qa.py`):
   - Criado `src/semantic_qa.py` com cascata de 2 estágios via `onnxruntime` + `tokenizers` (Rust, zero PyTorch/GPU, fallback gracioso se os modelos não estiverem instalados):
     1. **Bi-Encoder destilado (`e5-large` $\rightarrow$ `e5-small` ONNX INT8 em `assets/models/bilingual_qa/`)** para varredura rápida e busca semântica de paráfrases na TM (`FuzzyTMIndex.lookup_semantic`).
