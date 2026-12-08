@@ -5,6 +5,10 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **Extração estatística de termos compostos via `YAKE!` no glossário automático** (`src/extractor_enrichment.py`, `pyproject.toml`, `requirements.txt`, `tests/test_ocr_review_fixes.py`):
+  - Adicionado `_extract_yake_keyphrases` (Python puro em CPU, zero PyTorch e fallback gracioso) para descobrir automaticamente expressões técnicas de 2–3 palavras no `glossary.json` durante o `extract` (**226 testes passando**).
+
 ### Fixed
 - **Robustez, concorrência e paridade de dependências (Open Code Review)** (`src/image_inpaint.py`, `src/image_inpaint_lama.py`, `src/layout_doctor.py`, `src/pdf_builder.py`, `src/image_pipeline.py`, `src/verifier.py`, `src/term_fixer.py`, `src/tm_store.py`, `src/glossary_enforcer.py`, `pyproject.toml`, `requirements.txt`, `tests/test_ocr_review_fixes.py`):
   - Acionamento automático do LaMa ONNX no caminho padrão de `complex_art` com cache de sessão thread-safe (`threading.Lock`).

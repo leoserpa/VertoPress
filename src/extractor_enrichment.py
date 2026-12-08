@@ -14,16 +14,85 @@ from .config import (
 )
 
 
+_PROTECTED_SPAN_RE = re.compile(
+    r"<(?:c|m|code)\b[^>]*>.*?</(?:c|m|code)>",
+    re.IGNORECASE | re.DOTALL,
+)
+_YAKE_VALID_TOKEN_RE = re.compile(r"^[A-Za-z][A-Za-z\-]{1,}$")
+
+
+def _extract_yake_keyphrases(
+    clean_segments: List[str],
+    stop_words: set,
+    top_k: int = 35,
+    max_corpus_chars: int = 120_000,
+) -> List[Tuple[str, int]]:
+    """
+    Extrai expressões técnicas compostas (2 a 3 palavras) via `yake` (estatístico, 100% CPU/Python puro).
+    Retorna lista de `(termo_normalizado, ocorrencias)` ou `[]` em fallback gracioso caso `yake` não esteja instalado.
+    """
+    if not clean_segments:
+        return []
+    try:
+        import yake  # type: ignore
+    except Exception:
+        return []
+
+    full_text = "\n".join(clean_segments)
+    if len(full_text) < 200:
+        return []
+
+    # Amostragem uniforme do início ao fim do livro para manter <0.5s em CPUs leves (Core i3)
+    if len(full_text) > max_corpus_chars:
+        step = max(1, len(clean_segments) // max(1, min(len(clean_segments), 600)))
+        sampled = clean_segments[::step]
+        sample_text = "\n".join(sampled)[:max_corpus_chars]
+    else:
+        sample_text = full_text
+
+    try:
+        extractor = yake.KeywordExtractor(lan="en", n=3, dedupLim=0.7, top=top_k * 2, features=None)
+        raw_kws = extractor.extract_keywords(sample_text) or []
+    except Exception:
+        return []
+
+    full_low = full_text.lower()
+    results: List[Tuple[str, int]] = []
+    seen: set = set()
+    for phrase, _score in raw_kws:
+        norm = " ".join(str(phrase or "").strip().split()).lower()
+        if not norm or norm in seen:
+            continue
+        toks = norm.split()
+        if not (2 <= len(toks) <= 3):
+            continue
+        if not all(_YAKE_VALID_TOKEN_RE.match(t) for t in toks):
+            continue
+        if toks[0] in stop_words or toks[-1] in stop_words:
+            continue
+        if norm.startswith(("figure ", "table ", "chapter ", "section ", "listing ")):
+            continue
+        occ = len(re.findall(rf"\b{re.escape(norm)}\b", full_low))
+        if occ >= 2:
+            seen.add(norm)
+            results.append((norm, occ))
+            if len(results) >= top_k:
+                break
+    return results
+
+
 def _extract_candidate_terms(blocks: List[Dict[str, Any]], top_n: int = 80) -> List[Dict[str, Any]]:
     """
     Identifica termos técnicos recorrentes de qualquer domínio (Engenharia, Direito, Medicina,
     Finanças, IA, Física, etc.) para auxiliar na construção automática do Glossário Técnico PT-BR:
     1. Expansões de siglas no padrão `Full Term (ACR)` (ex: `Large Language Model (LLM)`).
     2. Conceitos recorrentes destacados em itálico (`<i>...</i>`) ou negrito (`<b>...</b>`).
-    3. Bigramas técnicos frequentes fora de stopwords.
+    3. Expressões compostas estatísticas (2–3 palavras) via `yake` (com fallback gracioso).
+    4. Bigramas técnicos frequentes fora de stopwords.
     """
     phrase_counter: Counter = Counter()
     term_kinds: Dict[str, str] = {}
+    clean_segments: List[str] = []
     stop_words = {
         "the", "and", "for", "that", "this", "with", "from", "are", "was", "were",
         "have", "has", "had", "not", "but", "what", "all", "when", "can", "use",
@@ -42,6 +111,11 @@ def _extract_candidate_terms(blocks: List[Dict[str, Any]], top_n: int = 80) -> L
         raw_src = str(b.get("source_text") or "")
 
         clean = re.sub(r"<[^>]+>", " ", raw_src)
+        unprotected = re.sub(r"<[^>]+>", " ", _PROTECTED_SPAN_RE.sub(" ", raw_src))
+        unprotected_norm = " ".join(unprotected.split())
+        if len(unprotected_norm) >= 12:
+            clean_segments.append(unprotected_norm)
+
         for full_term, acr in acronym_re.findall(clean):
             key = f"{full_term.strip()} ({acr.strip()})"
             phrase_counter[key] += 2
@@ -68,6 +142,12 @@ def _extract_candidate_terms(blocks: List[Dict[str, Any]], top_n: int = 80) -> L
                 bg = f"{w1} {w2}"
                 phrase_counter[bg] += 1
                 term_kinds.setdefault(bg, "bigram")
+
+    for term, occ in _extract_yake_keyphrases(clean_segments, stop_words=stop_words, top_k=min(40, top_n)):
+        if occ > phrase_counter.get(term, 0):
+            phrase_counter[term] = occ
+        if term_kinds.get(term) in (None, "bigram"):
+            term_kinds[term] = "yake_keyphrase"
 
     return [
         {

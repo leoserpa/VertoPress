@@ -290,6 +290,42 @@ class TestOpenCodeReviewFixes(unittest.TestCase):
         self.assertIn("TRY IT NOW", labels)
         self.assertNotIn("return None", labels)
 
+    def test_extract_candidate_terms_discovers_compound_domain_keyphrases_with_yake(self) -> None:
+        from src.extractor_enrichment import _extract_candidate_terms
+
+        blocks = [
+            {
+                "type": "PROSE",
+                "source_text": (
+                    "Delta Live Tables automates streaming pipelines while Unity Catalog manages governance "
+                    'and <c id="c1">raw_internal_var</c> stays protected.'
+                ),
+            }
+            for _ in range(6)
+        ]
+        terms = _extract_candidate_terms(blocks, top_n=30)
+        by_term = {t["term_en"]: t for t in terms}
+        self.assertTrue(
+            "delta live tables" in by_term or "unity catalog" in by_term,
+            f"Esperava termo composto técnico no YAKE, obtido: {list(by_term.keys())[:10]}",
+        )
+        self.assertNotIn("raw_internal_var", by_term)
+
+    def test_extract_candidate_terms_graceful_fallback_without_yake(self) -> None:
+        from src.extractor_enrichment import _extract_candidate_terms
+
+        blocks = [
+            {
+                "type": "PROSE",
+                "source_text": "Large Language Model (LLM) powers modern neural search pipelines in production.",
+            }
+            for _ in range(4)
+        ]
+        with mock.patch.dict("sys.modules", {"yake": None}):
+            terms = _extract_candidate_terms(blocks, top_n=20)
+        term_names = [t["term_en"] for t in terms]
+        self.assertIn("Large Language Model (LLM)", term_names)
+
 
 if __name__ == "__main__":
     unittest.main()
