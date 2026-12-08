@@ -250,7 +250,10 @@ def _segment_block_into_logical_paragraphs(
             and (
                 curr_s.startswith(("—", "–", "-"))
                 or (curr_bbox[0] - prev_bbox[0]) >= 28.0
-                or v_gap >= 1.8
+                or (
+                    v_gap >= max(1.8, avg_size * 0.35)
+                    and prev_s.endswith((".", "!", "?", "”", "\"", "'", "’"))
+                )
             )
         ):
             # Assinaturas/atribuições em itálico após citação (ex.: "—Laurence Moroney, AI and ML Lead, Google")

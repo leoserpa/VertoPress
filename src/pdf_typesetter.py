@@ -286,7 +286,10 @@ def typeset_block_on_page(
         for _ in range(8):
             if spare_f >= 0:
                 break
-            eff_fsize = max(5.5, eff_fsize * 0.90)
+            next_fsize = max(5.5, eff_fsize * 0.90)
+            if next_fsize >= eff_fsize - 1e-6:
+                break
+            eff_fsize = next_fsize
             css_fit = get_htmlbox_css(
                 category=cat,
                 font_size=eff_fsize,
@@ -314,24 +317,50 @@ def typeset_block_on_page(
         eff_scale = (eff_fsize / max(fsize, 0.1)) * float(scale_f)
         return {"id": block["id"], "tier": 3, "scale": round(eff_scale, 3), "condensed": True}
 
-    # Nível 3 para monoespaçado (comentários de código)
-    if measure_only:
+    # Nível 3 para monoespaçado (comentários de código) — mesma guarda anti-truncamento do MuPDF
+    eff_fsize_m = fsize
+    css_fit_m = css_normal
+    spare_m, scale_m = measure_htmlbox_fit(
+        target_rect,
+        html_content,
+        css=css_fit_m,
+        archive=archive,
+        scale_low=0.0,
+    )
+    for _ in range(8):
+        if spare_m >= 0:
+            break
+        next_fsize_m = max(5.5, eff_fsize_m * 0.90)
+        if next_fsize_m >= eff_fsize_m - 1e-6:
+            break
+        eff_fsize_m = next_fsize_m
+        css_fit_m = get_htmlbox_css(
+            category=cat,
+            font_size=eff_fsize_m,
+            color_hex=color,
+            align=align,
+            line_height=max(1.04, lh - 0.08),
+            condensed=False,
+            first_line_indent=indent,
+            orig_font_name=orig_font_name,
+        ) + pill_css
         spare_m, scale_m = measure_htmlbox_fit(
             target_rect,
             html_content,
-            css=css_normal,
+            css=css_fit_m,
             archive=archive,
             scale_low=0.0,
         )
-    else:
-        spare_m, scale_m = page.insert_htmlbox(
+    if not measure_only:
+        page.insert_htmlbox(
             target_rect,
             html_content,
-            css=css_normal,
+            css=css_fit_m,
             archive=archive,
             scale_low=0.0,
         )
-    return {"id": block["id"], "tier": 3, "scale": round(scale_m, 3), "condensed": False}
+    eff_scale_m = (eff_fsize_m / max(fsize, 0.1)) * float(scale_m)
+    return {"id": block["id"], "tier": 3, "scale": round(eff_scale_m, 3), "condensed": False}
 
 
 def equalize_sibling_box_scales(

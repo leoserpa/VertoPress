@@ -44,7 +44,9 @@ def _extract_yake_keyphrases(
 
     # Amostragem uniforme do início ao fim do livro para manter <0.5s em CPUs leves (Core i3)
     if len(full_text) > max_corpus_chars:
-        step = max(1, len(clean_segments) // max(1, min(len(clean_segments), 600)))
+        step_by_count = max(1, len(clean_segments) // max(1, min(len(clean_segments), 600)))
+        step_by_chars = max(1, (len(full_text) + max_corpus_chars - 1) // max_corpus_chars)
+        step = max(step_by_count, step_by_chars)
         sampled = clean_segments[::step]
         sample_text = "\n".join(sampled)[:max_corpus_chars]
     else:

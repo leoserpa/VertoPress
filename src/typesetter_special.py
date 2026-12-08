@@ -280,17 +280,18 @@ def _try_typeset_ultra_condensed_display_block(
         anchor_x = page.rect.width / 2.0
         start_x = anchor_x - (unscaled_w / 2.0)
     elif block_align == "right":
-        max_avail_w = max(140.0, (bx1 - bx0) + 16.0)
+        max_avail_w = min(max(140.0, (bx1 - bx0) + 16.0), max(24.0, bx1 - 16.0))
         condense_x = min(base_condense, max_avail_w / max(unscaled_w, 1.0))
         anchor_x = bx1
         start_x = bx1 - unscaled_w
     elif block_align == "center":
-        max_avail_w = max(140.0, (bx1 - bx0) + 16.0)
+        half_space = min(block_cx - 16.0, page.rect.width - 16.0 - block_cx)
+        max_avail_w = min(max(140.0, (bx1 - bx0) + 16.0), max(24.0, half_space * 2.0))
         condense_x = min(base_condense, max_avail_w / max(unscaled_w, 1.0))
         anchor_x = block_cx
         start_x = anchor_x - (unscaled_w / 2.0)
     else:
-        max_avail_w = max(140.0, (bx1 - bx0) + 16.0)
+        max_avail_w = min(max(140.0, (bx1 - bx0) + 16.0), max(24.0, page.rect.width - bx0 - 16.0))
         condense_x = min(base_condense, max_avail_w / max(unscaled_w, 1.0))
         anchor_x = bx0
         start_x = bx0

@@ -437,6 +437,97 @@ class TestOpenCodeReviewFixes(unittest.TestCase):
             rendered = " ".join(pg.get_text("text").split())
         self.assertEqual(rendered, "Um processo iterativo para")
 
+    def test_typeset_mono_block_never_silently_truncates_when_overflowing(self) -> None:
+        from src.font_manager import get_font_archive
+        from src.pdf_typesetter import typeset_block_on_page
+
+        block = {
+            "id": "p010_c001",
+            "page": 10,
+            "type": "CODE_COMMENT",
+            "font_category": "mono",
+            "orig_font_name": "CourierNewPSMT",
+            "font_size": 10.0,
+            "bold": False,
+            "italic": False,
+            "color": "#333333",
+            "align": "left",
+            "line_height": 1.2,
+            "orig_line_count": 1,
+            "bbox": [100.0, 100.0, 220.0, 112.0],
+            "source_text": "# train model",
+            "translated_text": "# treina o modelo com validacao cruzada completa",
+        }
+        with pymupdf.open() as d:
+            pg = d.new_page(width=504.0, height=661.5)
+            typeset_block_on_page(pg, block, pymupdf.Rect(100.0, 100.0, 220.0, 112.0), get_font_archive())
+            rendered = " ".join(pg.get_text("text").split())
+        self.assertIn("completa", rendered)
+
+    def test_segment_paragraphs_does_not_split_mid_paragraph_italic_line_at_normal_leading(self) -> None:
+        from src.extractor_geometry import _segment_block_into_logical_paragraphs
+
+        raw_block = {
+            "bbox": [72.0, 200.0, 432.0, 228.0],
+            "lines": [
+                {
+                    "bbox": [72.0, 200.0, 428.0, 212.0],
+                    "spans": [{"font": "MinionPro-Regular", "size": 10.0, "flags": 4, "text": "As discussed in the classic monograph"}],
+                },
+                {
+                    "bbox": [72.0, 214.2, 420.0, 226.2],
+                    "spans": [{"font": "MinionPro-It", "size": 10.0, "flags": 6, "text": "Designing Machine Learning Systems for Production"}],
+                },
+            ],
+        }
+        groups = _segment_block_into_logical_paragraphs(raw_block, [], [], [])
+        self.assertEqual(len(groups), 1)
+
+    def test_yake_sampling_spans_tail_of_long_few_segment_corpus(self) -> None:
+        from src.extractor_enrichment import _extract_yake_keyphrases
+
+        # 20 segmentos longos (cada um ~600 chars = 12.000 chars) com max_corpus_chars=2500:
+        # o termo no final do corpus deve entrar na amostra uniforme (step_by_chars >= 5)
+        head = [f"Introductory paragraph {i} covering general background overview text. " * 9 for i in range(10)]
+        tail = [
+            "Distributed feature store pipelines enable real-time inference latency tracking. " * 8
+            for _ in range(10)
+        ]
+        res = _extract_yake_keyphrases(head + tail, stop_words={"the", "and", "for"}, top_k=20, max_corpus_chars=2500)
+        terms = [t for t, _ in res]
+        self.assertTrue(
+            any("feature store" in t or "inference latency" in t or "distributed feature" in t for t in terms),
+            f"Termos da cauda ausentes na amostra uniforme: {terms}",
+        )
+
+    def test_ultra_condensed_left_block_clamps_width_to_page_right_margin(self) -> None:
+        from src.typesetter_special import _try_typeset_ultra_condensed_display_block
+
+        block = {
+            "id": "p001_u001",
+            "page": 1,
+            "type": "HEADING",
+            "font_category": "sans",
+            "orig_font_name": "BodegaSans-Black",
+            "font_size": 24.0,
+            "bold": True,
+            "italic": False,
+            "color": "#000000",
+            "align": "left",
+            "orig_line_count": 1,
+            "bbox": [400.0, 100.0, 460.0, 128.0],
+            "source_text": "Title",
+            "translated_text": "Titulo muito longo para caber",
+        }
+        with pymupdf.open() as d:
+            pg = d.new_page(width=500.0, height=660.0)
+            res = _try_typeset_ultra_condensed_display_block(pg, block, 24.0, "#000000", "BodegaSans-Black")
+            self.assertIsNotNone(res)
+            words = pg.get_text("words")
+            self.assertTrue(words)
+            max_x1 = max(w[2] for w in words)
+        self.assertLessEqual(max_x1, 488.0)
+
 
 if __name__ == "__main__":
     unittest.main()
