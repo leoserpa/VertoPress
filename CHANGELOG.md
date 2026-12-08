@@ -5,6 +5,13 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/). Ent
 
 ## [Unreleased]
 
+### Added
+- **Auditor Semântico em Cascata (Bi-Encoder + Cross-Encoder Juiz ONNX INT8 CPU) + Kits Colab Pro** (`src/semantic_qa.py`, `src/verifier.py`, `src/tm_store.py`, `tools/colab/`, `tests/test_semantic_qa.py`):
+  - Criado `src/semantic_qa.py` com cascata de 2 estágios via `onnxruntime` + `tokenizers` (Rust, zero PyTorch/GPU, fallback gracioso se os modelos não estiverem instalados):
+    1. **Bi-Encoder destilado (`e5-large` $\rightarrow$ `e5-small` ONNX INT8 em `assets/models/bilingual_qa/`)** para varredura rápida e busca semântica de paráfrases na TM (`FuzzyTMIndex.lookup_semantic`).
+    2. **Cross-Encoder Juiz (`mmarco-mMiniLMv2` ONNX INT8 em `assets/models/cross_encoder_qa/`)** como segunda peneira cirúrgica em blocos suspeitos ou com negação, capturando omissões, trocas de sentido e negações perdidas (`~4,3 s` por lote de 45 blocos em Core i3).
+  - Integrado `audit_batch_semantics` em `check-batch` (`semantic_qa_warnings`) e adicionados `tools/colab/export_tm_dataset.py`, `tools/colab/VertoPress_Bilingual_ONNX_Colab.ipynb` e `tools/colab/VertoPress_CrossEncoder_Judge_Colab.ipynb` para treino reproduzível no Google Colab Pro.
+
 ### Fixed
 - **Ajustes do Open Code Review (`14987a3..HEAD`)** (`src/pdf_typesetter.py`, `src/extractor_geometry.py`, `src/extractor_enrichment.py`, `src/typesetter_special.py`, `tests/test_ocr_review_fixes.py`):
   - Estendida a guarda anti-truncamento do MuPDF (`measure_htmlbox_fit` + redução controlada de fonte com `break` no piso `5.5pt`) para o ramo Nível 3 monoespaçado (`CODE_COMMENT`).

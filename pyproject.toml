@@ -25,6 +25,7 @@ dependencies = [
   "fonttools>=4.50.0",
   "lingua-language-detector>=2.1.0",
   "yake>=0.4.8",
+  "tokenizers>=0.19.0",
   "numpy>=1.24.0",
 ]
 

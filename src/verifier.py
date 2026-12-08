@@ -522,6 +522,10 @@ def verify_single_batch(
         source_pdf=src_pdf_path,
     )
 
+    from .semantic_qa import audit_batch_semantics
+
+    semantic_qa_warnings = audit_batch_semantics(blocks)
+
     status = "PASSED" if (len(missing_translations) == 0 and len(toc_corrupted_warnings) == 0) else "FAILED"
     return {
         "book_id": book_id,
@@ -550,6 +554,8 @@ def verify_single_batch(
         "english_step_heading_warnings": english_step_heading_warnings[:15],
         "residual_english_warnings_count": len(residual_english_warnings),
         "residual_english_warnings": residual_english_warnings[:15],
+        "semantic_qa_warnings_count": len(semantic_qa_warnings),
+        "semantic_qa_warnings": semantic_qa_warnings[:15],
         "toc_corrupted_warnings_count": len(toc_corrupted_warnings),
         "toc_corrupted_warnings": toc_corrupted_warnings[:15],
         "over_budget_blocks_count": len(over_budget_blocks),

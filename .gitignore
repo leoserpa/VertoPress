@@ -10,6 +10,8 @@ __pycache__/
 .DS_Store
 assets/models/*.onnx
 assets/models/*.tmp
+assets/models/bilingual_qa/
+assets/models/cross_encoder_qa/
 
 # Python packaging build artifacts
 *.egg-info/

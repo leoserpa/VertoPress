@@ -136,6 +136,62 @@ class FuzzyTMIndex:
             "score": round(best_score, 1),
         }
 
+    def lookup_semantic(
+        self,
+        source_text: str,
+        min_lexical_score: float = 86.0,
+        min_cosine: float = 0.84,
+        candidate_pool: int = 24,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Busca primeiro por match fuzzy lexical rápido; se não houver match forte,
+        usa o Encoder Bilíngue ONNX INT8 (`src/semantic_qa.py`) para reranquear
+        paráfrases candidatas na TM.
+        """
+        lexical_hit = self.lookup(source_text, min_score=min_lexical_score)
+        if lexical_hit is not None:
+            return lexical_hit
+
+        from .semantic_qa import is_semantic_qa_available, rerank_tm_candidates
+
+        if not is_semantic_qa_available():
+            return None
+
+        norm_q = normalize_tm_for_fuzzy(source_text)
+        qlen = len(norm_q)
+        if qlen < 20:
+            return None
+        min_l = max(16, int(qlen * 0.65))
+        max_l = int(qlen * 1.45)
+        b_start, b_end = min_l // 16, max_l // 16
+        pool: List[Tuple[str, str, str]] = []
+        for bi in range(b_start, b_end + 1):
+            for entry in self.buckets.get(bi, ()):
+                if min_l <= len(entry[0]) <= max_l:
+                    pool.append(entry)
+        if not pool:
+            return None
+
+        top_pairs: List[Tuple[str, str]]
+        if self._rf_process is not None and self._rf_fuzz is not None:
+            norms = [c[0] for c in pool]
+            hits = self._rf_process.extract(
+                norm_q,
+                norms,
+                scorer=self._rf_fuzz.token_set_ratio,
+                limit=candidate_pool,
+            )
+            top_pairs = [(pool[idx][1], pool[idx][2]) for _, _, idx in hits]
+        else:
+            scored = sorted(
+                pool[:300],
+                key=lambda c: SequenceMatcher(None, norm_q, c[0]).ratio(),
+                reverse=True,
+            )[:candidate_pool]
+            top_pairs = [(c[1], c[2]) for c in scored]
+
+        return rerank_tm_candidates(source_text, top_pairs, min_cosine=min_cosine)
+
 
 def find_fuzzy_tm_match(
     source_text: str,
