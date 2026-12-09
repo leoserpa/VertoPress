@@ -12,6 +12,8 @@ Baixa e extrai automaticamente os 5 modelos treinados para o pipeline editorial:
 from __future__ import annotations
 
 import shutil
+import subprocess
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -19,9 +21,10 @@ from typing import Any, Dict, List, Optional
 
 from .config import BASE_DIR
 
+MODELS_RELEASE_REPO = "leoserpa/VertoPress"
 MODELS_RELEASE_TAG = "v1.1.0-models"
 MODELS_RELEASE_BASE_URL = (
-    f"https://github.com/leoserpa/VertoPress/releases/download/{MODELS_RELEASE_TAG}"
+    f"https://github.com/{MODELS_RELEASE_REPO}/releases/download/{MODELS_RELEASE_TAG}"
 )
 
 VERTOPRESS_ONNX_PACKS: List[Dict[str, Any]] = [
@@ -111,13 +114,37 @@ def ensure_vertopress_onnx_pack(
     tmp_zip = root / f"{pack['asset']}.tmp"
     url = f"{base_url.rstrip('/')}/{pack['asset']}"
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "VertoPress/1.1"})
-        with urllib.request.urlopen(req, timeout=180) as resp, tmp_zip.open("wb") as fh:
-            while True:
-                chunk = resp.read(1024 * 256)
-                if not chunk:
-                    break
-                fh.write(chunk)
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "VertoPress/1.1"})
+            with urllib.request.urlopen(req, timeout=180) as resp, tmp_zip.open("wb") as fh:
+                while True:
+                    chunk = resp.read(1024 * 256)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+        except urllib.error.HTTPError as http_err:
+            # Se o repositório ainda estiver privado, tenta fallback autenticado via `gh release download`
+            if http_err.code in (401, 403, 404) and shutil.which("gh"):
+                tmp_zip.unlink(missing_ok=True)
+                subprocess.run(
+                    [
+                        "gh",
+                        "release",
+                        "download",
+                        MODELS_RELEASE_TAG,
+                        "--repo",
+                        MODELS_RELEASE_REPO,
+                        "--pattern",
+                        str(pack["asset"]),
+                        "--output",
+                        str(tmp_zip),
+                    ],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+            else:
+                raise
         _extract_model_zip(tmp_zip, dest_dir)
         tmp_zip.unlink(missing_ok=True)
         ok = check_path.exists() and check_path.stat().st_size >= min_bytes
