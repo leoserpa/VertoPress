@@ -662,14 +662,24 @@ def cmd_visual_audit(args: argparse.Namespace) -> None:
 
 def cmd_download_models(args: argparse.Namespace) -> None:
     from src.layout_vision import DOCLAYOUT_MODEL_PATH, ensure_doclayout_model
+    from src.model_downloader import download_all_vertopress_models
+
     path = ensure_doclayout_model(download=True)
     ok = path is not None and path.exists()
-    payload = {
+    payload: Dict[str, Any] = {
         "action": "download-models",
         "status": "READY" if ok else "FAILED",
         "model_path": str(path or DOCLAYOUT_MODEL_PATH),
         "size_mb": round(path.stat().st_size / (1024 * 1024), 2) if ok else 0.0,
     }
+    packs_ok = True
+    if not getattr(args, "core_only", False):
+        packs = download_all_vertopress_models()
+        payload["vertopress_onnx_models"] = packs
+        packs_ok = all(p.get("status") == "READY" for p in packs)
+        if not packs_ok:
+            payload["status"] = "PARTIAL" if ok else "FAILED"
+
     lama_ok = True
     if getattr(args, "with_lama", False):
         from src.image_inpaint_lama import LAMA_MODEL_PATH, ensure_lama_model
@@ -679,7 +689,7 @@ def cmd_download_models(args: argparse.Namespace) -> None:
         payload["lama_model_path"] = str(lama_path or LAMA_MODEL_PATH)
         payload["lama_size_mb"] = round(lama_path.stat().st_size / (1024 * 1024), 2) if lama_ok else 0.0
     print(json.dumps(payload, indent=2, ensure_ascii=False))
-    if not ok or not lama_ok:
+    if not ok or not packs_ok or not lama_ok:
         sys.exit(1)
 
 
@@ -702,7 +712,8 @@ def main() -> None:
     p_ext.add_argument("--no-vision", action="store_true", help="Desativa o detector visual DocLayout-YOLO mesmo se o modelo ONNX estiver baixado")
     p_ext.set_defaults(func=cmd_extract)
 
-    p_dlm = sub.add_parser("download-models", help="Baixa os modelos leves ONNX CPU (DocLayout-YOLO e opcionalmente LaMa) para assets/models/")
+    p_dlm = sub.add_parser("download-models", help="Baixa os modelos leves ONNX CPU (DocLayout-YOLO + 5 modelos ONNX INT8 do VertoPress e opcionalmente LaMa) para assets/models/")
+    p_dlm.add_argument("--core-only", action="store_true", help="Baixa apenas o DocLayout-YOLO (ignora os 5 modelos ONNX INT8 da Release)")
     p_dlm.add_argument("--with-lama", action="store_true", help="Baixa também o modelo opcional LaMa ONNX para inpainting neural em capas/artes complexas")
     p_dlm.set_defaults(func=cmd_download_models)
 

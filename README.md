@@ -42,8 +42,9 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 .venv/bin/pip install --no-deps -e .
 
-# 3. (Opcional) Baixar o modelo leve DocLayout-YOLO (~40 MB, ONNX CPU)
-.venv/bin/traduz-livro download-models
+# 3. Baixar TODOS os modelos leves ONNX INT8 CPU (DocLayout-YOLO + os 5 modelos neurais da Release, zero PyTorch)
+.venv/bin/vertopress download-models
+# (Ou apenas o DocLayout-YOLO: `.venv/bin/vertopress download-models --core-only`)
 
 # 4. Listar capítulos do PDF original
 .venv/bin/traduz-livro chapters "meu_livro.pdf"
@@ -67,7 +68,7 @@ python3 -m venv .venv
 .venv/bin/traduz-livro visual-audit meu_livro --pdf output/Meu_Livro_PT-BR.pdf
 .venv/bin/traduz-livro proof-sheet meu_livro --pdf output/Meu_Livro_PT-BR.pdf
 
-# 9. Executar a suíte completa com 166 testes automatizados de regressão
+# 9. Executar a suíte completa de testes automatizados de regressão
 .venv/bin/python -m unittest discover -s tests -q
 ```
 
@@ -93,6 +94,36 @@ flowchart LR
 
 ---
 
+## Modelos ONNX INT8 (100% CPU, Zero PyTorch)
+
+Os pesos treinados não ficam dentro do histórico do Git (estão no `.gitignore`), mas são distribuídos na **GitHub Release `v1.1.0-models`** e baixados automaticamente em um único comando:
+
+```bash
+.venv/bin/vertopress download-models
+```
+
+Com isso, qualquer instalação local passa a contar exatamente com os **mesmos 5 modelos neurais ONNX INT8** (rodando em CPU comum, sem GPU e sem PyTorch) + `DocLayout-YOLO`:
+
+| Modelo | Tamanho (INT8) | Módulo | Função no Pipeline |
+| :--- | :---: | :--- | :--- |
+| **Bi-Encoder (`e5-small` destilado)** | `113 MB` | [src/semantic_qa.py](src/semantic_qa.py) | Varredura semântica rápida EN↔PT-BR no `check-batch` e busca de paráfrases na TM (`FuzzyTMIndex`). |
+| **Cross-Encoder Juiz (`mmarco-mMiniLMv2`)** | `113 MB` | [src/semantic_qa.py](src/semantic_qa.py) | Segunda peneira cirúrgica para omissões, trocas de sentido e negações perdidas. |
+| **Visual QA v2 (`MobileNetV3-Small`)** | `1,7 MB` | [src/visual_qa_onnx.py](src/visual_qa_onnx.py) | "Olho Mecânico" pós-build no `audit` para ranquear páginas com anomalias visuais. |
+| **Classificador de Estilo (`TinyStyleCNN`)** | `170 KB` | [src/ocr_style_onnx.py](src/ocr_style_onnx.py) | Detecta **negrito** e *itálico* palavra a palavra em diagramas/gráficos rasterizados. |
+| **Detector de Diagramas (`YOLO11n`)** | `2,9 MB` | [src/diagram_yolo_onnx.py](src/diagram_yolo_onnx.py) | Identifica `icon_or_symbol`, `arrow_or_connector`, `diagram_box` e `text_label` para proteger ícones contra fusão/apagamento. |
+
+> Os notebooks reproduzíveis usados para treinar cada modelo no Google Colab Pro estão em `tools/colab/`. Caso algum modelo não esteja baixado, o motor usa *fallback* automático para heurísticas determinísticas (sem quebrar a execução, porém com menor precisão semântica/visual).
+
+---
+
+## Escopo Testado & Compatibilidade
+
+> [!NOTE]
+> - **Plataforma e modelos de IA testados**: até o momento, todo o fluxo multi-agente do `VertoPress` foi testado exclusivamente no **Google Antigravity** utilizando modelos **Gemini** (atualmente **Gemini 4 Hydrogen** e **Gemini 4 Neon**). O uso em outros orquestradores/IDEs ou com outros modelos pode exigir ajustes nas instruções de `AGENTS.md`.
+> - **Domínio de livros testado**: até o momento, o motor foi testado e validado exclusivamente em **livros técnicos de tecnologia** (arquitetura de software, sistemas distribuídos, inteligência artificial/ML, engenharia de dados e programação). Outros gêneros (literatura, livros jurídicos/médicos ou PDFs puramente escaneados sem camada vetorial) ainda não foram validados.
+
+---
+
 ## Estrutura do Repositório
 
 ```text
@@ -113,8 +144,8 @@ VertoPress/
 │   └── editorial_workflow.py      # Orquestrador multi-agente (`run_workflow`)
 ├── assets/fonts/                  # 32 fontes Unicode PT-BR e Matemática (OFL/Apache) embarcadas
 ├── profiles/                      # Perfis editoriais declarativos (Manning, O'Reilly, Apress, Packt, PragProg, No Starch, Wiley, Springer, Academic)
-├── src/                           # 44 módulos Python do motor de extração, diagramação e auditoria
-└── tests/                         # 166 testes automatizados de regressão e Golden Fixtures (unitários e E2E)
+├── src/                           # 50 módulos Python do motor de extração, diagramação, ONNX CPU e auditoria
+└── tests/                         # 248 testes automatizados de regressão e Golden Fixtures (unitários e E2E)
 ```
 
 ---

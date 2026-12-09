@@ -42,8 +42,9 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 .venv/bin/pip install --no-deps -e .
 
-# 3. (Optional) Download the lightweight DocLayout-YOLO model (~40 MB, ONNX CPU)
-.venv/bin/traduz-livro download-models
+# 3. Download ALL lightweight ONNX INT8 CPU models (DocLayout-YOLO + the 5 Release neural models, zero PyTorch)
+.venv/bin/vertopress download-models
+# (Or only DocLayout-YOLO: `.venv/bin/vertopress download-models --core-only`)
 
 # 4. List chapters in the source English PDF
 .venv/bin/traduz-livro chapters "my_book.pdf"
@@ -67,7 +68,7 @@ python3 -m venv .venv
 .venv/bin/traduz-livro visual-audit my_book --pdf output/My_Book_PT-BR.pdf
 .venv/bin/traduz-livro proof-sheet my_book --pdf output/My_Book_PT-BR.pdf
 
-# 9. Run the full 166-test automated regression suite
+# 9. Run the full automated regression test suite
 .venv/bin/python -m unittest discover -s tests -q
 ```
 
@@ -93,6 +94,36 @@ flowchart LR
 
 ---
 
+## ONNX INT8 Models (100% CPU, Zero PyTorch)
+
+Trained model weights are excluded from Git history (`.gitignore`), but are distributed via **GitHub Release `v1.1.0-models`** and downloaded automatically with a single command:
+
+```bash
+.venv/bin/vertopress download-models
+```
+
+This equips any local setup with the exact **5 ONNX INT8 neural models** (running on standard CPU, no GPU and no PyTorch) + `DocLayout-YOLO`:
+
+| Model | Size (INT8) | Module | Role in Pipeline |
+| :--- | :---: | :--- | :--- |
+| **Bi-Encoder (distilled `e5-small`)** | `113 MB` | [src/semantic_qa.py](src/semantic_qa.py) | Fast EN↔PT-BR semantic scan in `check-batch` and TM paraphrase lookup (`FuzzyTMIndex`). |
+| **Cross-Encoder Judge (`mmarco-mMiniLMv2`)** | `113 MB` | [src/semantic_qa.py](src/semantic_qa.py) | Surgical second-stage filter for omissions, meaning drift, and dropped negations. |
+| **Visual QA v2 (`MobileNetV3-Small`)** | `1.7 MB` | [src/visual_qa_onnx.py](src/visual_qa_onnx.py) | Post-build "Mechanical Eye" in `audit` to rank pages with visual anomalies. |
+| **OCR Word-Style Classifier (`TinyStyleCNN`)** | `170 KB` | [src/ocr_style_onnx.py](src/ocr_style_onnx.py) | Detects **bold** and *italic* word-by-word inside rasterized diagrams/charts. |
+| **Diagram Element Detector (`YOLO11n`)** | `2.9 MB` | [src/diagram_yolo_onnx.py](src/diagram_yolo_onnx.py) | Detects `icon_or_symbol`, `arrow_or_connector`, `diagram_box`, and `text_label` to shield icons from merging/erasure. |
+
+> Reproducible Google Colab Pro training notebooks are included in `tools/colab/`. If any model is absent, the engine gracefully falls back to deterministic heuristics (never crashing, though with lower semantic/visual precision).
+
+---
+
+## Tested Scope & Compatibility
+
+> [!NOTE]
+> - **Tested AI platform & models**: so far, the multi-agent workflow of `VertoPress` has been tested exclusively on **Google Antigravity** using **Gemini** models (currently **Gemini 4 Hydrogen** and **Gemini 4 Neon**). Other agent orchestrators/IDEs or models may require adjusting the instructions in `AGENTS.md`.
+> - **Tested book domain**: so far, the engine has been tested and validated exclusively on **technology books** (software architecture, distributed systems, AI/ML, data engineering, and programming). Other genres (fiction, law, medicine, or pure scanned PDFs without a vector text layer) have not yet been validated.
+
+---
+
 ## Repository Structure
 
 ```text
@@ -113,8 +144,8 @@ VertoPress/
 │   └── editorial_workflow.py      # Multi-agent workflow orchestrator (`run_workflow`)
 ├── assets/fonts/                  # 32 embedded Unicode PT-BR & Math fonts (OFL/Apache)
 ├── profiles/                      # Declarative publisher profiles (Manning, O'Reilly, Apress, Packt, PragProg, No Starch, Wiley, Springer, Academic)
-├── src/                           # 42 Python modules for extraction, typesetting, and auditing
-└── tests/                         # 166 automated regression & Golden Fixture tests (unit and E2E)
+├── src/                           # 50 Python modules for extraction, typesetting, ONNX CPU QA, and auditing
+└── tests/                         # 248 automated regression & Golden Fixture tests (unit and E2E)
 ```
 
 ---

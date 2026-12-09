@@ -6,6 +6,10 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/). Ent
 ## [Unreleased]
 
 ### Added
+- **Distribuição automática dos 5 modelos ONNX INT8 via Release `v1.1.0-models`** (`src/model_downloader.py`, `cli.py`, `tests/test_model_downloader.py`, `README.md`, `README.en.md`):
+  - Atualizado `vertopress download-models` para baixar automaticamente, além do `DocLayout-YOLO`, os 5 modelos neurais ONNX INT8 (`bilingual_qa`, `cross_encoder_qa`, `visual_qa`, `ocr_style`, `diagram_yolo`) da Release `v1.1.0-models` para `assets/models/` (com `--core-only` opcional).
+  - Documentados os 5 modelos ONNX e o escopo atualmente testado (Google Antigravity com Gemini 4 Hydrogen/Neon em livros técnicos de tecnologia) em `README.md` e `README.en.md`.
+
 - **Detector de elementos de diagrama `YOLO11n` (ONNX INT8, `2,9 MB`) + Proteções estruturais de OCR e diagramas** (`src/diagram_yolo_onnx.py`, `src/image_region_merger.py`, `src/image_ocr_rapid.py`, `src/extractor_geometry.py`, `src/image_auditor.py`, `tools/colab/VertoPress_Diagram_YOLO11n_Colab.ipynb`, `tests/test_diagram_yolo_onnx.py`):
   - Adicionado `src/diagram_yolo_onnx.py` para detectar `icon_or_symbol`, `arrow_or_connector`, `diagram_box` e `text_label` em CPU (`~315–350 ms/diagrama` em Core i3, com fallback gracioso se ausente).
   - Adicionadas Proteções #5 (ícones P&B/cinza fora das caixas de texto) e #6 (ícones detectados pelo `YOLO11n`) em `src/image_region_merger.py`, impedindo fusões que apagam ícones de dispositivos, servidores e bancos dentro de diagramas.
