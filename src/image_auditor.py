@@ -507,8 +507,7 @@ def check_rendered_image_visual_integrity(
 
     # Detecta botões/widgets coloridos sólidos na imagem original (alta saturação, formato retangular)
     widget_mask = (sat_o >= 55).astype(np.uint8)
-    if int(widget_mask.sum()) < 240:
-        return []
+    losses: List[Dict[str, Any]] = []
 
     replaced_regions: List[tuple] = []
     for reg in (regions or []):
@@ -520,51 +519,87 @@ def check_rendered_image_visual_integrity(
             rx1, ry1, rx2, ry2 = [int(v) for v in reg["bbox"]]
             replaced_regions.append((rx1, ry1, rx2, ry2, bg_bgr, fg_bgr))
 
-    ring_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-    n_cc, cc_lbls, cc_stats, _ = cv2.connectedComponentsWithStats(widget_mask, connectivity=8)
-    losses: List[Dict[str, Any]] = []
-    for ci in range(1, n_cc):
-        cx, cy, cw, ch, area = [int(v) for v in cc_stats[ci]]
-        if cw < 32 or ch < 14 or area < 400:
-            continue
-        fill_ratio = area / float(max(1, cw * ch))
-        if fill_ratio < 0.65:
-            continue
-        # Exclui letras individuais coloridas (ex: títulos coloridos 'Bronze'/'Gold'), exigindo miolo preenchido
-        cm = (cc_lbls == ci)
-        core = cm[cy + ch // 4 : cy + max(ch // 4 + 1, (3 * ch) // 4), cx + cw // 4 : cx + max(cw // 4 + 1, (3 * cw) // 4)]
-        if core.size == 0 or float(core.mean()) < 0.72:
-            continue
-        # Exclui bordas/faixas inteiras de imagem (largura > 60% da imagem)
-        if cw > orig_bgr.shape[1] * 0.60 and ch > orig_bgr.shape[0] * 0.40:
-            continue
-        # Exclui contraformas reais (buracos internos de letras gigantes em banners coloridos):
-        # além da contenção e cor igual ao `bg_color`, exige anel imediato cercado (>= 75%) pelo `fg_color` da letra!
-        if replaced_regions:
-            mean_bgr = orig_bgr[cm].mean(axis=0).astype(np.float32)
-            cand_regs = [
-                fg_bgr
-                for rx1, ry1, rx2, ry2, bg_bgr, fg_bgr in replaced_regions
-                if cx >= rx1 - 2 and cy >= ry1 - 2 and (cx + cw) <= rx2 + 2 and (cy + ch) <= ry2 + 2
-                and float(np.linalg.norm(mean_bgr - bg_bgr)) <= 38.0
-            ]
-            if cand_regs:
-                pad_x1, pad_y1 = max(0, cx - 4), max(0, cy - 4)
-                pad_x2, pad_y2 = min(orig_bgr.shape[1], cx + cw + 4), min(orig_bgr.shape[0], cy + ch + 4)
-                local_cm = cm[pad_y1:pad_y2, pad_x1:pad_x2].astype(np.uint8)
-                ring_mask = (cv2.dilate(local_cm, ring_kernel) > 0) & (local_cm == 0)
-                if np.any(ring_mask):
-                    ring_px = orig_bgr[pad_y1:pad_y2, pad_x1:pad_x2][ring_mask].astype(np.float32)
-                    if any(float((np.linalg.norm(ring_px - fg_bgr, axis=1) <= 55.0).mean()) >= 0.75 for fg_bgr in cand_regs):
-                        continue
-        survived_frac = float((sat_r[cm] >= 35).mean())
-        lost_frac = round(1.0 - survived_frac, 3)
-        if lost_frac >= 0.50:
-            losses.append({
-                "bbox": [cx, cy, cx + cw, cy + ch],
-                "area_px": area,
-                "lost_fraction": lost_frac,
-            })
+    if int(widget_mask.sum()) >= 240:
+        ring_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        n_cc, cc_lbls, cc_stats, _ = cv2.connectedComponentsWithStats(widget_mask, connectivity=8)
+        for ci in range(1, n_cc):
+            cx, cy, cw, ch, area = [int(v) for v in cc_stats[ci]]
+            if cw < 32 or ch < 14 or area < 400:
+                continue
+            fill_ratio = area / float(max(1, cw * ch))
+            if fill_ratio < 0.65:
+                continue
+            # Exclui letras individuais coloridas (ex: títulos coloridos 'Bronze'/'Gold'), exigindo miolo preenchido
+            cm = (cc_lbls == ci)
+            core = cm[cy + ch // 4 : cy + max(ch // 4 + 1, (3 * ch) // 4), cx + cw // 4 : cx + max(cw // 4 + 1, (3 * cw) // 4)]
+            if core.size == 0 or float(core.mean()) < 0.72:
+                continue
+            # Exclui bordas/faixas inteiras de imagem (largura > 60% da imagem)
+            if cw > orig_bgr.shape[1] * 0.60 and ch > orig_bgr.shape[0] * 0.40:
+                continue
+            # Exclui contraformas reais (buracos internos de letras gigantes em banners coloridos):
+            # além da contenção e cor igual ao `bg_color`, exige anel imediato cercado (>= 75%) pelo `fg_color` da letra!
+            if replaced_regions:
+                mean_bgr = orig_bgr[cm].mean(axis=0).astype(np.float32)
+                cand_regs = [
+                    fg_bgr
+                    for rx1, ry1, rx2, ry2, bg_bgr, fg_bgr in replaced_regions
+                    if cx >= rx1 - 2 and cy >= ry1 - 2 and (cx + cw) <= rx2 + 2 and (cy + ch) <= ry2 + 2
+                    and float(np.linalg.norm(mean_bgr - bg_bgr)) <= 38.0
+                ]
+                if cand_regs:
+                    pad_x1, pad_y1 = max(0, cx - 4), max(0, cy - 4)
+                    pad_x2, pad_y2 = min(orig_bgr.shape[1], cx + cw + 4), min(orig_bgr.shape[0], cy + ch + 4)
+                    local_cm = cm[pad_y1:pad_y2, pad_x1:pad_x2].astype(np.uint8)
+                    ring_mask = (cv2.dilate(local_cm, ring_kernel) > 0) & (local_cm == 0)
+                    if np.any(ring_mask):
+                        ring_px = orig_bgr[pad_y1:pad_y2, pad_x1:pad_x2][ring_mask].astype(np.float32)
+                        if any(float((np.linalg.norm(ring_px - fg_bgr, axis=1) <= 55.0).mean()) >= 0.75 for fg_bgr in cand_regs):
+                            continue
+            survived_frac = float((sat_r[cm] >= 35).mean())
+            lost_frac = round(1.0 - survived_frac, 3)
+            if lost_frac >= 0.50:
+                losses.append({
+                    "kind": "colored_widget_loss",
+                    "bbox": [cx, cy, cx + cw, cy + ch],
+                    "area_px": area,
+                    "lost_fraction": lost_frac,
+                })
+
+    # Trava de perda de ícones P&B/cinza (ex.: laptop/celular apagados por fusão indevida de caixa):
+    # dentro de regiões substituídas altas (>= 55px) e largas (>= 120px) com fundo claro, detecta componentes
+    # gráficos (w >= 16, h >= 16, área >= 70px) presentes no original que perderam >= 78% da tinta na renderização.
+    if replaced_regions:
+        orig_gray = cv2.cvtColor(orig_bgr, cv2.COLOR_BGR2GRAY)
+        rend_gray = cv2.cvtColor(rend_bgr, cv2.COLOR_BGR2GRAY)
+        for rx1, ry1, rx2, ry2, bg_bgr, _ in replaced_regions:
+            rw, rh = rx2 - rx1, ry2 - ry1
+            if rh < 55 or rw < 120 or rh > orig_gray.shape[0] * 0.45:
+                continue
+            if float(np.mean(bg_bgr)) < 180.0:
+                continue
+            crop_o = orig_gray[max(0, ry1) : min(orig_gray.shape[0], ry2), max(0, rx1) : min(orig_gray.shape[1], rx2)]
+            crop_r = rend_gray[max(0, ry1) : min(rend_gray.shape[0], ry2), max(0, rx1) : min(rend_gray.shape[1], rx2)]
+            if crop_o.size == 0 or crop_o.shape != crop_r.shape:
+                continue
+            ink_o = (crop_o < 165).astype(np.uint8)
+            ink_r = (crop_r < 180).astype(np.uint8)
+            n_ic, ic_lbls, ic_stats, _ = cv2.connectedComponentsWithStats(ink_o, connectivity=8)
+            for ci in range(1, n_ic):
+                ix, iy, iw, ih, iarea = [int(v) for v in ic_stats[ci]]
+                if iw < 16 or ih < 16 or iarea < 70 or iarea > crop_o.size * 0.45:
+                    continue
+                imask = (ic_lbls == ci)
+                # Verifica sobrevivência na vizinhança de 2px
+                surv = float(ink_r[imask].mean())
+                if surv <= 0.22:
+                    losses.append({
+                        "kind": "bw_icon_loss",
+                        "bbox": [rx1 + ix, ry1 + iy, rx1 + ix + iw, ry1 + iy + ih],
+                        "area_px": iarea,
+                        "lost_fraction": round(1.0 - surv, 3),
+                    })
+                    break
     return losses
 
 

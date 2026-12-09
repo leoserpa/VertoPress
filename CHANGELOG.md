@@ -6,6 +6,12 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/). Ent
 ## [Unreleased]
 
 ### Added
+- **Detector de elementos de diagrama `YOLO11n` (ONNX INT8, `2,9 MB`) + Proteções estruturais de OCR e diagramas** (`src/diagram_yolo_onnx.py`, `src/image_region_merger.py`, `src/image_ocr_rapid.py`, `src/extractor_geometry.py`, `src/image_auditor.py`, `tools/colab/VertoPress_Diagram_YOLO11n_Colab.ipynb`, `tests/test_diagram_yolo_onnx.py`):
+  - Adicionado `src/diagram_yolo_onnx.py` para detectar `icon_or_symbol`, `arrow_or_connector`, `diagram_box` e `text_label` em CPU (`~315–350 ms/diagrama` em Core i3, com fallback gracioso se ausente).
+  - Adicionadas Proteções #5 (ícones P&B/cinza fora das caixas de texto) e #6 (ícones detectados pelo `YOLO11n`) em `src/image_region_merger.py`, impedindo fusões que apagam ícones de dispositivos, servidores e bancos dentro de diagramas.
+  - Adicionada auditoria `bw_icon_loss` em `src/image_auditor.py`, fusão de fragmentos horizontais divididos pelo OCR (`ree` + `ds` $\rightarrow$ `reads`), leitura automática de rótulos inclinados sobre setas diagonais (`±45°`) e roteamento de rótulos curtos (`<= 2` palavras, altura `<= 56px`) para a `TinyStyleCNN` em `src/image_ocr_rapid.py`.
+  - Refinada a segmentação lógica em `src/extractor_geometry.py` para separar divisórias ASCII (`----------`), linhas de conversão de unidades (`1 ns = ...`) e cabeçalhos `Step N` / `Stage N` / `Phase N`.
+
 - **Classificador `TinyStyleCNN` para estilo em gráficos/diagramas (ONNX INT8, `170 KB`) + Correções de auditoria numérica** (`src/ocr_style_onnx.py`, `src/image_ocr_rapid.py`, `src/image_auditor.py`, `tools/colab/VertoPress_OCR_Style_CNN_Colab.ipynb`, `tests/test_ocr_style_onnx.py`):
   - Adicionado `src/ocr_style_onnx.py` para classificar palavras recortadas de gráficos/diagramas em `[bold, italic]` (`1,6 ms/palavra` em CPU Core i3, com fallback para `distanceTransform` se ausente), eliminando falsos positivos de negrito em palavras curtas (`em`, `in`, `of`).
   - Aprimorada a normalização numérica em `src/image_auditor.py` para não confundir decimais iniciados por zero (`0,465`) com separadores de milhar e tolerar datas/números concatenados pelo OCR (`Apr092020` $\leftrightarrow$ `09 abr 2020`).

@@ -258,6 +258,15 @@ def _segment_block_into_logical_paragraphs(
         ):
             # Assinaturas/atribuições em itálico após citação (ex.: "—Laurence Moroney, AI and ML Lead, Google")
             split = True
+        elif re.match(r"^[-–—=_]{4,}$", prev_s) or re.match(r"^[-–—=_]{4,}$", curr_s):
+            # Linhas separadoras ASCII (ex.: '----------' em Notes) nunca devem ser fundidas com o texto adjacente
+            split = True
+        elif re.match(r"^(?:1\s+)?[A-Za-zµμ]{1,4}\s*=", curr_s) and not prev_s.endswith((",", ";")):
+            # Linhas de definição/conversão de unidades (ex.: 'ns = nanosecond...', '1 ns = 10^-9 seconds')
+            split = True
+        elif re.match(r"^(?:Step|Stage|Phase)\s+\d+\b", curr_s):
+            # Linhas numeradas de etapa (ex.: 'Step 1 Understand the problem...') sempre iniciam bloco próprio
+            split = True
         elif v_gap > avg_size * 0.85 or v_gap < min_v_gap:
             split = True
         elif BULLET_START_RE.match(curr["text"]) or _has_vector_bullet_to_left(curr_bbox, v_bullets):

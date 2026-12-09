@@ -220,7 +220,117 @@ def _detect_lines_rapidocr(
                 "bg_color": colors["bg_color"],
             })
 
+    # Passada complementar de OCR rotacionado (±45°) apenas quando o diagrama possui setas diagonais longas
+    # (captura rótulos como 'get friends data' ao longo de setas inclinadas que o DBNet horizontal não lê)
+    _append_diagonal_arrow_labels(img_rgb, line_segments, engine, structural_mask)
+
     return _merge_horizontal_rapidocr_segments(line_segments, img_rgb, structural_mask)
+
+
+def _append_diagonal_arrow_labels(
+    img_rgb: np.ndarray,
+    existing_segments: List[Dict[str, Any]],
+    engine: Any,
+    structural_mask: Optional[np.ndarray],
+) -> None:
+    """Detecta rótulos inclinados (~±45°) ao longo de setas diagonais sem duplicar regiões existentes."""
+    h_img, w_img = img_rgb.shape[:2]
+    if h_img < 120 or w_img < 120 or h_img * w_img > 4_000_000:
+        return
+    gray = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY)
+    edges = cv2.Canny(gray, 60, 160)
+    lines = cv2.HoughLinesP(edges, 1, np.pi / 180.0, threshold=45, minLineLength=45, maxLineGap=8)
+    if lines is None:
+        return
+
+    has_down_right = False
+    has_up_right = False
+    for ln in lines.reshape(-1, 4):
+        dx = float(ln[2] - ln[0])
+        dy = float(ln[3] - ln[1])
+        if abs(dx) < 12.0 or abs(dy) < 12.0:
+            continue
+        ang = float(np.degrees(np.arctan2(dy, dx)))
+        if 25.0 <= ang <= 65.0 or -155.0 <= ang <= -115.0:
+            has_down_right = True
+        elif -65.0 <= ang <= -25.0 or 115.0 <= ang <= 155.0:
+            has_up_right = True
+
+    angles_to_try: List[float] = []
+    if has_down_right:
+        angles_to_try.append(45.0)
+    if has_up_right:
+        angles_to_try.append(-45.0)
+    if not angles_to_try:
+        return
+
+    img_bgr = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2BGR)
+    cx, cy = w_img / 2.0, h_img / 2.0
+
+    for rot_ang in angles_to_try:
+        # rot_ang > 0 (CCW em cv2): desinclina texto que desce para a direita (+45°)
+        rot_mat = cv2.getRotationMatrix2D((cx, cy), rot_ang, 1.0)
+        cos_a, sin_a = abs(rot_mat[0, 0]), abs(rot_mat[0, 1])
+        nw = int(h_img * sin_a + w_img * cos_a)
+        nh = int(h_img * cos_a + w_img * sin_a)
+        rot_mat[0, 2] += (nw / 2.0) - cx
+        rot_mat[1, 2] += (nh / 2.0) - cy
+        rotated = cv2.warpAffine(
+            img_bgr,
+            rot_mat,
+            (nw, nh),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=(255, 255, 255),
+        )
+        try:
+            res, _ = engine(rotated)
+        except Exception:
+            continue
+        if not res:
+            continue
+
+        inv_mat = cv2.invertAffineTransform(rot_mat)
+        for box, raw_txt, conf in res:
+            txt = " ".join(str(raw_txt or "").split()).strip()
+            if len(txt) < 5 or float(conf or 0.0) < 0.72:
+                continue
+            if not re.search(r"[A-Za-z]{3,}", txt):
+                continue
+            pts = np.array(box, dtype=np.float32)
+            # Só aceita caixas que ficaram praticamente horizontais na imagem rotacionada
+            bw_r = float(np.max(pts[:, 0]) - np.min(pts[:, 0]))
+            bh_r = float(np.max(pts[:, 1]) - np.min(pts[:, 1]))
+            if bw_r < bh_r * 1.6:
+                continue
+            # Mapeia os 4 cantos de volta para o espaço original
+            ones = np.ones((4, 1), dtype=np.float32)
+            orig_pts = (np.hstack([pts, ones]) @ inv_mat.T)
+            ox1 = max(0, int(np.floor(np.min(orig_pts[:, 0]))))
+            oy1 = max(0, int(np.floor(np.min(orig_pts[:, 1]))))
+            ox2 = min(w_img, int(np.ceil(np.max(orig_pts[:, 0]))))
+            oy2 = min(h_img, int(np.ceil(np.max(orig_pts[:, 1]))))
+            if ox2 - ox1 < 12 or oy2 - oy1 < 12:
+                continue
+            ocx, ocy = (ox1 + ox2) / 2.0, (oy1 + oy2) / 2.0
+            # Ignora se o centro já estiver coberto por qualquer segmento existente
+            if any(
+                (s["x1"] - 6) <= ocx <= (s["x2"] + 6) and (s["y1"] - 6) <= ocy <= (s["y2"] + 6)
+                for s in existing_segments
+            ):
+                continue
+            colors = _sample_region_colors(img_rgb, [ox1, oy1, ox2, oy2], structural_mask)
+            existing_segments.append({
+                "text": txt,
+                "x1": ox1,
+                "y1": oy1,
+                "x2": ox2,
+                "y2": oy2,
+                "angle_deg": float(rot_ang),
+                "quad": orig_pts.tolist(),
+                "fg_color": colors["fg_color"],
+                "bg_color": colors["bg_color"],
+            })
 
 
 def _merge_horizontal_rapidocr_segments(
@@ -285,14 +395,25 @@ def _merge_horizontal_rapidocr_segments(
             if fg_diff > 45.0 or bg_diff > 38.0:
                 continue
             if h_gap > 1:
-                gx1, gx2 = prev["x2"] - 1, seg["x1"] + 1
-                gy1, gy2 = min(py1, wy1) + 2, max(py2, wy2) - 2
-                if structural_mask is not None and _crosses_structural_barrier(
-                    structural_mask, gx1, gy1, gx2, gy2, direction="vertical"
-                ):
-                    continue
-                if _has_internal_divider_line(img_rgb, structural_mask, gx1, gy1, gx2, gy2, axis="vertical"):
-                    continue
+                # Permite unir fragmentos curtos da mesma palavra partidos por uma seta vertical fina
+                # (ex.: 'ree' + 'ds' -> 'reads' em diagramas de arquitetura)
+                _is_split_word_frag = (
+                    h_gap <= 6
+                    and 1 <= len(_prev_t) <= 4
+                    and 1 <= len(_seg_t) <= 4
+                    and _prev_t.isalpha()
+                    and _seg_t.isalpha()
+                    and (_prev_t.islower() or _seg_t.islower())
+                )
+                if not _is_split_word_frag:
+                    gx1, gx2 = prev["x2"] - 1, seg["x1"] + 1
+                    gy1, gy2 = min(py1, wy1) + 2, max(py2, wy2) - 2
+                    if structural_mask is not None and _crosses_structural_barrier(
+                        structural_mask, gx1, gy1, gx2, gy2, direction="vertical"
+                    ):
+                        continue
+                    if _has_internal_divider_line(img_rgb, structural_mask, gx1, gy1, gx2, gy2, axis="vertical"):
+                        continue
             if h_gap < best_gap:
                 best_gap = h_gap
                 best_idx = g_idx
@@ -337,8 +458,6 @@ def _detect_bold_stroke(
     invariante a espaçamento entre palavras, calibrado por resolução (display alta resolução vs rótulos pequenos)
     e compensado para descendentes (`g, j, p, q, y`) e blocos multilinha.
     """
-    if is_all_caps:
-        return True
     h_img, w_img, _ = img_rgb.shape
     x1, y1, x2, y2 = [int(v) for v in bbox]
     x1, y1 = max(0, x1), max(0, y1)
@@ -346,9 +465,28 @@ def _detect_bold_stroke(
     if x2 - x1 < 6 or y2 - y1 < 7:
         return False
 
+    roi = img_rgb[y1:y2, x1:x2]
+    clean_txt = (text or "").strip()
+
+    # 1. Prefere a TinyStyleCNN ONNX INT8 (~170 KB) em rótulos curtos de baixa/média resolução
+    # (1-2 palavras, altura <= 56px — elimina falsos negritos em '1 KB', 'User B', etc., mantendo
+    # distanceTransform físico exato para banners de alta resolução >= 60px).
+    if "\n" not in clean_txt and len(clean_txt.split()) <= 2 and (y2 - y1) <= 56:
+        try:
+            from .ocr_style_onnx import is_ocr_style_available, predict_word_styles
+
+            if is_ocr_style_available():
+                styled = predict_word_styles([roi])
+                if styled:
+                    return bool(styled[0]["bold"])
+        except Exception:
+            pass
+
+    if is_all_caps and len(clean_txt) >= 7 and not any(ch.isdigit() for ch in clean_txt):
+        return True
+
     h_bg = (bg_hex or "#ffffff").lstrip("#")
     bg_vec = np.array([int(h_bg[0:2], 16), int(h_bg[2:4], 16), int(h_bg[4:6], 16)], dtype=np.float32) if len(h_bg) == 6 else np.array([255.0, 255.0, 255.0], dtype=np.float32)
-    roi = img_rgb[y1:y2, x1:x2]
     ink_mask = np.linalg.norm(roi.astype(np.float32) - bg_vec, axis=2) > 45.0
     if structural_mask is not None:
         sm_roi = structural_mask[y1:y2, x1:x2]

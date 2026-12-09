@@ -187,6 +187,16 @@ def merge_ocr_regions_inside_closed_boxes(
     consumed_indices = set()
     new_box_regions: List[Dict[str, Any]] = []
 
+    # Proteção neural opcional via YOLO11n (~2,9 MB ONNX INT8): detecta ícones/símbolos uma única vez por imagem
+    yolo_icon_boxes: List[List[int]] = []
+    try:
+        from .diagram_yolo_onnx import detect_protected_icon_boxes, is_diagram_yolo_available
+
+        if is_diagram_yolo_available():
+            yolo_icon_boxes = detect_protected_icon_boxes(img_rgb, conf_thresh=0.35)
+    except Exception:
+        yolo_icon_boxes = []
+
     for bx1, by1, bx2, by2 in sorted(leaf_boxes, key=lambda b: (b[1], b[0])):
         inside_idxs: List[int] = []
         for idx, reg in enumerate(regions):
@@ -243,6 +253,35 @@ def merge_ocr_regions_inside_closed_boxes(
                     for ci in range(1, n_sc)
                 )
                 if has_colored_widget:
+                    continue
+            # 5. Nunca funde se o retângulo união englobar ícones/desenhos P&B ou cinza (ex.: laptop, celular,
+            #    cilindro de DB, nuvem) FORA das bboxes individuais de texto!
+            bg_ref = np.median(np.array(bg_vecs, dtype=np.float32), axis=0)
+            dark_diff = np.linalg.norm(union_crop.astype(np.float32) - bg_ref, axis=2) > 48.0
+            outside_text = np.ones(dark_diff.shape, dtype=bool)
+            for r in box_regs:
+                rx1_l = max(0, int(r["bbox"][0]) - ux1_chk - 2)
+                ry1_l = max(0, int(r["bbox"][1]) - uy1_chk - 2)
+                rx2_l = min(outside_text.shape[1], int(r["bbox"][2]) - ux1_chk + 2)
+                ry2_l = min(outside_text.shape[0], int(r["bbox"][3]) - uy1_chk + 2)
+                outside_text[ry1_l:ry2_l, rx1_l:rx2_l] = False
+            icon_ink = (dark_diff & outside_text).astype(np.uint8)
+            if int(icon_ink.sum()) >= 60:
+                n_ic, _, ic_stats, _ = cv2.connectedComponentsWithStats(icon_ink, connectivity=8)
+                has_bw_icon = any(
+                    int(ic_stats[ci][4]) >= 55 and int(ic_stats[ci][2]) >= 12 and int(ic_stats[ci][3]) >= 12
+                    for ci in range(1, n_ic)
+                )
+                if has_bw_icon:
+                    continue
+            # 6. Proteção neural YOLO11n: nunca funde se houver um `icon_or_symbol` detectado dentro do retângulo união!
+            if yolo_icon_boxes:
+                has_yolo_icon = any(
+                    ux1_chk <= ((ib[0] + ib[2]) / 2.0) <= ux2_chk
+                    and uy1_chk <= ((ib[1] + ib[3]) / 2.0) <= uy2_chk
+                    for ib in yolo_icon_boxes
+                )
+                if has_yolo_icon:
                     continue
         # Jamais colapsa uma caixa que contém divisórias internas de tabela (horizontais ou verticais)!
         if (
