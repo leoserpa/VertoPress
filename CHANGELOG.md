@@ -5,6 +5,10 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/). Ent
 
 ## [Unreleased]
 
+### Fixed
+- **Filtro de equações matemáticas intocadas em `scan_compiled_pdf_for_glyph_overlaps`** (`src/verifier_pdf_scans.py`):
+  - Refinado o detector de colisões de glifos no PDF compilado para ignorar pares puros de subscrito/sobrescrito/fração em equações originais intocadas (como limites de somatório e frações `C(...)/C(...)`), eliminando falsos positivos em livros acadêmicos densos em matemática.
+
 ### Added
 - **Distribuição automática dos 5 modelos ONNX INT8 via Release `v1.1.0-models`** (`src/model_downloader.py`, `cli.py`, `tests/test_model_downloader.py`, `README.md`, `README.en.md`):
   - Atualizado `vertopress download-models` para baixar automaticamente, além do `DocLayout-YOLO`, os 5 modelos neurais ONNX INT8 (`bilingual_qa`, `cross_encoder_qa`, `visual_qa`, `ocr_style`, `diagram_yolo`) da Release `v1.1.0-models` para `assets/models/` (com `--core-only` opcional).

@@ -360,6 +360,23 @@ def scan_compiled_pdf_for_glyph_overlaps(
                         )
                         if is_math_limit_pair:
                             continue
+                        # Ignora também pares puros de subscrito/sobrescrito/fração em equações matemáticas
+                        # originais intocadas (ex.: 'h(1)' <-> '2', '|V|' <-> 'k=1 C(wk) + |V|', '1' <-> 'N .')
+                        _has_pt_word1 = bool(re.search(r"[a-záéíóúâêôãõç]{4,}", t1))
+                        _has_pt_word2 = bool(re.search(r"[a-záéíóúâêôãõç]{4,}", t2))
+                        _is_math_prob_frac = (
+                            bool(re.search(r"[pP]\s*\(|[C]\s*\(|=", t1))
+                            and bool(re.search(r"[C]\s*\(", t2))
+                            and not re.search(r"[áéíóúâêôãõç]", t1 + t2)
+                        )
+                        if _is_math_prob_frac or (not _has_pt_word1 and not _has_pt_word2):
+                            _tiny_math_1 = len(t1) <= 5 and w1 <= 24.0
+                            _tiny_math_2 = len(t2) <= 5 and w2 <= 24.0
+                            _math_expr_1 = bool(re.search(r"[=+\-*/|(){}\[\]≤≥≈≠∈∑∏∫]|k=1|i=1|N\s*=1", t1))
+                            _math_expr_2 = bool(re.search(r"[=+\-*/|(){}\[\]≤≥≈≠∈∑∏∫]|k=1|i=1|N\s*=1", t2))
+                            _frac_pair = _math_expr_1 and _math_expr_2 and ("(" in t1 or "(" in t2) and (")" in t1 or ")" in t2)
+                            if (_tiny_math_1 and (_math_expr_2 or len(t2) <= 20)) or (_tiny_math_2 and (_math_expr_1 or len(t1) <= 20)) or _frac_pair:
+                                continue
                         overlaps.append({
                             "page": pno + 1,
                             "line_1": t1[:60],
