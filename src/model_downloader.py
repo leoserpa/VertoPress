@@ -33,6 +33,7 @@ VERTOPRESS_ONNX_PACKS: List[Dict[str, Any]] = [
         "asset": "vertopress_bilingual_qa_onnx.zip",
         "subdir": "bilingual_qa",
         "check_file": "model_quantized.onnx",
+        "required_files": ["model_quantized.onnx", "tokenizer.json"],
         "min_bytes": 10_000_000,
     },
     {
@@ -40,6 +41,7 @@ VERTOPRESS_ONNX_PACKS: List[Dict[str, Any]] = [
         "asset": "vertopress_cross_encoder_qa_onnx.zip",
         "subdir": "cross_encoder_qa",
         "check_file": "model_quantized.onnx",
+        "required_files": ["model_quantized.onnx", "tokenizer.json"],
         "min_bytes": 10_000_000,
     },
     {
@@ -47,6 +49,7 @@ VERTOPRESS_ONNX_PACKS: List[Dict[str, Any]] = [
         "asset": "vertopress_visual_qa_onnx.zip",
         "subdir": "visual_qa",
         "check_file": "model_quantized.onnx",
+        "required_files": ["model_quantized.onnx"],
         "min_bytes": 500_000,
     },
     {
@@ -54,6 +57,7 @@ VERTOPRESS_ONNX_PACKS: List[Dict[str, Any]] = [
         "asset": "vertopress_ocr_style_onnx.zip",
         "subdir": "ocr_style",
         "check_file": "model_quantized.onnx",
+        "required_files": ["model_quantized.onnx"],
         "min_bytes": 50_000,
     },
     {
@@ -61,6 +65,7 @@ VERTOPRESS_ONNX_PACKS: List[Dict[str, Any]] = [
         "asset": "vertopress_diagram_yolo11n_onnx.zip",
         "subdir": "diagram_yolo",
         "check_file": "model_quantized.onnx",
+        "required_files": ["model_quantized.onnx"],
         "min_bytes": 500_000,
     },
 ]
@@ -92,9 +97,15 @@ def ensure_vertopress_onnx_pack(
     root = models_root or (BASE_DIR / "assets" / "models")
     dest_dir = root / str(pack["subdir"])
     check_path = dest_dir / str(pack["check_file"])
+    required_files = [str(f) for f in (pack.get("required_files") or [pack["check_file"]])]
     min_bytes = int(pack.get("min_bytes", 1024))
 
-    if check_path.exists() and check_path.stat().st_size >= min_bytes:
+    def _is_pack_ready() -> bool:
+        if not (check_path.exists() and check_path.stat().st_size >= min_bytes):
+            return False
+        return all((dest_dir / fname).exists() and (dest_dir / fname).stat().st_size > 0 for fname in required_files)
+
+    if _is_pack_ready():
         return {
             "name": pack["name"],
             "status": "READY",
@@ -140,6 +151,7 @@ def ensure_vertopress_onnx_pack(
                         str(tmp_zip),
                     ],
                     check=True,
+                    timeout=180,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.PIPE,
                 )
@@ -147,7 +159,7 @@ def ensure_vertopress_onnx_pack(
                 raise
         _extract_model_zip(tmp_zip, dest_dir)
         tmp_zip.unlink(missing_ok=True)
-        ok = check_path.exists() and check_path.stat().st_size >= min_bytes
+        ok = _is_pack_ready()
         return {
             "name": pack["name"],
             "status": "READY" if ok else "FAILED",

@@ -6,6 +6,10 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/). Ent
 ## [Unreleased]
 
 ### Fixed
+- **Correções do Open Code Review (`ef320a9..HEAD`)** (`src/diagram_yolo_onnx.py`, `src/ocr_style_onnx.py`, `src/semantic_qa.py`, `src/visual_qa_onnx.py`, `src/model_downloader.py`, `src/image_auditor.py`):
+  - Corrigida condição de corrida de *double-checked locking* no carregamento lazy dos 5 modelos ONNX (`_LOAD_ATTEMPTED = True` agora só é marcado em `finally:` após inicializar `_SESSION`/`_TOKENIZER`/`_META`).
+  - Adicionada validação de todos os `required_files` (incluindo `tokenizer.json` nos modelos NLP) e `timeout=180` no fallback `gh release download` em `src/model_downloader.py`.
+  - Aplicada dilatação real de 2px (`5×5`) na verificação `bw_icon_loss` em `src/image_auditor.py` para reduzir falsos positivos de deslocamento subpixel.
 - **Separação de novos parágrafos com recuo após fim de frase (`extractor_geometry.py`)** (`src/extractor_geometry.py`, `tests/test_ocr_review_fixes.py`):
   - Corrigida a regra de *hanging wrap* em `_segment_block_into_logical_paragraphs` para não fundir um novo parágrafo com recuo de primeira linha (padrão Springer/acadêmico) ao parágrafo anterior quando a linha anterior termina frase (`.`, `!`, `?`, `”`, `"`), eliminando cortes no meio da frase entre blocos consecutivos.
 - **Filtro de equações matemáticas intocadas em `scan_compiled_pdf_for_glyph_overlaps`** (`src/verifier_pdf_scans.py`):

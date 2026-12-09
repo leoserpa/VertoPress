@@ -41,41 +41,42 @@ def _load_runtime() -> bool:
     with _LOCK:
         if _LOAD_ATTEMPTED:
             return _SESSION is not None
-        _LOAD_ATTEMPTED = True
-
-        if not OCR_STYLE_ONNX.exists():
-            return False
         try:
-            import onnxruntime as ort
-        except Exception:
-            return False
+            if not OCR_STYLE_ONNX.exists():
+                return False
+            try:
+                import onnxruntime as ort
+            except Exception:
+                return False
 
-        try:
-            opts = ort.SessionOptions()
-            opts.intra_op_num_threads = 2
-            opts.inter_op_num_threads = 1
-            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            try:
+                opts = ort.SessionOptions()
+                opts.intra_op_num_threads = 2
+                opts.inter_op_num_threads = 1
+                opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 
-            sess = ort.InferenceSession(
-                str(OCR_STYLE_ONNX),
-                sess_options=opts,
-                providers=["CPUExecutionProvider"],
-            )
-            inp_name = sess.get_inputs()[0].name
-            meta: Dict[str, Any] = {}
-            if OCR_STYLE_META.exists():
-                try:
-                    meta = json.loads(OCR_STYLE_META.read_text(encoding="utf-8"))
-                except Exception:
-                    meta = {}
+                sess = ort.InferenceSession(
+                    str(OCR_STYLE_ONNX),
+                    sess_options=opts,
+                    providers=["CPUExecutionProvider"],
+                )
+                inp_name = sess.get_inputs()[0].name
+                meta: Dict[str, Any] = {}
+                if OCR_STYLE_META.exists():
+                    try:
+                        meta = json.loads(OCR_STYLE_META.read_text(encoding="utf-8"))
+                    except Exception:
+                        meta = {}
 
-            _SESSION = sess
-            _INPUT_NAME = inp_name
-            _META = meta
-            return True
-        except Exception:
-            _SESSION = None
-            return False
+                _SESSION = sess
+                _INPUT_NAME = inp_name
+                _META = meta
+                return True
+            except Exception:
+                _SESSION = None
+                return False
+        finally:
+            _LOAD_ATTEMPTED = True
 
 
 def is_ocr_style_available() -> bool:

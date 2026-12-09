@@ -44,41 +44,42 @@ def _load_runtime() -> bool:
     with _LOCK:
         if _LOAD_ATTEMPTED:
             return _SESSION is not None
-        _LOAD_ATTEMPTED = True
-
-        if not DIAGRAM_YOLO_ONNX.exists():
-            return False
         try:
-            import onnxruntime as ort
-        except Exception:
-            return False
+            if not DIAGRAM_YOLO_ONNX.exists():
+                return False
+            try:
+                import onnxruntime as ort
+            except Exception:
+                return False
 
-        try:
-            opts = ort.SessionOptions()
-            opts.intra_op_num_threads = 2
-            opts.inter_op_num_threads = 1
-            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            try:
+                opts = ort.SessionOptions()
+                opts.intra_op_num_threads = 2
+                opts.inter_op_num_threads = 1
+                opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 
-            sess = ort.InferenceSession(
-                str(DIAGRAM_YOLO_ONNX),
-                sess_options=opts,
-                providers=["CPUExecutionProvider"],
-            )
-            inp_name = sess.get_inputs()[0].name
-            meta: Dict[str, Any] = {}
-            if DIAGRAM_YOLO_META.exists():
-                try:
-                    meta = json.loads(DIAGRAM_YOLO_META.read_text(encoding="utf-8"))
-                except Exception:
-                    meta = {}
+                sess = ort.InferenceSession(
+                    str(DIAGRAM_YOLO_ONNX),
+                    sess_options=opts,
+                    providers=["CPUExecutionProvider"],
+                )
+                inp_name = sess.get_inputs()[0].name
+                meta: Dict[str, Any] = {}
+                if DIAGRAM_YOLO_META.exists():
+                    try:
+                        meta = json.loads(DIAGRAM_YOLO_META.read_text(encoding="utf-8"))
+                    except Exception:
+                        meta = {}
 
-            _SESSION = sess
-            _INPUT_NAME = inp_name
-            _META = meta
-            return True
-        except Exception:
-            _SESSION = None
-            return False
+                _SESSION = sess
+                _INPUT_NAME = inp_name
+                _META = meta
+                return True
+            except Exception:
+                _SESSION = None
+                return False
+        finally:
+            _LOAD_ATTEMPTED = True
 
 
 def is_diagram_yolo_available() -> bool:

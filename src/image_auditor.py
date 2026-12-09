@@ -584,6 +584,7 @@ def check_rendered_image_visual_integrity(
                 continue
             ink_o = (crop_o < 165).astype(np.uint8)
             ink_r = (crop_r < 180).astype(np.uint8)
+            ink_r_dil = cv2.dilate(ink_r, np.ones((5, 5), np.uint8))
             n_ic, ic_lbls, ic_stats, _ = cv2.connectedComponentsWithStats(ink_o, connectivity=8)
             for ci in range(1, n_ic):
                 ix, iy, iw, ih, iarea = [int(v) for v in ic_stats[ci]]
@@ -591,7 +592,7 @@ def check_rendered_image_visual_integrity(
                     continue
                 imask = (ic_lbls == ci)
                 # Verifica sobrevivência na vizinhança de 2px
-                surv = float(ink_r[imask].mean())
+                surv = float(ink_r_dil[imask].mean())
                 if surv <= 0.22:
                     losses.append({
                         "kind": "bw_icon_loss",

@@ -73,48 +73,49 @@ def _load_runtime() -> bool:
     with _LOCK:
         if _LOAD_ATTEMPTED:
             return _SESSION is not None and _TOKENIZER is not None
-        _LOAD_ATTEMPTED = True
-
-        if not BILINGUAL_QA_ONNX.exists() or not BILINGUAL_QA_TOKENIZER.exists():
-            return False
         try:
-            import onnxruntime as ort
-            from tokenizers import Tokenizer
-        except Exception:
-            return False
+            if not BILINGUAL_QA_ONNX.exists() or not BILINGUAL_QA_TOKENIZER.exists():
+                return False
+            try:
+                import onnxruntime as ort
+                from tokenizers import Tokenizer
+            except Exception:
+                return False
 
-        try:
-            tok = Tokenizer.from_file(str(BILINGUAL_QA_TOKENIZER))
-            tok.enable_truncation(max_length=256)
-            tok.enable_padding(pad_id=0, pad_token="<pad>")
+            try:
+                tok = Tokenizer.from_file(str(BILINGUAL_QA_TOKENIZER))
+                tok.enable_truncation(max_length=256)
+                tok.enable_padding(pad_id=0, pad_token="<pad>")
 
-            opts = ort.SessionOptions()
-            opts.intra_op_num_threads = 2
-            opts.inter_op_num_threads = 1
-            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                opts = ort.SessionOptions()
+                opts.intra_op_num_threads = 2
+                opts.inter_op_num_threads = 1
+                opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 
-            sess = ort.InferenceSession(
-                str(BILINGUAL_QA_ONNX),
-                sess_options=opts,
-                providers=["CPUExecutionProvider"],
-            )
-            input_names = tuple(inp.name for inp in sess.get_inputs())
-            meta: Dict[str, Any] = {}
-            if BILINGUAL_QA_META.exists():
-                try:
-                    meta = json.loads(BILINGUAL_QA_META.read_text(encoding="utf-8"))
-                except Exception:
-                    meta = {}
+                sess = ort.InferenceSession(
+                    str(BILINGUAL_QA_ONNX),
+                    sess_options=opts,
+                    providers=["CPUExecutionProvider"],
+                )
+                input_names = tuple(inp.name for inp in sess.get_inputs())
+                meta: Dict[str, Any] = {}
+                if BILINGUAL_QA_META.exists():
+                    try:
+                        meta = json.loads(BILINGUAL_QA_META.read_text(encoding="utf-8"))
+                    except Exception:
+                        meta = {}
 
-            _TOKENIZER = tok
-            _SESSION = sess
-            _INPUT_NAMES = input_names
-            _META = meta
-            return True
-        except Exception:
-            _SESSION = None
-            _TOKENIZER = None
-            return False
+                _TOKENIZER = tok
+                _SESSION = sess
+                _INPUT_NAMES = input_names
+                _META = meta
+                return True
+            except Exception:
+                _SESSION = None
+                _TOKENIZER = None
+                return False
+        finally:
+            _LOAD_ATTEMPTED = True
 
 
 def is_semantic_qa_available() -> bool:
@@ -204,51 +205,52 @@ def _load_judge_runtime() -> bool:
     with _JUDGE_LOCK:
         if _JUDGE_LOAD_ATTEMPTED:
             return _JUDGE_SESSION is not None and _JUDGE_TOKENIZER is not None
-        _JUDGE_LOAD_ATTEMPTED = True
-
-        if not CROSS_ENCODER_ONNX.exists() or not CROSS_ENCODER_TOKENIZER.exists():
-            return False
         try:
-            import onnxruntime as ort
-            from tokenizers import Tokenizer
-        except Exception:
-            return False
+            if not CROSS_ENCODER_ONNX.exists() or not CROSS_ENCODER_TOKENIZER.exists():
+                return False
+            try:
+                import onnxruntime as ort
+                from tokenizers import Tokenizer
+            except Exception:
+                return False
 
-        try:
-            tok = Tokenizer.from_file(str(CROSS_ENCODER_TOKENIZER))
-            pad_id = tok.token_to_id("<pad>")
-            if pad_id is None:
-                pad_id = 1
-            tok.enable_truncation(max_length=320)
-            tok.enable_padding(pad_id=int(pad_id), pad_token="<pad>")
+            try:
+                tok = Tokenizer.from_file(str(CROSS_ENCODER_TOKENIZER))
+                pad_id = tok.token_to_id("<pad>")
+                if pad_id is None:
+                    pad_id = 1
+                tok.enable_truncation(max_length=320)
+                tok.enable_padding(pad_id=int(pad_id), pad_token="<pad>")
 
-            opts = ort.SessionOptions()
-            opts.intra_op_num_threads = 2
-            opts.inter_op_num_threads = 1
-            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                opts = ort.SessionOptions()
+                opts.intra_op_num_threads = 2
+                opts.inter_op_num_threads = 1
+                opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 
-            sess = ort.InferenceSession(
-                str(CROSS_ENCODER_ONNX),
-                sess_options=opts,
-                providers=["CPUExecutionProvider"],
-            )
-            input_names = tuple(inp.name for inp in sess.get_inputs())
-            meta: Dict[str, Any] = {}
-            if CROSS_ENCODER_META.exists():
-                try:
-                    meta = json.loads(CROSS_ENCODER_META.read_text(encoding="utf-8"))
-                except Exception:
-                    meta = {}
+                sess = ort.InferenceSession(
+                    str(CROSS_ENCODER_ONNX),
+                    sess_options=opts,
+                    providers=["CPUExecutionProvider"],
+                )
+                input_names = tuple(inp.name for inp in sess.get_inputs())
+                meta: Dict[str, Any] = {}
+                if CROSS_ENCODER_META.exists():
+                    try:
+                        meta = json.loads(CROSS_ENCODER_META.read_text(encoding="utf-8"))
+                    except Exception:
+                        meta = {}
 
-            _JUDGE_TOKENIZER = tok
-            _JUDGE_SESSION = sess
-            _JUDGE_INPUT_NAMES = input_names
-            _JUDGE_META = meta
-            return True
-        except Exception:
-            _JUDGE_SESSION = None
-            _JUDGE_TOKENIZER = None
-            return False
+                _JUDGE_TOKENIZER = tok
+                _JUDGE_SESSION = sess
+                _JUDGE_INPUT_NAMES = input_names
+                _JUDGE_META = meta
+                return True
+            except Exception:
+                _JUDGE_SESSION = None
+                _JUDGE_TOKENIZER = None
+                return False
+        finally:
+            _JUDGE_LOAD_ATTEMPTED = True
 
 
 def is_cross_encoder_judge_available() -> bool:
