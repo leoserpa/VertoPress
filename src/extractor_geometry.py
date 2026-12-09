@@ -364,7 +364,21 @@ def _segment_block_into_logical_paragraphs(
             if not is_normal_first_line_wrap:
                 split = True
         elif curr_bbox[0] > (prev_bbox[0] + avg_size * 0.65):
-            is_hanging_wrap = (block_x1 - prev_bbox[2]) <= (first_word_w + 26.0)
+            # Novo parágrafo com recuo de 1ª linha (estilo Springer/acadêmico):
+            # se a linha anterior terminou frase ('.', '!', '?', '”', '"') e não é cabeçalho de lista com recuo pendente,
+            # um recuo súbito para a direita sempre inicia novo parágrafo (nunca hanging wrap).
+            _prev_ends_sentence = prev_s.endswith((".", "!", "?", "”", '"', "’"))
+            _prev_is_hanging_lead = bool(
+                len(groups[-1]) == 1
+                and (
+                    BULLET_START_RE.match(prev_s)
+                    or re.match(r"^(?:\(\d+\)|\d+[.)]|[A-Za-z]\))\s+", prev_s)
+                )
+            )
+            is_hanging_wrap = (
+                (block_x1 - prev_bbox[2]) <= (first_word_w + 26.0)
+                and (not _prev_ends_sentence or _prev_is_hanging_lead)
+            )
             if not is_hanging_wrap:
                 split = True
         elif abs(curr_bbox[1] - prev_bbox[1]) <= 3.5 and (curr_bbox[0] - prev_bbox[2]) > 28.0:

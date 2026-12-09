@@ -6,6 +6,8 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/). Ent
 ## [Unreleased]
 
 ### Fixed
+- **Separação de novos parágrafos com recuo após fim de frase (`extractor_geometry.py`)** (`src/extractor_geometry.py`, `tests/test_ocr_review_fixes.py`):
+  - Corrigida a regra de *hanging wrap* em `_segment_block_into_logical_paragraphs` para não fundir um novo parágrafo com recuo de primeira linha (padrão Springer/acadêmico) ao parágrafo anterior quando a linha anterior termina frase (`.`, `!`, `?`, `”`, `"`), eliminando cortes no meio da frase entre blocos consecutivos.
 - **Filtro de equações matemáticas intocadas em `scan_compiled_pdf_for_glyph_overlaps`** (`src/verifier_pdf_scans.py`):
   - Refinado o detector de colisões de glifos no PDF compilado para ignorar pares puros de subscrito/sobrescrito/fração em equações originais intocadas (como limites de somatório e frações `C(...)/C(...)`), eliminando falsos positivos em livros acadêmicos densos em matemática.
 

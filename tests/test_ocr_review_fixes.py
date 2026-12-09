@@ -528,6 +528,29 @@ class TestOpenCodeReviewFixes(unittest.TestCase):
             max_x1 = max(w[2] for w in words)
         self.assertLessEqual(max_x1, 488.0)
 
+    def test_indented_new_paragraph_after_full_sentence_line_does_not_glue_as_hanging_wrap(self) -> None:
+        from src.extractor_geometry import _segment_block_into_logical_paragraphs
+
+        def _mk_line(x0: float, y0: float, x1: float, y1: float, text: str) -> dict:
+            return {
+                "bbox": [x0, y0, x1, y1],
+                "dir": [1.0, 0.0],
+                "spans": [{"text": text, "size": 10.0, "font": "Times-Roman", "flags": 0, "color": 0}],
+            }
+
+        raw_block = {
+            "lines": [
+                _mk_line(53.6, 196.0, 385.2, 206.0, "After the input image is processed by multiple convolution blocks, we can"),
+                _mk_line(53.6, 208.0, 368.0, 218.0, "to complete specific image processing tasks, such as image classification."),
+                _mk_line(65.5, 220.0, 385.2, 230.0, "According to the previous introduction, it is not difficult to understand that the"),
+                _mk_line(53.6, 232.0, 385.2, 242.0, "feature map after convolution and pooling becomes smaller, leading to a smaller"),
+            ]
+        }
+        groups = _segment_block_into_logical_paragraphs(raw_block)
+        self.assertEqual(len(groups), 2)
+        self.assertEqual(len(groups[0]), 2)
+        self.assertEqual(len(groups[1]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
