@@ -91,7 +91,7 @@ _TOKENIZATION_EXEMPT_HINTS = ("bards", "preceded", "unsung", "capitalization", "
 _DUP_WORD_RE = re.compile(r"\b([A-Za-zÀ-ÿ]{3,})[ \t]+\1\b", re.IGNORECASE)
 _PROTECTED_CODE_MATH_RE = re.compile(r"<(?:c|m|code)\b[^>]*>.*?</(?:c|m|code)>", re.IGNORECASE | re.DOTALL)
 _SPAN_TOKEN_RE = re.compile(r"<span\b[^>]*>|</span>", re.IGNORECASE)
-_THOUSANDS_RE = re.compile(r"\b\d{1,3}(?:[.,]\d{3})+\b")
+_THOUSANDS_RE = re.compile(r"(?<!\d)[1-9]\d{0,2}(?:[.,]\d{3})+(?=\D|$)")
 
 
 def _strip_tags(text: str) -> str:
@@ -99,9 +99,9 @@ def _strip_tags(text: str) -> str:
 
 
 def _extract_normalized_integers(text: str) -> set:
-    """Extrai inteiros >= 2 dígitos normalizando separadores de milhar (ex: `1,000` / `1.000` -> `1000`) e horários BR (`10h06`)."""
+    """Extrai inteiros >= 2 dígitos normalizando separadores de milhar (ex: `1,000` / `1.000` -> `1000`, `30,000,000ns`) e horários BR (`10h06`)."""
     norm = _THOUSANDS_RE.sub(lambda m: m.group(0).replace(",", "").replace(".", ""), text or "")
-    nums = set(re.findall(r"\b\d{2,}\b", norm))
+    nums = set(re.findall(r"(?<!\d)\d{2,}(?=\D|$)", norm))
     for hh, mm in re.findall(r"\b(\d{1,2})h(\d{2})\b", norm):
         if len(hh) >= 2:
             nums.add(hh)
@@ -213,7 +213,20 @@ def _check_manifest_region_issues(
     src_nums = _extract_normalized_integers(src)
     if src_nums:
         tr_nums = _extract_normalized_integers(tr)
-        missing_nums = sorted(n for n in src_nums if n not in tr_nums and n.lstrip("0") not in tr_nums)
+        tr_nums_stripped = tr_nums | {t.lstrip("0") for t in tr_nums if t.lstrip("0")}
+        missing_nums = []
+        for n in sorted(src_nums):
+            n_strip = n.lstrip("0")
+            if n in tr_nums or n_strip in tr_nums_stripped:
+                continue
+            # Datas/números concatenados pelo OCR (ex.: 'Apr092020' -> '092020' quando '09' e '2020' estão em tr_nums)
+            if len(n) >= 5 and any(
+                (n[:k] in tr_nums_stripped or n[:k].lstrip("0") in tr_nums_stripped)
+                and (n[k:] in tr_nums_stripped or n[k:].lstrip("0") in tr_nums_stripped)
+                for k in range(2, len(n) - 1)
+            ):
+                continue
+            missing_nums.append(n)
         if missing_nums:
             issues["number_mismatches"].append({
                 "xref": xref,

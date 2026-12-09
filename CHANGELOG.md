@@ -6,6 +6,9 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/). Ent
 ## [Unreleased]
 
 ### Added
+- **Classificador `TinyStyleCNN` para estilo em gráficos/diagramas (ONNX INT8, `170 KB`) + Correções de auditoria numérica** (`src/ocr_style_onnx.py`, `src/image_ocr_rapid.py`, `src/image_auditor.py`, `tools/colab/VertoPress_OCR_Style_CNN_Colab.ipynb`, `tests/test_ocr_style_onnx.py`):
+  - Adicionado `src/ocr_style_onnx.py` para classificar palavras recortadas de gráficos/diagramas em `[bold, italic]` (`1,6 ms/palavra` em CPU Core i3, com fallback para `distanceTransform` se ausente), eliminando falsos positivos de negrito em palavras curtas (`em`, `in`, `of`).
+  - Aprimorada a normalização numérica em `src/image_auditor.py` para não confundir decimais iniciados por zero (`0,465`) com separadores de milhar e tolerar datas/números concatenados pelo OCR (`Apr092020` $\leftrightarrow$ `09 abr 2020`).
 - **"Olho Mecânico" de QA Visual em ONNX INT8 CPU (`MobileNetV3-Small`, ~1,7 MB)** (`src/visual_qa_onnx.py`, `src/verifier.py`, `tools/colab/export_visual_qa_dataset.py`, `tools/colab/VertoPress_Visual_QA_Colab.ipynb`, `tests/test_visual_qa_onnx.py`):
   - Criado `src/visual_qa_onnx.py` para rodar o classificador multi-defeito destilado (`ConvNeXt-Small` $\rightarrow$ `MobileNetV3-Small` ONNX INT8 em `assets/models/visual_qa/`) sobre os 3 canais `[EN, PT, |EN-PT|]` (`320x416`), identificando 6 defeitos visuais (`clipped_or_missing`, `misaligned_or_shifted`, `overlap_or_merged`, `weight_or_font_mismatch`, `margin_overflow`, `artifact_or_underline`) com fallback gracioso.
   - Integrado `audit_pdf_visual_anomalies` no `audit` (`compiled_pdf_qa.visual_qa_onnx`) para ranquear automaticamente as páginas visualmente mais suspeitas após o build.

@@ -521,45 +521,63 @@ def _detect_inline_word_colors(
         else:
             accent_flags.append(None)
 
-    # Detecção opcional de negrito parcial por palavra via espessura de traço (`distanceTransform`)
+    # Detecção opcional de negrito parcial por palavra:
+    # 1. Prefere a TinyStyleCNN ONNX INT8 (~170 KB) quando instalada (elimina falsos negritos em palavras curtas);
+    # 2. Fallback para espessura de traço (`distanceTransform`) quando o modelo ONNX não existe.
     bold_flags: List[bool] = [False] * len(words)
     if detect_inline_bold and bh >= 16 and len(words) >= 3:
-        word_strokes: List[Optional[float]] = []
-        for sx1, sx2 in word_spans:
-            sub_mask = ink_mask[:, sx1:sx2]
-            if int(sub_mask.sum()) < 16 or (sx2 - sx1) < 10:
-                word_strokes.append(None)
-                continue
-            up = cv2.resize(
-                sub_mask.astype(np.uint8) * 255,
-                ((sx2 - sx1) * 3, bh * 3),
-                interpolation=cv2.INTER_NEAREST,
-            )
-            dt = cv2.distanceTransform((up > 0).astype(np.uint8), cv2.DIST_L2, 5)
-            nz = dt[dt > 0]
-            if nz.size >= 16:
-                word_strokes.append(float(np.percentile(nz, 85)) / 3.0)
-            else:
-                word_strokes.append(None)
-        valid_strokes = sorted(s for s in word_strokes if s is not None)
-        if len(valid_strokes) >= 3:
-            # Base = mediana da metade mais fina das palavras (evita distorção quando metade da linha é negrito)
-            base_s = float(np.median(valid_strokes[: max(1, len(valid_strokes) // 2 + 1)]))
-            if base_s >= 0.8:
-                raw_b = [bool(s is not None and s >= base_s * 1.32 and s >= 1.75) for s in word_strokes]
-                # Evita falso positivo de negrito em preposições/palavras isoladas de 1–2 letras (ex.: 'in', 'of', 'to')
-                # cujas hastes verticais elevam artificialmente o percentil de espessura em fontes pequenas de gráficos.
-                for idx_w, (w_txt, is_b) in enumerate(zip(words, raw_b)):
-                    if not is_b:
-                        continue
-                    alnum_w = re.sub(r"[^A-Za-zÀ-ÿ0-9]", "", w_txt)
-                    if len(alnum_w) <= 2:
-                        prev_b = raw_b[idx_w - 1] if idx_w > 0 else False
-                        next_b = raw_b[idx_w + 1] if (idx_w + 1) < len(raw_b) else False
-                        if not prev_b and not next_b:
-                            raw_b[idx_w] = False
-                if 0 < sum(raw_b) < len(words):
-                    bold_flags = raw_b
+        used_cnn_style = False
+        try:
+            from .ocr_style_onnx import is_ocr_style_available, predict_word_styles
+
+            if is_ocr_style_available():
+                word_crops = [roi[:, sx1:sx2] for sx1, sx2 in word_spans]
+                styled = predict_word_styles(word_crops)
+                if styled is not None and len(styled) == len(words):
+                    used_cnn_style = True
+                    cnn_b = [bool(st["bold"]) for st in styled]
+                    if 0 < sum(cnn_b) < len(words):
+                        bold_flags = cnn_b
+        except Exception:
+            used_cnn_style = False
+
+        if not used_cnn_style:
+            word_strokes: List[Optional[float]] = []
+            for sx1, sx2 in word_spans:
+                sub_mask = ink_mask[:, sx1:sx2]
+                if int(sub_mask.sum()) < 16 or (sx2 - sx1) < 10:
+                    word_strokes.append(None)
+                    continue
+                up = cv2.resize(
+                    sub_mask.astype(np.uint8) * 255,
+                    ((sx2 - sx1) * 3, bh * 3),
+                    interpolation=cv2.INTER_NEAREST,
+                )
+                dt = cv2.distanceTransform((up > 0).astype(np.uint8), cv2.DIST_L2, 5)
+                nz = dt[dt > 0]
+                if nz.size >= 16:
+                    word_strokes.append(float(np.percentile(nz, 85)) / 3.0)
+                else:
+                    word_strokes.append(None)
+            valid_strokes = sorted(s for s in word_strokes if s is not None)
+            if len(valid_strokes) >= 3:
+                # Base = mediana da metade mais fina das palavras (evita distorção quando metade da linha é negrito)
+                base_s = float(np.median(valid_strokes[: max(1, len(valid_strokes) // 2 + 1)]))
+                if base_s >= 0.8:
+                    raw_b = [bool(s is not None and s >= base_s * 1.32 and s >= 1.75) for s in word_strokes]
+                    # Evita falso positivo de negrito em preposições/palavras isoladas de 1–2 letras (ex.: 'in', 'of', 'to')
+                    # cujas hastes verticais elevam artificialmente o percentil de espessura em fontes pequenas de gráficos.
+                    for idx_w, (w_txt, is_b) in enumerate(zip(words, raw_b)):
+                        if not is_b:
+                            continue
+                        alnum_w = re.sub(r"[^A-Za-zÀ-ÿ0-9]", "", w_txt)
+                        if len(alnum_w) <= 2:
+                            prev_b = raw_b[idx_w - 1] if idx_w > 0 else False
+                            next_b = raw_b[idx_w + 1] if (idx_w + 1) < len(raw_b) else False
+                            if not prev_b and not next_b:
+                                raw_b[idx_w] = False
+                    if 0 < sum(raw_b) < len(words):
+                        bold_flags = raw_b
 
     has_color_accent = 0 < accent_count < len(words)
     has_bold_accent = any(bold_flags)

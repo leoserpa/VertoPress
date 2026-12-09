@@ -13,6 +13,7 @@ assets/models/*.tmp
 assets/models/bilingual_qa/
 assets/models/cross_encoder_qa/
 assets/models/visual_qa/
+assets/models/ocr_style/
 
 # Python packaging build artifacts
 *.egg-info/
