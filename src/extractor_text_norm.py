@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import pymupdf
 
 from .classifier import (
+    CODE_SYNTAX_PATTERNS,
     MATH_UNICODE_CHARS,
     extract_code_comment,
 )
@@ -392,6 +393,43 @@ def _build_rich_prose_payload(
     return (merged, protected)
 
 
+_WRAPPED_COMMENT_CODE_GUARD_RE = re.compile(
+    r'"""|\'\'\'|[{}=;\\`~]|->|=>|::|"[A-Za-z0-9_\-]+"\s*:|^\s*(?:def|class|import|from\s+\S+\s+import|return|else\s*:|elif\s+|try\s*:|except\b|finally\s*:)\b'
+)
+
+
+def _is_wrapped_comment_continuation(
+    prev_ln: Dict[str, Any],
+    cur_ln: Dict[str, Any],
+) -> bool:
+    """Detecta linha de continuação quebrada pertencente ao comentário imediatamente anterior."""
+    cur_txt = (cur_ln.get("text") or "").strip()
+    prev_txt = (prev_ln.get("text") or "").strip()
+    if not cur_txt or not prev_txt:
+        return False
+    if extract_code_comment(cur_txt) is not None:
+        return False
+    if cur_ln.get("color") != prev_ln.get("color"):
+        return False
+    prev_bb = prev_ln.get("bbox") or (0, 0, 0, 0)
+    cur_bb = cur_ln.get("bbox") or (0, 0, 0, 0)
+    line_h = max(6.0, float(prev_bb[3]) - float(prev_bb[1]))
+    v_gap = float(cur_bb[1]) - float(prev_bb[3])
+    if v_gap < -1.0 or v_gap > line_h * 1.15:
+        return False
+    if _WRAPPED_COMMENT_CODE_GUARD_RE.search(cur_txt):
+        return False
+    if any(pat.search(cur_txt) for pat in CODE_SYNTAX_PATTERNS):
+        return False
+    words = re.findall(r"[A-Za-z]{2,}", cur_txt)
+    if len(words) < 2 and not (len(words) == 1 and cur_txt[0].islower() and cur_txt.endswith(".")):
+        return False
+    # Só aceita se a linha anterior não encerrou frase ou a atual começa em minúscula
+    if prev_txt[-1] in ".!?" and not cur_txt[0].islower():
+        return False
+    return True
+
+
 def _extract_code_comments_from_lines(
     lines: List[Dict[str, Any]],
     page_num: int,
@@ -399,21 +437,67 @@ def _extract_code_comments_from_lines(
 ) -> List[Dict[str, Any]]:
     """
     Percorre as linhas de um bloco de código. O código executável fica 100% intocado,
-    e apenas os comentários (# ..., // ..., -- ...) viram blocos traduzíveis com a bbox exata do comentário.
+    e apenas os comentários (# ..., // ..., -- ...) — incluindo suas linhas de continuação quebradas —
+    viram blocos traduzíveis com a bbox exata do comentário.
     """
     comment_blocks: List[Dict[str, Any]] = []
     seq = seq_start
+    idx = 0
+    n_lines = len(lines)
 
-    for ln in lines:
+    while idx < n_lines:
+        ln = lines[idx]
         full_line = ln["text"]
         res = extract_code_comment(full_line)
         if not res:
+            idx += 1
             continue
         prefix, marker, comment_body = res
         x0, y0, x1, y1 = ln["bbox"]
         total_len = max(len(full_line), 1)
         char_width = (x1 - x0) / total_len
         comment_start_x = x0 + len(prefix) * char_width
+
+        # Coleta eventuais linhas de continuação imediatamente abaixo pertencentes ao mesmo comentário
+        cont_lines: List[Dict[str, Any]] = []
+        j = idx + 1
+        prev_for_cont = ln
+        while j < n_lines and _is_wrapped_comment_continuation(prev_for_cont, lines[j]):
+            cont_lines.append(lines[j])
+            prev_for_cont = lines[j]
+            j += 1
+
+        if cont_lines and not prefix.strip():
+            # Comentário de linha inteira (# ... / // ...): mescla todas as linhas no mesmo bloco CODE_COMMENT
+            merged_body = " ".join([comment_body] + [(c["text"] or "").strip() for c in cont_lines]).strip()
+            all_lns = [ln] + cont_lines
+            mx0 = min(float(c["bbox"][0]) for c in all_lns)
+            my0 = min(float(c["bbox"][1]) for c in all_lns)
+            mx1 = max(float(c["bbox"][2]) for c in all_lns)
+            my1 = max(float(c["bbox"][3]) for c in all_lns)
+            comment_blocks.append({
+                "id": f"p{page_num:03d}_b{seq:03d}",
+                "page": page_num,
+                "type": "CODE_COMMENT",
+                "source_text": merged_body,
+                "translated_text": None,
+                "comment_marker": marker,
+                "orig_line_count": len(all_lns),
+                "bbox": [round(max(mx0, comment_start_x - 1.0), 2), round(my0, 2), round(mx1 + 20.0, 2), round(my1 + 1.5, 2)],
+                "redact_bbox": [round(max(mx0, comment_start_x - 0.5), 2), round(my0, 2), round(mx1 + 1.0, 2), round(my1, 2)],
+                "font_category": "mono",
+                "font_size": round(ln["size"], 2),
+                "bold": False,
+                "italic": True,
+                "color": ln["color"],
+                "align": "left",
+                "line_height": 1.25,
+                "first_line_indent": 0.0,
+                "protected_tokens": {},
+            })
+            seq += 1
+            idx = j
+            continue
 
         comment_bbox = [
             round(max(x0, comment_start_x - 1.0), 2),
@@ -441,5 +525,36 @@ def _extract_code_comments_from_lines(
             "protected_tokens": {},
         })
         seq += 1
+
+        if cont_lines:
+            # Comentário inline à direita (ex.: `"k": string, // texto...\ncontinuação.`): emite continuação sem apagar o código da linha 1
+            cont_text = " ".join((c["text"] or "").strip() for c in cont_lines).strip()
+            cx0 = min(float(c["bbox"][0]) for c in cont_lines)
+            cy0 = min(float(c["bbox"][1]) for c in cont_lines)
+            cx1 = max(float(c["bbox"][2]) for c in cont_lines)
+            cy1 = max(float(c["bbox"][3]) for c in cont_lines)
+            comment_blocks.append({
+                "id": f"p{page_num:03d}_b{seq:03d}",
+                "page": page_num,
+                "type": "PROSE",
+                "source_text": html.escape(cont_text),
+                "translated_text": None,
+                "orig_line_count": len(cont_lines),
+                "source_char_count": len(cont_text),
+                "target_char_budget": max(1, int(round(len(cont_text) * 1.08))),
+                "bbox": [round(cx0, 2), round(cy0, 2), round(cx1, 2), round(cy1, 2)],
+                "redact_bbox": [round(cx0, 2), round(cy0, 2), round(cx1, 2), round(cy1, 2)],
+                "font_category": "mono",
+                "font_size": round(cont_lines[0]["size"], 2),
+                "bold": False,
+                "italic": bool(cont_lines[0].get("italic", False)),
+                "color": cont_lines[0]["color"],
+                "align": "left",
+                "line_height": 1.25 if len(cont_lines) >= 2 else 1.15,
+                "first_line_indent": 0.0,
+                "protected_tokens": {},
+            })
+            seq += 1
+        idx = j
 
     return comment_blocks

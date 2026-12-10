@@ -241,6 +241,54 @@ class TestPacktTocCodeAndOcrFixes(unittest.TestCase):
         self.assertFalse(any("and cash to 15%" in t for t in texts))
         self.assertFalse(any("virattt/ai-hedge-fund" in t for t in texts))
 
+    def test_dark_box_react_and_slash_period_and_wrapped_comments(self):
+        """Traces ReAct em caixa escura, barras com ponto final ('Healthcare/Utilities.') e comentários quebrados devem ser extraídos."""
+        from src.verifier_pdf_scans import scan_compiled_pdf_for_residual_english
+        import tempfile
+        from pathlib import Path
+
+        # 1) Barra seguida de ponto final em prosa monoespaçada é PROSE; caminho com extensão (.py) continua CODE_BLOCK
+        spans_prose = [{"font": "Consolas", "flags": 0, "size": 8.0, "text": "Proposed reducing Tech and increasing Healthcare/Utilities."}]
+        self.assertEqual(classify_block(spans_prose, spans_prose[0]["text"]), "PROSE")
+        spans_path = [{"font": "Consolas", "flags": 0, "size": 8.0, "text": "Open src/app.py to inspect the module."}]
+        self.assertEqual(classify_block(spans_path, spans_path[0]["text"]), "CODE_BLOCK")
+
+        # 2) Caixa escura ReAct + comentário multi-linha quebrado + scanner residual_english
+        doc = pymupdf.open()
+        page = doc.new_page(width=540, height=720)
+        page.draw_rect(pymupdf.Rect(72, 60, 480, 200), fill=(0.16, 0.17, 0.21), color=None)
+        white = (0.97, 0.97, 0.95)
+        page.insert_text((82, 85), "Thought: The current language of the user is English.", fontname="cour", fontsize=8.5, color=white)
+        page.insert_text((82, 100), "Action: get_latest_price", fontname="cour", fontsize=8.5, color=white)
+        page.insert_text((82, 115), 'Action Input: {"ticker_symbol": "AAPL"}', fontname="cour", fontsize=8.5, color=white)
+        page.insert_text((82, 130), "Answer: The latest price of Apple (AAPL) is $234.06.", fontname="cour", fontsize=8.5, color=white)
+
+        # Caixa clara com comentário # quebrado em 2 linhas
+        page.draw_rect(pymupdf.Rect(72, 240, 480, 340), fill=(0.97, 0.97, 0.97), color=None)
+        gray = (0xA0 / 255.0, 0xA1 / 255.0, 0xA7 / 255.0)
+        dark = (0x38 / 255.0, 0x3A / 255.0, 0x42 / 255.0)
+        page.insert_text((82, 265), "# Flatten the working memory into a", fontname="cour", fontsize=8.5, color=gray)
+        page.insert_text((82, 278), "single string for the prompt", fontname="cour", fontsize=8.5, color=gray)
+        page.insert_text((82, 292), "x = 1", fontname="cour", fontsize=8.5, color=dark)
+
+        stats = {"SKIP": 0, "MATH_BLOCK": 0, "CODE_BLOCK_LOCKED": 0}
+        blocks = _extract_single_page_blocks(page, 1, {}, stats)
+        texts = [b["source_text"] for b in blocks]
+        self.assertTrue(any("Thought: The current language" in t for t in texts))
+        self.assertTrue(any("Answer: The latest price of Apple" in t for t in texts))
+        self.assertFalse(any("get_latest_price" in t for t in texts))
+        self.assertFalse(any("ticker_symbol" in t for t in texts))
+        self.assertTrue(any("Flatten the working memory into a single string for the prompt" in t for t in texts))
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "sample.pdf"
+            doc.save(str(p))
+            doc.close()
+            res = scan_compiled_pdf_for_residual_english(p)
+            self.assertIn(1, res["dark_box_pages"])
+            self.assertIn(1, res["comment_pages"])
+            self.assertEqual(res["pages_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

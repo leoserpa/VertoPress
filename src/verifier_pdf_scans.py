@@ -809,6 +809,120 @@ def scan_compiled_pdf_for_emptied_colored_boxes(
     return emptied
 
 
+_RESIDUAL_EN_STOPWORDS = frozenset({
+    "the", "and", "with", "for", "that", "this", "from", "are", "was", "were",
+    "will", "have", "has", "can", "into", "your", "their", "which", "would",
+    "could", "should", "about", "when", "where", "what", "how", "only", "not",
+    "all", "more", "most", "using", "based", "current", "following", "market",
+    "portfolio", "company", "stock", "price", "agent", "answer", "thought",
+})
+_RESIDUAL_PT_STOPWORDS = frozenset({
+    "de", "da", "do", "dos", "das", "em", "no", "na", "nos", "nas", "para",
+    "com", "que", "uma", "um", "por", "como", "mais", "seu", "sua", "seus",
+    "suas", "não", "são", "está", "foi", "ser", "entre", "sobre", "após",
+    "até", "pela", "pelo", "ou", "ao", "aos", "às",
+})
+_RESIDUAL_CODE_LINE_RE = re.compile(
+    r'"""|\'\'\'|https?://|^\s*(?:def|class|import|from\s+\S+\s+import|return|SELECT|INSERT|UPDATE)\b|[={};]'
+)
+
+
+def scan_compiled_pdf_for_residual_english(
+    compiled_pdf: Path,
+    start_page: int = 1,
+    end_page: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Varre automaticamente o PDF compilado em busca de linhas em prosa inglesa não traduzidas
+    dentro de caixas escuras de saída de agente, strings verdes de prompt e comentários quebrados,
+    eliminando a necessidade de folhear página por página para encontrar inglês residual.
+    """
+    empty_res: Dict[str, Any] = {
+        "pages_count": 0,
+        "dark_box_pages": [],
+        "colored_prompt_pages": [],
+        "comment_pages": [],
+        "findings_sample": [],
+    }
+    if not _is_nonempty_pdf(compiled_pdf):
+        return empty_res
+
+    dark_pages: set[int] = set()
+    prompt_pages: set[int] = set()
+    comment_pages: set[int] = set()
+    findings: List[Dict[str, Any]] = []
+
+    comp_doc = pymupdf.open(str(compiled_pdf))
+    try:
+        total = len(comp_doc)
+        p_end = min(total, end_page) if end_page is not None else total
+        for p_idx in range(max(0, start_page - 1), p_end):
+            page = comp_doc[p_idx]
+            pno = p_idx + 1
+            dark_boxes: List[pymupdf.Rect] = []
+            for d in page.get_drawings() or []:
+                r = d.get("rect")
+                fill = d.get("fill")
+                if r and isinstance(fill, (tuple, list)) and len(fill) >= 3:
+                    dr = pymupdf.Rect(r)
+                    if dr.width >= 150.0 and dr.height >= 20.0 and max(float(fill[0]), float(fill[1]), float(fill[2])) <= 0.35:
+                        dark_boxes.append(dr)
+
+            raw_dict = page.get_text("dict")
+            for b in raw_dict.get("blocks", []):
+                if b.get("type") != 0:
+                    continue
+                for ln in b.get("lines", []):
+                    spans = ln.get("spans", [])
+                    txt = "".join(s.get("text", "") for s in spans).strip()
+                    if not txt or _RESIDUAL_CODE_LINE_RE.search(txt):
+                        continue
+                    words = [w.lower() for w in re.findall(r"[A-Za-zÀ-ÿ]{2,}", txt)]
+                    if len(words) < 5:
+                        continue
+                    en_hits = sum(1 for w in words if w in _RESIDUAL_EN_STOPWORDS)
+                    pt_hits = sum(1 for w in words if w in _RESIDUAL_PT_STOPWORDS)
+                    if en_hits < 2 or pt_hits > 0:
+                        continue
+                    lr = pymupdf.Rect(ln.get("bbox", (0, 0, 0, 0)))
+                    cols = {int(s.get("color", 0) or 0) for s in spans if (s.get("text") or "").strip()}
+                    kind = None
+                    if any(db.intersects(lr) for db in dark_boxes):
+                        dark_pages.add(pno)
+                        kind = "dark_box"
+                    elif any(
+                        (max((c >> 16) & 255, (c >> 8) & 255, c & 255) - min((c >> 16) & 255, (c >> 8) & 255, c & 255)) >= 40
+                        and ((c >> 8) & 255) >= ((c >> 16) & 255) + 25
+                        for c in cols
+                    ):
+                        prompt_pages.add(pno)
+                        kind = "colored_prompt"
+                    elif any(
+                        (max((c >> 16) & 255, (c >> 8) & 255, c & 255) - min((c >> 16) & 255, (c >> 8) & 255, c & 255)) <= 18
+                        and 120 <= ((c >> 16) & 255) <= 185
+                        for c in cols
+                    ):
+                        comment_pages.add(pno)
+                        kind = "comment"
+                    if kind and len(findings) < 30:
+                        findings.append({
+                            "page": pno,
+                            "kind": kind,
+                            "text_sample": txt[:90],
+                        })
+    finally:
+        comp_doc.close()
+
+    all_pages = dark_pages | prompt_pages | comment_pages
+    return {
+        "pages_count": len(all_pages),
+        "dark_box_pages": sorted(dark_pages),
+        "colored_prompt_pages": sorted(prompt_pages),
+        "comment_pages": sorted(comment_pages),
+        "findings_sample": findings,
+    }
+
+
 def _save_page_comparison(orig_pil: Image.Image, trans_pil: Image.Image, page_num: int, out_path: Path) -> None:
     w, h = orig_pil.size
     header_h = 38

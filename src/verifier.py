@@ -32,6 +32,7 @@ from .verifier_pdf_scans import (
     scan_compiled_pdf_for_layout_collisions,
     scan_compiled_pdf_for_margin_overflows,
     scan_compiled_pdf_for_missing_rendered_blocks,
+    scan_compiled_pdf_for_residual_english,
     scan_compiled_pdf_for_vector_text_overlaps,
     verify_internal_pdf_links,
 )
@@ -660,6 +661,7 @@ def audit_project_quality(
         }
         lm = scan_compiled_pdf_for_lost_math_symbols(source_pdf, compiled_pdf, start_page=start_p, end_page=end_p) if source_pdf.exists() else []
         ecb = scan_compiled_pdf_for_emptied_colored_boxes(source_pdf, compiled_pdf, start_page=start_p, end_page=end_p) if source_pdf.exists() else []
+        res_en = scan_compiled_pdf_for_residual_english(compiled_pdf, start_page=start_p, end_page=end_p)
         from .visual_qa_onnx import audit_pdf_visual_anomalies
 
         vqa_pages = list(range(start_p, end_p + 1)) if end_p else None
@@ -679,6 +681,7 @@ def audit_project_quality(
             "untranslated_headings_count": hh["untranslated_headings_count"],
             "lost_math_symbols_count": len(lm),
             "emptied_colored_boxes_count": len(ecb),
+            "residual_english": res_en,
             "visual_qa_onnx": visual_qa_onnx,
             "glyph_overlaps_sample": gov[:15],
             "vector_text_overlaps_sample": vov[:15],

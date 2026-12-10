@@ -62,9 +62,9 @@ _MD_LIST_PREFIX_RE = re.compile(r"(?m)^\s*(?:[•◦▪\-*]\s+|\d+[.)]\s+)")
 _PROSE_LATIN_ABBR_RE = re.compile(r"\b(?:e\.g\.|i\.e\.|vs\.|etc\.)", re.IGNORECASE)
 # Escalas/enums maiúsculos em prompts (ex.: '[STRONG | SOLID | MIXED | WEAK]'), sem confundir com listas Python
 _PROMPT_CHOICE_ENUM_RE = re.compile(r"\[[A-Z][A-Z0-9\s\-_]*(?:\s*\|\s*[A-Z][A-Z0-9\s\-_]*)+\]")
-# Barras simples entre duas palavras em prosa/índices financeiros (ex.: 'P/E', 'E/S', 'growing/declining')
-_PROSE_WORD_SLASH_RE = re.compile(r"(?<![/\w.\-])([A-Za-z]{1,20})/([A-Za-z]{1,20})(?![/\w.\-])")
-_PROSE_ACRONYM_SLASH_RE = re.compile(r"(?<![/\w.\-])([A-Z]{1,5})/([A-Z]{1,5})(?![/\w.\-])")
+# Barras simples entre duas palavras em prosa/índices financeiros (ex.: 'P/E', 'E/S', 'growing/declining', 'Healthcare/Utilities.')
+_PROSE_WORD_SLASH_RE = re.compile(r"(?<![/\w.\-])([A-Za-z]{1,20})/([A-Za-z]{1,20})(?![/\w\-]|\.[A-Za-z0-9])")
+_PROSE_ACRONYM_SLASH_RE = re.compile(r"(?<![/\w.\-])([A-Z]{1,5})/([A-Z]{1,5})(?![/\w\-]|\.[A-Za-z0-9])")
 _PATH_OR_URL_SIGNAL_RE = re.compile(r"(?:https?://|//|\./|\.\./|/[A-Za-z0-9_\-]+/)")
 
 

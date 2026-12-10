@@ -482,6 +482,53 @@ def _split_code_box_prompt_groups(
     return out_groups
 
 
+_DARK_BOX_REACT_PREFIX_RE = re.compile(
+    r"^\s*(?:Thought|Action|Action Input|Observation|Answer|Final Answer|Reasoning|Summary|Conclusion|Verdict|Rationale)\s*:",
+    re.IGNORECASE,
+)
+
+
+def _split_dark_box_react_groups(
+    logical_groups: List[List[Dict[str, Any]]],
+    dark_bg_boxes: List[pymupdf.Rect],
+) -> List[List[Dict[str, Any]]]:
+    """
+    Em caixas escuras de saída de agente/terminal (ex.: traces ReAct com Thought/Action/Action Input/Answer),
+    separa cada campo rotulado para que `Thought:` / `Answer:` virem PROSE traduzível enquanto
+    `Action: get_latest_price` e `Action Input: {...}` permaneçam travados como CODE_BLOCK.
+    """
+    if not dark_bg_boxes:
+        return logical_groups
+    out_groups: List[List[Dict[str, Any]]] = []
+    for group in logical_groups:
+        if len(group) < 2:
+            out_groups.append(group)
+            continue
+        g_rect = pymupdf.Rect(
+            min(ln["bbox"][0] for ln in group),
+            min(ln["bbox"][1] for ln in group),
+            max(ln["bbox"][2] for ln in group),
+            max(ln["bbox"][3] for ln in group),
+        )
+        if not any(db.intersects(g_rect) for db in dark_bg_boxes):
+            out_groups.append(group)
+            continue
+        hits = sum(1 for ln in group if _DARK_BOX_REACT_PREFIX_RE.match((ln.get("text") or "").strip()))
+        if hits < 2:
+            out_groups.append(group)
+            continue
+        sub: List[Dict[str, Any]] = [group[0]]
+        for ln in group[1:]:
+            if _DARK_BOX_REACT_PREFIX_RE.match((ln.get("text") or "").strip()):
+                out_groups.append(sub)
+                sub = [ln]
+            else:
+                sub.append(ln)
+        if sub:
+            out_groups.append(sub)
+    return out_groups
+
+
 def _is_colored_prompt_prose_block(
     all_spans: List[Dict[str, Any]],
     group_text: str,
@@ -718,6 +765,7 @@ def _extract_single_page_blocks(
     # para impedir que parágrafos de strings multi-linha (ex.: `VALUATION_INSTRUCTIONS = """..."""`)
     # separados por linha em branco dentro do mesmo bloco de código sejam traduzidos pela metade como PROSE.
     _code_bg_boxes: List[pymupdf.Rect] = []
+    _dark_bg_boxes: List[pymupdf.Rect] = []
     _page_h = float(page.rect.height) or 1.0
     for _dr in page.get_drawings():
         _r = _dr.get("rect")
@@ -726,14 +774,17 @@ def _extract_single_page_blocks(
             _r
             and _fill
             and len(_fill) == 3
-            and _r.width >= 180.0
-            and 40.0 <= _r.height < _page_h * 0.92
+            and _r.width >= 150.0
+            and 20.0 <= _r.height < _page_h * 0.92
         ):
             _mn, _mx = min(_fill), max(_fill)
-            if (_mx - _mn) <= 0.06 and 0.85 <= _mn <= 0.995:
+            if _r.width >= 180.0 and _r.height >= 40.0 and (_mx - _mn) <= 0.06 and 0.85 <= _mn <= 0.995:
                 _code_bg_boxes.append(pymupdf.Rect(_r))
+            elif _mx <= 0.35:
+                _dark_bg_boxes.append(pymupdf.Rect(_r))
 
     logical_groups = _split_code_box_prompt_groups(logical_groups, _code_bg_boxes)
+    logical_groups = _split_dark_box_react_groups(logical_groups, _dark_bg_boxes)
 
     # Pré-classificação leve para identificar quais caixas de fundo cinza abrigam código-fonte real (`CODE_BLOCK`)
     _pre_classified: List[Tuple[List[Dict[str, Any]], List[Dict[str, Any]], str, pymupdf.Rect, bool, str]] = []
