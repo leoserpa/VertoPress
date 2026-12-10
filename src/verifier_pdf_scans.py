@@ -7,6 +7,7 @@ import pymupdf
 
 from .config import PDF_DICT_TEXT_FLAGS, PDF_EXTRACT_TEXT_FLAGS
 from .font_manager import get_pillow_font_path
+from .lang_detector import detect_residual_english, is_lingua_available
 
 
 def _is_nonempty_pdf(pdf_path: Optional[Path]) -> bool:
@@ -822,9 +823,21 @@ _RESIDUAL_PT_STOPWORDS = frozenset({
     "suas", "não", "são", "está", "foi", "ser", "entre", "sobre", "após",
     "até", "pela", "pelo", "ou", "ao", "aos", "às",
 })
+_RESIDUAL_PT_DIACRITICS_RE = re.compile(r"[ãõçêâôáéíóúàÃÕÇÊÂÔÁÉÍÓÚÀ]")
+_RESIDUAL_PT_FUNC_WORD_RE = re.compile(
+    r"\b(?:e|ou|em|de|do|da|dos|das|no|na|nos|nas|ao|aos|para|por|com|sem|que|como|um|uma|seu|sua)\b",
+    re.IGNORECASE,
+)
 _RESIDUAL_FSTRING_URL_RE = re.compile(r"\{[A-Za-z_][A-Za-z0-9_.\-]{0,40}\}|https?://[^\s\"'<>)\]]+")
 _RESIDUAL_CODE_LINE_RE = re.compile(
     r'^\s*(?:def|class|import|from\s+\S+\s+import|return|SELECT|INSERT|UPDATE)\b|[;]|\\"'
+)
+_RESIDUAL_SHELL_CMD_RE = re.compile(
+    r"^\s*(?:\$\s*)?(?:pip3?|uv|poetry|conda|python3?|node|npm|npx|yarn|pnpm|git|docker|kubectl|curl|wget|brew|apt(?:-get)?|chmod|mkdir|cd|ls|export|uvicorn|streamlit|pytest)\s+",
+    re.IGNORECASE,
+)
+_RESIDUAL_CODE_LITERAL_RE = re.compile(
+    r"""Literal\[|['"]\s*,\s*['"]|"[A-Za-z0-9_ ]+"\s*:\s*(?:\d|true\b|false\b|null\b|[A-Za-z_][A-Za-z0-9_]*\[)"""
 )
 
 
@@ -836,11 +849,13 @@ def scan_compiled_pdf_for_residual_english(
     """
     Varre automaticamente o PDF compilado em busca de linhas em prosa inglesa não traduzidas
     dentro de caixas escuras de saída de agente, strings verdes de prompt, comentários quebrados
-    e caixas com mistura de idiomas (EN + PT-BR no mesmo quadro), eliminando a necessidade de
-    folhear página por página para encontrar inglês residual.
+    e caixas com mistura de idiomas (EN + PT-BR no mesmo quadro), combinando heurística rápida
+    de stopwords com detecção estatística via `lingua-language-detector` (`src/lang_detector.py`).
     """
+    use_lingua = is_lingua_available()
     empty_res: Dict[str, Any] = {
         "pages_count": 0,
+        "lingua_enabled": use_lingua,
         "dark_box_pages": [],
         "colored_prompt_pages": [],
         "comment_pages": [],
@@ -889,46 +904,72 @@ def scan_compiled_pdf_for_residual_english(
                 for ln in b.get("lines", []):
                     spans = ln.get("spans", [])
                     txt = "".join(s.get("text", "") for s in spans).strip()
-                    if not txt or _RESIDUAL_CODE_LINE_RE.search(txt):
+                    if not txt or _RESIDUAL_CODE_LINE_RE.search(txt) or _RESIDUAL_SHELL_CMD_RE.match(txt):
                         continue
                     probe_txt = _RESIDUAL_FSTRING_URL_RE.sub(" ", txt)
                     # Ignora atribuições Python puras sem prosa em string tripla (ex.: `model = "gpt-4o-mini"`)
                     if "=" in probe_txt and '"""' not in probe_txt and "'''" not in probe_txt:
                         continue
+                    if _RESIDUAL_CODE_LITERAL_RE.search(probe_txt):
+                        continue
                     words = [w.lower() for w in re.findall(r"[A-Za-zÀ-ÿ]{2,}", probe_txt)]
-                    if len(words) < 4:
+                    if len(words) < 3:
                         continue
                     en_hits = sum(1 for w in words if w in _RESIDUAL_EN_STOPWORDS)
                     pt_hits = sum(1 for w in words if w in _RESIDUAL_PT_STOPWORDS)
+                    has_pt_diac = bool(_RESIDUAL_PT_DIACRITICS_RE.search(probe_txt))
                     lr = pymupdf.Rect(ln.get("bbox", (0, 0, 0, 0)))
+                    cols = {int(s.get("color", 0) or 0) for s in spans if (s.get("text") or "").strip()}
+
+                    in_dark = any(db.intersects(lr) for db in dark_boxes)
+                    is_green = any(
+                        (max((c >> 16) & 255, (c >> 8) & 255, c & 255) - min((c >> 16) & 255, (c >> 8) & 255, c & 255)) >= 40
+                        and ((c >> 8) & 255) >= ((c >> 16) & 255) + 25
+                        for c in cols
+                    )
+                    is_gray_comment = any(
+                        (max((c >> 16) & 255, (c >> 8) & 255, c & 255) - min((c >> 16) & 255, (c >> 8) & 255, c & 255)) <= 18
+                        and 120 <= ((c >> 16) & 255) <= 185
+                        for c in cols
+                    )
+
+                    is_en_line = (en_hits >= 2 and pt_hits == 0 and not has_pt_diac and len(words) >= 5)
+                    # Fallback estatístico leve via `lingua` para frases curtas em inglês (3..12 palavras)
+                    # dentro de caixas escuras, prompts verdes ou comentários cinza sem diacríticos PT-BR
+                    if (
+                        not is_en_line
+                        and use_lingua
+                        and (in_dark or is_green or is_gray_comment)
+                        and pt_hits == 0
+                        and not has_pt_diac
+                        and not _RESIDUAL_PT_FUNC_WORD_RE.search(probe_txt)
+                        and 3 <= len(words) <= 12
+                        and not re.search(r"_[a-z0-9]+|\w\(", probe_txt)
+                    ):
+                        # Remove chaves JSON antes de consultar lingua para evitar falso positivo em `"key": "val"`
+                        lingua_probe = re.sub(r'^\s*"[^"\n]{1,60}"\s*:\s*', "", probe_txt).strip(' "\',{}[]')
+                        if len(re.findall(r"[A-Za-z]{2,}", lingua_probe)) >= 3:
+                            if detect_residual_english(lingua_probe, min_confidence=0.92, min_words=3) is not None:
+                                is_en_line = True
 
                     # Rastreia mistura de idiomas dentro da mesma caixa escura ou clara
                     for bi, (_, brect) in enumerate(all_boxes):
                         if brect.intersects(lr):
-                            if pt_hits >= 1 and pt_hits >= en_hits:
+                            if (pt_hits >= 1 and pt_hits >= en_hits) or has_pt_diac:
                                 box_has_pt[bi] = True
-                            elif en_hits >= 2 and pt_hits == 0 and len(words) >= 5:
+                            elif is_en_line:
                                 box_has_en[bi] = True
 
-                    if en_hits < 2 or pt_hits > 0 or len(words) < 5:
+                    if not is_en_line:
                         continue
-                    cols = {int(s.get("color", 0) or 0) for s in spans if (s.get("text") or "").strip()}
                     kind = None
-                    if any(db.intersects(lr) for db in dark_boxes):
+                    if in_dark:
                         dark_pages.add(pno)
                         kind = "dark_box"
-                    elif any(
-                        (max((c >> 16) & 255, (c >> 8) & 255, c & 255) - min((c >> 16) & 255, (c >> 8) & 255, c & 255)) >= 40
-                        and ((c >> 8) & 255) >= ((c >> 16) & 255) + 25
-                        for c in cols
-                    ):
+                    elif is_green:
                         prompt_pages.add(pno)
                         kind = "colored_prompt"
-                    elif any(
-                        (max((c >> 16) & 255, (c >> 8) & 255, c & 255) - min((c >> 16) & 255, (c >> 8) & 255, c & 255)) <= 18
-                        and 120 <= ((c >> 16) & 255) <= 185
-                        for c in cols
-                    ):
+                    elif is_gray_comment:
                         comment_pages.add(pno)
                         kind = "comment"
                     if kind and len(findings) < 40:
@@ -946,6 +987,7 @@ def scan_compiled_pdf_for_residual_english(
     all_pages = dark_pages | prompt_pages | comment_pages | mixed_box_pages
     return {
         "pages_count": len(all_pages),
+        "lingua_enabled": use_lingua,
         "dark_box_pages": sorted(dark_pages),
         "colored_prompt_pages": sorted(prompt_pages),
         "comment_pages": sorted(comment_pages),

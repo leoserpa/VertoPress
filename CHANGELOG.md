@@ -5,6 +5,11 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/). Ent
 
 ## [Unreleased]
 
+### Added
+- **Comando CLI `vertopress fix-residual` e detecção de frases curtas via `lingua-language-detector`** (`src/residual_fixer.py`, `src/verifier_pdf_scans.py`, `cli.py`, `tests/test_residual_fixer.py`):
+  - **Fluxo fechado `fix-residual <book_id>`**: automatiza o ciclo completo pós-build de auditoria de inglês residual e caixas mistas EN/PT-BR — varredura dry-run por padrão, extração cirúrgica de blocos faltantes para os lotes donos e `work/<book_id>/residual_queue.json` (`--extract`), bloqueio `PENDING_TRANSLATION` se houver blocos sem tradução, validação `check-batch`, emenda atômica das páginas afetadas (`--apply`) e revarredura antes $\rightarrow$ depois.
+  - **Integração do `lingua-language-detector` em `scan_compiled_pdf_for_residual_english`** (`src/verifier_pdf_scans.py`): frases curtas em inglês (3–12 palavras, `confiança >= 0,92`, sem acentos nem stopwords PT-BR) dentro de caixas escuras, prompts coloridos e comentários cinzas agora são sinalizadas automaticamente sem gerar falsos positivos em PT-BR (`lingua_enabled: true`).
+
 ### Fixed
 - **Extração determinística de valores JSON/dict em caixas escuras, f-strings `{var}`, URLs inline, fronteiras `"""` e detecção de caixas mistas EN/PT-BR** (`src/pdf_extractor.py`, `src/verifier_pdf_scans.py`, `tests/test_packt_toc_code_and_ocr_fixes.py`):
   - **Valores de prosa em JSON/dict de resposta de LLM em caixas escuras** (`src/pdf_extractor.py`): adicionados `_split_dark_box_json_groups`, `_match_dark_box_json_prose` e `_apply_boundary_delim_protection` para extrair valores textuais (`>= 3` palavras) envolvendo chaves (`"conversation_summary": "`, `{'role': 'assistant', 'content': '`) e aspas/vírgulas em `<c id="cN">` com indentação NBSP preservada, mantendo chaves, números e JSON escapado (`\"`) 100% travados.

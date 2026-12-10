@@ -20,6 +20,7 @@ from src.layout_doctor import diagnose_and_heal_project_layout
 from src.pdf_builder import build_translated_pdf, merge_projects_into_book, sync_global_tm_cache
 from src.pdf_extractor import extract_pdf_project
 from src.proof_sheet import generate_editorial_proof_sheet
+from src.residual_fixer import apply_residual_queue, scan_and_extract_residual_blocks
 from src.terminology_harmonizer import analyze_terminology_consistency
 from src.title_synchronizer import synchronize_book_titles
 from src.verifier import audit_project_quality, verify_project, verify_single_batch
@@ -454,6 +455,28 @@ def cmd_patch_pages(args: argparse.Namespace) -> None:
     print(json.dumps(payload, indent=2, ensure_ascii=False))
 
 
+def cmd_fix_residual(args: argparse.Namespace) -> None:
+    if bool(getattr(args, "apply", False)):
+        res = apply_residual_queue(
+            args.book_id,
+            pdf_path=getattr(args, "pdf", None),
+            no_proof=bool(getattr(args, "no_proof", False)),
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        if res.get("status") in ("PENDING_TRANSLATION", "BATCH_CHECK_FAILED"):
+            sys.exit(1)
+        return
+
+    pages = _parse_page_list(getattr(args, "pages", None))
+    res = scan_and_extract_residual_blocks(
+        args.book_id,
+        pdf_path=getattr(args, "pdf", None),
+        pages=pages,
+        extract=bool(getattr(args, "extract", False)),
+    )
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+
+
 def cmd_verify(args: argparse.Namespace) -> None:
     rep = verify_project(args.book_id, auto_fix_pt_br=True, render_sample_pages=True)
     print(json.dumps(rep, indent=2, ensure_ascii=False))
@@ -858,6 +881,18 @@ def main() -> None:
     p_pp.add_argument("--pdf", default=None, help="Caminho opcional do PDF final alvo (padrão: output_pdf do build_report.json)")
     p_pp.add_argument("--no-proof", action="store_true", help="Não gerar proof-sheet das páginas emendadas")
     p_pp.set_defaults(func=cmd_patch_pages)
+
+    p_fr = sub.add_parser(
+        "fix-residual",
+        help="Varre inglês residual / caixas mistas EN+PT-BR no PDF final, extrai blocos faltantes (--extract) e aplica emenda validada (--apply)",
+    )
+    p_fr.add_argument("book_id", help="ID do livro em work/<book_id>")
+    p_fr.add_argument("--pages", default=None, help="Lista/faixa opcional de páginas (padrão: todas as sinalizadas pelo scanner)")
+    p_fr.add_argument("--pdf", default=None, help="Caminho opcional do PDF final alvo")
+    p_fr.add_argument("--extract", action="store_true", help="Extrai e injeta os blocos faltantes nos lotes e grava residual_queue.json")
+    p_fr.add_argument("--apply", action="store_true", help="Valida check-batch nos lotes da fila, aplica patch-pages atômico e reaudita")
+    p_fr.add_argument("--no-proof", action="store_true", help="No modo --apply, não gera proof-sheet")
+    p_fr.set_defaults(func=cmd_fix_residual)
 
     args = parser.parse_args()
     args.func(args)
