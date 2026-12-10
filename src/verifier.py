@@ -314,7 +314,11 @@ def verify_single_batch(
         re.IGNORECASE,
     )
     _toc_dup_num_re = re.compile(r"^\s*(\d{1,4})\s+\1\s*$")
-    _inline_bullet_re = re.compile(r"(?<!^)(?<!<br>)(?<!<br/>)\s+•\s+")
+    # Nunca quebrar '• 35' / '• viii' (número de página inline no Sumário de editoras como Packt)
+    _inline_bullet_re = re.compile(
+        r"(?<!^)(?<!<br>)(?<!<br/>)\s+•\s+(?!(?:\d{1,4}|[ivxlcdm]{1,7})\s*$)",
+        re.IGNORECASE,
+    )
 
     modified = False
     for b in blocks:
@@ -379,8 +383,15 @@ def verify_single_batch(
                 if auto_fix and typo_txt != cur:
                     cur = typo_txt
 
-        # Auto-quebra de bullets fundidos (\n• ou • inline sem <br/>) em blocos de prosa (preservando <c>/<m>/<code>)
-        if b.get("type") == "PROSE" and ("\n•" in cur or _inline_bullet_re.search(cur)):
+        # Auto-quebra de bullets fundidos (\n• ou • inline sem <br/>) em blocos de prosa (preservando <c>/<m>/<code>).
+        # Pula blocos de 1 linha cujo original já usa ' • ' como separador inline (ex.: Sumário Packt 'Título • 35').
+        _src_has_single_line_inline_bullet = (
+            int(b.get("orig_line_count", 1)) == 1
+            and " • " in src
+            and "\n" not in src
+            and "<br" not in src.lower()
+        )
+        if b.get("type") == "PROSE" and not _src_has_single_line_inline_bullet and ("\n•" in cur or _inline_bullet_re.search(cur)):
             _parts = re.split(r"(<(?:c|m|code)\b[^>]*>.*?</(?:c|m|code)>)", cur, flags=re.IGNORECASE | re.DOTALL)
             for _pi in range(0, len(_parts), 2):
                 _parts[_pi] = _inline_bullet_re.sub("<br/>• ", _parts[_pi].replace("\n•", "<br/>•"))

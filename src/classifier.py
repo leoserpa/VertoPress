@@ -27,8 +27,13 @@ CODE_SYNTAX_PATTERNS = [
 ]
 
 # Símbolos / padrões que indicam que um texto monoespaçado é realmente código, comando, caminho ou identificador (não prosa em inglês)
+# Nota: usa `[A-Za-z_]\w*\.[A-Za-z_]` em vez de `[A-Za-z0-9]\.[A-Za-z0-9]` para não confundir decimais ('1.2B', '12.5%') com `obj.attr`.
 MONO_CODE_SIGNAL_RE = re.compile(
-    r"(?:[={}\[\];<>\\/|`~]|->|=>|::|\(\)|\w\(|_[A-Za-z0-9]|[a-z][A-Z]|[A-Za-z0-9]\.[A-Za-z0-9]|^\s*[\$>\#]|^\s*--[a-z])"
+    r"(?:[={}\[\];<>\\/|`~]|->|=>|::|\(\)|\w\(|_[A-Za-z0-9]|[a-z][A-Z]|[A-Za-z_]\w*\.[A-Za-z_]|^\s*[\$>\#]|^\s*--[a-z])"
+)
+# Sinais estritos de código (excluindo '=' e '/' isolados usados em cálculos em linguagem natural como '2021 net profit margin = 100M / 1B = 10%')
+_STRICT_MONO_CODE_SIGNAL_RE = re.compile(
+    r"(?:[{}\[\];<>\\|`~]|->|=>|::|\(\)|\w\(|_[A-Za-z0-9]|[a-z][A-Z]|[A-Za-z_]\w*\.[A-Za-z_]|^\s*[\$>\#]|^\s*--[a-z])"
 )
 CLI_COMMAND_PREFIX_RE = re.compile(
     r"^\s*(?:pip|pip3|uv|python|python3|git|npm|npx|yarn|pnpm|docker|kubectl|curl|wget|cd|ls|mkdir|rm|cp|mv|cat|grep|sed|awk|ssh|sudo|apt|brew|go|cargo|java|javac|node|bash|sh)\s+",
@@ -36,9 +41,13 @@ CLI_COMMAND_PREFIX_RE = re.compile(
 )
 
 
-# Rótulos de 1 palavra comuns em exemplos de prompts de IA (traduzíveis, não código)
+# Rótulos curtos comuns em exemplos de prompts de IA (traduzíveis, não código), com ou sem marcador/valor numérico
 PROMPT_SINGLE_LABEL_RE = re.compile(
-    r"^\s*(?:Question|Answer|Response|Prompt|Context|Instruction|Input|Output|Summary|Example|User|Assistant|System|Note|Task|Role)\s*:\s*$",
+    r"^\s*(?:[•◦▪\-*]\s*)?(?:"
+    r"(?:Question|Answer|Response|Prompt|Context|Instruction|Input|Output|Summary|Example|User|Assistant|System|Note|Task|Role|Query|Thought|Action|Observation)\s*:\s*$"
+    r"|(?:Step|Stage|Phase|Part|Item|Rule|Option)\s+\d+\s*:\s*$"
+    r"|(?:Revenue|Income|Profit|Margin|Cost|Price|Total|Score|Result|Budget|Sales|Expense)\s+\d{4}\s*:\s*[$€£¥]?\s*\d[\d.,]*\s*[KMBT%]?\s*$"
+    r")",
     re.IGNORECASE,
 )
 # Placeholders descritivos em linguagem natural dentro de prompts (ex: '<email content>', '[QUESTION]', '{role_name}', '{{ system_prompt }}')
@@ -53,13 +62,18 @@ def _is_natural_language_mono_prose(cleaned: str) -> bool:
     """
     if PROMPT_SINGLE_LABEL_RE.match(cleaned):
         return True
-    # Remove placeholders descritivos em minúsculas (<email content>) antes de checar sinais de código
-    probe = NATURAL_PLACEHOLDER_RE.sub("placeholder", cleaned)
+    # Remove marcador inicial ('• ', '◦ ', '▪ ') e placeholders descritivos (<email content>) antes de checar sinais de código
+    probe = re.sub(r"^\s*[•◦▪]\s*", "", cleaned)
+    probe = NATURAL_PLACEHOLDER_RE.sub("placeholder", probe)
     words = re.findall(r"[A-Za-z]{2,}", probe)
     if len(words) < 2:
         return False
     if MONO_CODE_SIGNAL_RE.search(probe):
-        return False
+        # Permite expressões financeiras/aritméticas em linguagem natural dentro de prompts
+        # (ex.: '2021 net profit margin = 100M / 1B = 10%') desde que tenha 3+ palavras em inglês
+        # e nenhum sinal estrito de sintaxe de código.
+        if not (len(words) >= 3 and not _STRICT_MONO_CODE_SIGNAL_RE.search(probe) and re.search(r"[=≈]\s*[\d$€£¥]", probe)):
+            return False
     if CLI_COMMAND_PREFIX_RE.match(probe):
         return False
     if any(pat.search(ln) for ln in probe.splitlines() for pat in CODE_SYNTAX_PATTERNS):
@@ -164,9 +178,9 @@ def classify_block(
     )
     math_chars = sum(
         len(s.get("text", "").strip())
-        for s in spans
         if detect_font_category(s.get("font", ""), s.get("flags", 0)) == "math"
-        or any(c in MATH_UNICODE_CHARS for c in s.get("text", ""))
+        else sum(1 for c in s.get("text", "") if c in MATH_UNICODE_CHARS)
+        for s in spans
     )
 
     # 1. Verifica se é bloco de código:
@@ -274,9 +288,17 @@ def extract_code_comment(line_text: str) -> Optional[Tuple[str, str, str]]:
                 rest = line_text[i + 2:]
                 if marker == "--":
                     # Em SQL/Lua, '--' de comentário DEVE ser seguido de espaço e NÃO pode ser flag CLI (ex: 'pip install --quiet')
+                    # nem travessão ASCII ('--') no meio de texto/prompt (ex: '- growth_rate: 0.08 (8%) -- use unless...').
                     if not rest or not rest[0].isspace():
                         continue
                     if CLI_COMMAND_PREFIX_RE.match(prefix.lstrip("!%")):
+                        continue
+                    _pref_s = prefix.strip()
+                    if _pref_s and not re.search(
+                        r"\b(?:SELECT|FROM|WHERE|INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|TABLE|JOIN|GROUP\s+BY|ORDER\s+BY|VALUES|SET|HAVING|LIMIT|BEGIN|END|DECLARE|RETURN)\b|;",
+                        _pref_s,
+                        re.IGNORECASE,
+                    ):
                         continue
                 if marker == "//":
                     if prefix.rstrip().endswith(":"):

@@ -162,6 +162,7 @@ def build_translated_pdf(
 
         if images_manifest_path.exists():
             img_manifest = json.loads(images_manifest_path.read_text(encoding="utf-8"))
+            replaced_xrefs: set[int] = set()
             for img_entry in img_manifest.get("images", []):
                 if not img_entry.get("has_translatable_text"):
                     continue
@@ -174,6 +175,8 @@ def build_translated_pdf(
                 img_pages = [int(p) for p in (img_entry.get("pages") or [])]
                 if trans_path.exists() and img_pages:
                     xref = int(img_entry["xref"])
+                    if xref in replaced_xrefs:
+                        continue
                     pages_to_update = (
                         [p for p in img_pages if p in only_pages_set]
                         if (incremental_mode and only_pages_set)
@@ -201,9 +204,16 @@ def build_translated_pdf(
                                     if c_rects and abs(c_rects[0].x0 - o_r.x0) < 2.0 and abs(c_rects[0].y0 - o_r.y0) < 2.0:
                                         target_xref = cand_xref
                                         break
+                        if target_xref in replaced_xrefs:
+                            replaced_this_img = True
+                            continue
                         try:
                             page_obj.replace_image(target_xref, filename=str(trans_path))
                             replaced_this_img = True
+                            replaced_xrefs.add(target_xref)
+                            if target_xref == xref:
+                                # XObject compartilhado no documento: uma única substituição atualiza todas as páginas
+                                break
                         except Exception:
                             pass
                     if replaced_this_img:

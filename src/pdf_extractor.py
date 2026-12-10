@@ -19,6 +19,7 @@ from .classifier import (
     MATH_UNICODE_CHARS,
     classify_block,
 )
+from .font_manager import detect_font_category
 from .config import (
     AUTO_WATERMARK_PATTERNS,
     PDF_EXTRACT_TEXT_FLAGS,
@@ -429,22 +430,63 @@ def _extract_single_page_blocks(
         horizontal_rules=horizontal_rules,
     )
 
-    page_blocks: List[Dict[str, Any]] = []
-    seq = 1
+    # Detecta caixas de fundo neutro claro de listagens de código (ex.: Packt/O'Reilly/Manning)
+    # para impedir que parágrafos de strings multi-linha (ex.: `VALUATION_INSTRUCTIONS = """..."""`)
+    # separados por linha em branco dentro do mesmo bloco de código sejam traduzidos pela metade como PROSE.
+    _code_bg_boxes: List[pymupdf.Rect] = []
+    _page_h = float(page.rect.height) or 1.0
+    for _dr in page.get_drawings():
+        _r = _dr.get("rect")
+        _fill = _dr.get("fill")
+        if (
+            _r
+            and _fill
+            and len(_fill) == 3
+            and _r.width >= 180.0
+            and 40.0 <= _r.height < _page_h * 0.92
+        ):
+            _mn, _mx = min(_fill), max(_fill)
+            if (_mx - _mn) <= 0.06 and 0.85 <= _mn <= 0.995:
+                _code_bg_boxes.append(pymupdf.Rect(_r))
+
+    # Pré-classificação leve para identificar quais caixas de fundo cinza abrigam código-fonte real (`CODE_BLOCK`)
+    _pre_classified: List[Tuple[List[Dict[str, Any]], List[Dict[str, Any]], str, pymupdf.Rect, bool, str]] = []
+    _boxes_with_code: set[int] = set()
     for group in logical_groups:
         all_spans = [sp for ln in group for sp in ln.get("spans", [])]
         group_text = "\n".join(ln["text"] for ln in group).strip()
         if not group_text:
             continue
-
         x0 = min(ln["bbox"][0] for ln in group)
         y0 = min(ln["bbox"][1] for ln in group)
         x1 = max(ln["bbox"][2] for ln in group)
         y1 = max(ln["bbox"][3] for ln in group)
         group_rect = pymupdf.Rect(x0, y0, x1, y1)
         in_diagram = _rect_intersects_any(group_rect, vector_regions)
-
         b_type = classify_block(all_spans, group_text, in_vector_drawing_region=in_diagram)
+        if b_type == "CODE_BLOCK" and _code_bg_boxes:
+            for _bi, _cbox in enumerate(_code_bg_boxes):
+                if _cbox.intersects(group_rect):
+                    _boxes_with_code.add(_bi)
+        _pre_classified.append((group, all_spans, group_text, group_rect, in_diagram, b_type))
+
+    page_blocks: List[Dict[str, Any]] = []
+    seq = 1
+    for group, all_spans, group_text, group_rect, in_diagram, b_type in _pre_classified:
+        x0, y0, x1, y1 = group_rect.x0, group_rect.y0, group_rect.x1, group_rect.y1
+        # Se um bloco predominantemente monoespaçado está dentro de uma caixa de código que já contém CODE_BLOCK,
+        # mantém o bloco travado como CODE_BLOCK (evita traduzir metade de strings Python `"""..."""`).
+        if b_type in ("PROSE", "DIAGRAM_LABEL") and _boxes_with_code:
+            _in_code_box = any(_code_bg_boxes[_bi].intersects(group_rect) for _bi in _boxes_with_code)
+            if _in_code_box:
+                _tot_c = sum(len((s.get("text") or "").strip()) for s in all_spans) or 1
+                _mon_c = sum(
+                    len((s.get("text") or "").strip())
+                    for s in all_spans
+                    if detect_font_category(s.get("font", ""), s.get("flags", 0)) == "mono"
+                )
+                if (_mon_c / _tot_c) >= 0.65:
+                    b_type = "CODE_BLOCK"
         if (
             b_type == "PROSE"
             and vision_zones

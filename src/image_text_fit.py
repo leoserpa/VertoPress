@@ -13,6 +13,15 @@ from .image_inpaint import (
     _strip_span_tags,
 )
 
+# Normaliza símbolos Dingbat e pontuação CJK fullwidth (emitida pelo RapidOCR, como '（', '）', '，')
+# ausentes nas fontes Pillow (Inter/NotoSans/LiberationSans), evitando retângulos tofu '▯'.
+_PILLOW_SAFE_TRANS_TABLE = str.maketrans({
+    "✕": "×", "✖": "×", "✘": "×", "✗": "×", "✔": "✓",
+    "（": "(", "）": ")", "，": ",", "：": ":", "；": ";",
+    "！": "!", "？": "?", "【": "[", "】": "]", "｛": "{", "｝": "}",
+    "＂": '"', "＇": "'", "＝": "=", "＋": "+", "－": "-", "／": "/", "\u3000": " ",
+})
+
 
 def _compute_barrier_safe_bounds(
     bbox: List[int],
@@ -227,9 +236,7 @@ def _compute_region_font_fit(
     text = (region.get("translated_text") or region.get("source_text") or "").strip()
     if not text:
         return None
-    # Normaliza símbolos Dingbat ausentes nas fontes Pillow (Inter/NotoSans/LiberationSans)
-    # para equivalentes garantidos ('×' U+00D7 e '✓' U+2713), evitando retângulos tofu '|'.
-    text = text.translate(str.maketrans({"✕": "×", "✖": "×", "✘": "×", "✗": "×", "✔": "✓"}))
+    text = text.translate(_PILLOW_SAFE_TRANS_TABLE)
     if region.get("all_caps", False):
         # Preserva tags HTML (<span style="color:#HEX">, <b>) em minúsculas ao converter o texto para maiúsculas
         text = re.sub(r"(<[^>]+>)|([^<]+)", lambda m: m.group(1) if m.group(1) else m.group(2).upper(), text)

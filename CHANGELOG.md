@@ -6,6 +6,12 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/). Ent
 ## [Unreleased]
 
 ### Fixed
+- **Correções editoriais e estruturais validadas em livros técnicos Packt (758 págs.)** (`src/verifier.py`, `src/classifier.py`, `src/pdf_extractor.py`, `src/image_text_fit.py`, `src/pdf_builder.py`, `tests/test_packt_toc_code_and_ocr_fixes.py`):
+  - **Sumário `Título • NN` sem quebra indevida** (`src/verifier.py`): o auto-fix de bullets inline deixou de inserir `<br/>` antes de `• <número/romano>` no final da linha e em blocos de 1 linha cujo original já usa ` • ` inline.
+  - **Prompts financeiros em fonte monoespaçada sem mistura EN/PT-BR** (`src/classifier.py`): refinado `MONO_CODE_SIGNAL_RE` para não confundir decimais (`1.2B`, `12.5%`) com `obj.attr`, ampliado `PROMPT_SINGLE_LABEL_RE` (`Step N:`, `Context:`, `Revenue 2021: $1B`), liberado cálculo simples com `=`/`≈` em prosa monoespaçada e restringido comentário SQL `-- ` em `extract_code_comment` a início de linha ou linhas com sintaxe SQL real.
+  - **Strings multi-linha (`"""..."""`) dentro de caixas de código Python** (`src/pdf_extractor.py`): caixas cinza claro de listagem de código (`< 92%` da altura da página) que contêm `CODE_BLOCK` agora travam blocos internos predominantemente monoespaçados como `CODE_BLOCK`, evitando tradução parcial no meio do código.
+  - **Eliminação de quadradinhos tofu `▯` em imagens** (`src/image_text_fit.py`): extraída constante `_PILLOW_SAFE_TRANS_TABLE` normalizando pontuação CJK fullwidth emitida pelo RapidOCR (`（`, `）`, `，`, `：`, etc.) para ASCII antes da renderização.
+  - **Cache `replaced_xrefs` no `pdf_builder.py`**: evita milhares de chamadas repetidas de `replace_image` em PDFs com dicionário de XObjects compartilhado entre páginas (mantendo substituições independentes em modo incremental quando `target_xref != xref`).
 - **Correções do Open Code Review (`ef320a9..HEAD`)** (`src/diagram_yolo_onnx.py`, `src/ocr_style_onnx.py`, `src/semantic_qa.py`, `src/visual_qa_onnx.py`, `src/model_downloader.py`, `src/image_auditor.py`):
   - Corrigida condição de corrida de *double-checked locking* no carregamento lazy dos 5 modelos ONNX (`_LOAD_ATTEMPTED = True` agora só é marcado em `finally:` após inicializar `_SESSION`/`_TOKENIZER`/`_META`).
   - Adicionada validação de todos os `required_files` (incluindo `tokenizer.json` nos modelos NLP) e `timeout=180` no fallback `gh release download` em `src/model_downloader.py`.
