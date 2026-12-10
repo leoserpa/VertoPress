@@ -54,19 +54,46 @@ PROMPT_SINGLE_LABEL_RE = re.compile(
 NATURAL_PLACEHOLDER_RE = re.compile(r"<[a-z][a-z0-9\s\-]{2,40}>|\[[A-Z][A-Z0-9\s\-_]{2,35}\]|\{+[a-zA-Z_][a-zA-Z0-9_\s\-]{1,40}\}+")
 
 
+# Cabeçalhos Markdown (2..6 '#' + espaço, jamais '# ' de comentário Python ou '#include') e negrito fechado (**...**)
+_MD_HEADING_PREFIX_RE = re.compile(r"(?m)^\s*#{2,6}\s+")
+_MD_BOLD_INLINE_RE = re.compile(r"\*\*([A-Za-z0-9][^*]{0,80})\*\*")
+_MD_LIST_PREFIX_RE = re.compile(r"(?m)^\s*(?:[•◦▪\-*]\s+|\d+[.)]\s+)")
+# Abreviações latinas comuns em prosa técnica que não são acesso a atributo (`obj.attr`)
+_PROSE_LATIN_ABBR_RE = re.compile(r"\b(?:e\.g\.|i\.e\.|vs\.|etc\.)", re.IGNORECASE)
+# Escalas/enums maiúsculos em prompts (ex.: '[STRONG | SOLID | MIXED | WEAK]'), sem confundir com listas Python
+_PROMPT_CHOICE_ENUM_RE = re.compile(r"\[[A-Z][A-Z0-9\s\-_]*(?:\s*\|\s*[A-Z][A-Z0-9\s\-_]*)+\]")
+# Barras simples entre duas palavras em prosa/índices financeiros (ex.: 'P/E', 'E/S', 'growing/declining')
+_PROSE_WORD_SLASH_RE = re.compile(r"(?<![/\w.\-])([A-Za-z]{1,20})/([A-Za-z]{1,20})(?![/\w.\-])")
+_PROSE_ACRONYM_SLASH_RE = re.compile(r"(?<![/\w.\-])([A-Z]{1,5})/([A-Z]{1,5})(?![/\w.\-])")
+_PATH_OR_URL_SIGNAL_RE = re.compile(r"(?:https?://|//|\./|\.\./|/[A-Za-z0-9_\-]+/)")
+
+
 def _is_natural_language_mono_prose(cleaned: str) -> bool:
     """
-    Detecta quando um bloco em fonte monoespaçada é na verdade um rótulo ou frase em linguagem natural
-    traduzível (ex: 'Constant width bold', 'Question: Is this email likely spam? <email content>', 'Answer:')
+    Detecta quando um bloco em fonte monoespaçada é na verdade um rótulo, saída Markdown
+    ou frase em linguagem natural traduzível (ex: 'Constant width bold',
+    '### Apple's Liquidity Ratios (2025)', '1. **Current Ratio**: **0.8933**',
+    'Question: Is this email likely spam? <email content>', 'Answer:')
     e NÃO código-fonte executável.
     """
     if PROMPT_SINGLE_LABEL_RE.match(cleaned):
         return True
-    # Remove marcador inicial ('• ', '◦ ', '▪ ') e placeholders descritivos (<email content>) antes de checar sinais de código
-    probe = re.sub(r"^\s*[•◦▪]\s*", "", cleaned)
+    # Remove cabeçalhos Markdown (## .. ######), marcadores de lista e negrito fechado (**texto**)
+    # sem afetar comentários de código ('# comment'), diretivas ('#include') ou '**kwargs'.
+    probe = _MD_HEADING_PREFIX_RE.sub("", cleaned)
+    probe = _MD_LIST_PREFIX_RE.sub("", probe)
+    probe = _MD_BOLD_INLINE_RE.sub(r"\1", probe)
+    probe = _PROMPT_CHOICE_ENUM_RE.sub("choices", probe)
     probe = NATURAL_PLACEHOLDER_RE.sub("placeholder", probe)
+    probe = _PROSE_LATIN_ABBR_RE.sub("eg", probe)
+    if not _PATH_OR_URL_SIGNAL_RE.search(probe):
+        probe = _PROSE_ACRONYM_SLASH_RE.sub(r"\1\2", probe)
     words = re.findall(r"[A-Za-z]{2,}", probe)
-    if len(words) < 2:
+    if len(words) >= 4 and not _PATH_OR_URL_SIGNAL_RE.search(probe):
+        probe = _PROSE_WORD_SLASH_RE.sub(r"\1 \2", probe)
+    # Permite títulos Markdown curtos de 1 palavra (ex.: '### Summary', '## Overview')
+    is_md_heading = bool(_MD_HEADING_PREFIX_RE.match(cleaned))
+    if len(words) < (1 if is_md_heading else 2):
         return False
     if MONO_CODE_SIGNAL_RE.search(probe):
         # Permite expressões financeiras/aritméticas em linguagem natural dentro de prompts

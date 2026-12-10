@@ -37,6 +37,42 @@ class TestDiagramYoloOnnx(unittest.TestCase):
             f"Classes inesperadas: {classes_found}",
         )
 
+    def test_trim_regions_against_yolo_icons_shifts_left_edge_past_icon(self) -> None:
+        from src.image_region_merger import trim_regions_against_yolo_icons
+
+        img = np.full((300, 400, 3), 255, dtype=np.uint8)
+        regions = [
+            {
+                "region_id": "r01",
+                "bbox": [97, 190, 210, 212],
+                "line_count": 1,
+                "rotation": 0,
+                "align": "left",
+                "source_text": "query news",
+            }
+        ]
+        icons = [[99, 191, 113, 210]]
+        trimmed = trim_regions_against_yolo_icons(regions, img, yolo_icon_boxes=icons)
+        self.assertEqual(trimmed, 1)
+        self.assertEqual(regions[0]["bbox"][0], 116)
+
+    def test_merge_closed_box_preserves_multicolor_and_small_bullet_callout(self) -> None:
+        import cv2
+        from src.image_region_merger import merge_ocr_regions_inside_closed_boxes
+
+        img = np.full((300, 300, 3), 245, dtype=np.uint8)
+        # Desenha caixa fechada com 2 bullets 10x10px à esquerda
+        cv2.rectangle(img, (20, 20), (260, 220), (120, 100, 180), 2)
+        cv2.circle(img, (40, 80), 5, (53, 29, 117), -1)
+        cv2.circle(img, (40, 130), 5, (180, 120, 180), -1)
+        regions = [
+            {"region_id": "r01", "bbox": [55, 35, 190, 52], "line_count": 1, "rotation": 0, "align": "left", "bg_color": "#f5f5f5", "fg_color": "#351d75", "source_text": "TWO WAYS OUT"},
+            {"region_id": "r02", "bbox": [55, 72, 200, 88], "line_count": 1, "rotation": 0, "align": "left", "bg_color": "#f5f5f5", "fg_color": "#1e293b", "source_text": "goal satisfaction"},
+            {"region_id": "r03", "bbox": [55, 122, 210, 138], "line_count": 1, "rotation": 0, "align": "left", "bg_color": "#f5f5f5", "fg_color": "#778699", "source_text": "budget exhaustion"},
+        ]
+        out = merge_ocr_regions_inside_closed_boxes(img, regions)
+        self.assertEqual(len(out), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

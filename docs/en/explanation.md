@@ -52,6 +52,8 @@ In [src/pdf_extractor.py](../../src/pdf_extractor.py), extraction passes through
    - Tolerates negative vertical top gaps (`v_gap >= -4.8pt`) caused by inline mathematical superscripts (`x^(2)`, `q^(2)`) when the baseline step (`dy1`) is normal, preventing diagram annotations with math formulas from splitting in half.
 4. **Universal 2-Column Detector (`sort_page_blocks_column_aware`)**:
    - When a page exhibits a multi-column layout (academic papers, Springer/MIT Press books, sidebars, or Back-of-Book Indexes), orders blocks strictly by column (Column 1 top $\rightarrow$ bottom, then Column 2 top $\rightarrow$ bottom) and stitches sentences split across columns (`intra_page_column_stitch`) and across pages (`cross_page_stitch`).
+5. **Surgical Extraction of Colored Agent Prompts and Markdown Outputs in Code Boxes**:
+   - In [src/classifier.py](../../src/classifier.py) and [src/pdf_extractor.py](../../src/pdf_extractor.py), Markdown agent outputs (`### Heading`, `**bold**`) and natural-language multi-line prompt instructions painted with a uniform chromatic string-literal color (e.g., `#50a14f` inside `"""..."""`) are separated from assignments and executable code (`_split_code_box_prompt_groups`, `_is_colored_prompt_prose_block`), with inline tool calls and identifiers automatically wrapped in protected `<c id="cN">` tags (`_protect_prompt_inline_code_tokens`), while keeping JSON (`{...}`), SQL, and real code 100% locked as `CODE_BLOCK`.
 
 ---
 

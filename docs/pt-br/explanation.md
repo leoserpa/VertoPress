@@ -52,6 +52,8 @@ Em [src/pdf_extractor.py](../../src/pdf_extractor.py), a extração passa por qu
    - Suporta variações de topo de linha (`v_gap >= -4.8pt`) causadas por sobrescritos matemáticos inline (`x^(2)`, `q^(2)`), evitando que anotações de diagramas com fórmulas sejam partidas ao meio.
 4. **Detector Universal de 2 Colunas (`sort_page_blocks_column_aware`)**:
    - Quando detecta layout multi-coluna (comum em artigos acadêmicos, livros Springer/MIT Press e Índices Remissivos), ordena os blocos estritamente por coluna (Coluna 1 topo $\rightarrow$ base, depois Coluna 2 topo $\rightarrow$ base) e costura frases divididas entre colunas (`intra_page_column_stitch`) e entre páginas (`cross_page_stitch`).
+5. **Extração Cirúrgica de Prompts de Agentes e Saídas Markdown em Caixas de Código**:
+   - Em [src/classifier.py](../../src/classifier.py) e [src/pdf_extractor.py](../../src/pdf_extractor.py), saídas Markdown de agentes (`### Título`, `**negrito**`) e instruções multi-linha de prompts em linguagem natural pintadas com cor cromática uniforme de string literal (ex.: `#50a14f` dentro de `"""..."""`) são separadas de atribuições e código executável (`_split_code_box_prompt_groups`, `_is_colored_prompt_prose_block`), com chamadas de ferramentas e identificadores inline protegidos automaticamente em tags `<c id="cN">` (`_protect_prompt_inline_code_tokens`), mantendo JSON (`{...}`), SQL e código real 100% travados como `CODE_BLOCK`.
 
 ---
 

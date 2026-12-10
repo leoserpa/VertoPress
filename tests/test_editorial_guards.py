@@ -227,6 +227,41 @@ class TestEditorialGuards(unittest.TestCase):
             # Dentro da máscara recebeu o resultado da inferência
             self.assertEqual(tuple(res[30, 30]), (50, 100, 150))
 
+    def test_strip_underlines_does_not_erase_table_borders_touched_by_cell_link(self) -> None:
+        """Link curto dentro de célula de tabela encostado na borda horizontal não deve apagar bordas da tabela."""
+        import pymupdf
+        from src.pdf_postprocess import _strip_underlines_and_inline_pills
+
+        with pymupdf.open() as doc:
+            page = doc.new_page(width=540.0, height=700.0)
+            # Desenha grade de tabela 2x2 (y=408..484, x=72..468)
+            for y in (408.8, 446.4, 484.0):
+                page.draw_line((72.0, y), (264.0, y), color=(0, 0, 0), width=0.75)
+                page.draw_line((264.0, y), (468.0, y), color=(0, 0, 0), width=0.75)
+            for x in (72.0, 264.0, 468.0):
+                page.draw_line((x, 408.8), (x, 446.4), color=(0, 0, 0), width=0.75)
+                page.draw_line((x, 446.4), (x, 484.0), color=(0, 0, 0), width=0.75)
+            orig_drawings = len(page.get_drawings())
+
+            # Link curto ("Chapter 9") na célula direita da linha 1, 4pt acima da borda y=446.4
+            link_rect = pymupdf.Rect(394.1, 427.8, 431.5, 442.3)
+            page_blocks = [
+                {
+                    "id": "p650_b020",
+                    "type": "PROSE",
+                    "bbox": [271.9, 429.5, 435.0, 440.6],
+                    "redact_bbox": [271.9, 429.5, 435.0, 440.6],
+                    "source_text": "section and Chapter 9)",
+                    "translated_text": "seção e Cap. 9)",
+                }
+            ]
+            _strip_underlines_and_inline_pills(
+                page,
+                page_blocks,
+                pre_redact_link_rects=[link_rect],
+            )
+            self.assertEqual(len(page.get_drawings()), orig_drawings)
+
 
 if __name__ == "__main__":
     unittest.main()

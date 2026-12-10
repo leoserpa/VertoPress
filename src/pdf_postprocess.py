@@ -412,27 +412,52 @@ def _strip_underlines_and_inline_pills(
 
     # 1. Sublinhados de links: SOMENTE remove traços vermelhos/azuis se intersectarem um hyperlink real da página
     # (capturado ANTES de apply_redactions via `pre_redact_link_rects`, pois apply_redactions apaga anotações /Link),
-    # garantindo que eixos azuis/vermelhos e setas de diagramas (ex: Figura 3.4) JAMAIS sejam apagados!
+    # garantindo que eixos azuis/vermelhos, setas de diagramas e bordas de tabelas JAMAIS sejam apagados!
     raw_link_rects = (
         list(pre_redact_link_rects)
         if pre_redact_link_rects is not None
         else [pymupdf.Rect(lnk["from"]) for lnk in page.get_links() if lnk.get("from")]
     )
-    page_link_rects = [
-        pymupdf.Rect(lr.x0 - 2.0, lr.y0 - 2.0, lr.x1 + 2.0, lr.y1 + 4.0)
+    link_rect_pairs = [
+        (lr, pymupdf.Rect(lr.x0 - 2.0, lr.y0 - 2.0, lr.x1 + 2.0, lr.y1 + 4.0))
         for lr in raw_link_rects
+    ]
+    # Segmentos verticais de grade de tabela: um traço horizontal preto cujas extremidades tocam
+    # bordas verticais de tabela é uma linha de tabela, nunca um sublinhado de hyperlink!
+    vertical_grid_rects = [
+        pymupdf.Rect(d.get("rect", (0, 0, 0, 0)))
+        for d in drawings
+        if pymupdf.Rect(d.get("rect", (0, 0, 0, 0))).width <= 2.5
+        and pymupdf.Rect(d.get("rect", (0, 0, 0, 0))).height >= 14.0
     ]
     for d in drawings:
         dr = pymupdf.Rect(d.get("rect", (0, 0, 0, 0)))
         dcol = d.get("fill") or d.get("color")
         # Retângulos de traços horizontais puros têm height == 0 (y0 == y1), o que faz Rect.intersects() retornar False!
         dr_check = pymupdf.Rect(dr.x0, dr.y0 - 0.5, dr.x1, dr.y1 + 0.5)
+        is_dark_stroke = bool(dcol and len(dcol) >= 3 and max(dcol[:3]) < 0.45)
         if dr.height <= 2.8 and dr.width <= 520.0 and dcol and len(dcol) >= 3 and (
             (dcol[0] > 0.55 and dcol[1] < 0.25)
             or (dcol[2] > 0.55 and dcol[0] < 0.25)
-            or (max(dcol[:3]) < 0.45 and dr.width < page.rect.width * 0.50)
+            or (is_dark_stroke and dr.width < page.rect.width * 0.50)
         ):
-            if page_link_rects and any(dr_check.intersects(lr) for lr in page_link_rects) and any(dr_check.intersects(rz) for rz in redacted_zone_rects):
+            matched_link = any(
+                dr_check.intersects(exp_lr)
+                and dr.x0 >= raw_lr.x0 - 8.0
+                and dr.x1 <= raw_lr.x1 + 8.0
+                and dr.width <= raw_lr.width + 12.0
+                for raw_lr, exp_lr in link_rect_pairs
+            )
+            touches_table_vertical = is_dark_stroke and any(
+                (abs(dr.x0 - vr.x0) <= 3.0 or abs(dr.x1 - vr.x0) <= 3.0)
+                and (vr.y0 - 3.0) <= dr.y0 <= (vr.y1 + 3.0)
+                for vr in vertical_grid_rects
+            )
+            if (
+                matched_link
+                and not touches_table_vertical
+                and any(dr_check.intersects(rz) for rz in redacted_zone_rects)
+            ):
                 ux0 = min(dr.x0 + 0.2, (dr.x0 + dr.x1) / 2.0)
                 ux1 = max(dr.x1 - 0.2, (dr.x0 + dr.x1) / 2.0)
                 underline_rects.append(pymupdf.Rect(ux0, dr.y0 - 0.6, ux1, dr.y1 + 0.6))

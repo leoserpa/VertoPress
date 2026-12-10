@@ -266,10 +266,10 @@ def merge_ocr_regions_inside_closed_boxes(
                 ry2_l = min(outside_text.shape[0], int(r["bbox"][3]) - uy1_chk + 2)
                 outside_text[ry1_l:ry2_l, rx1_l:rx2_l] = False
             icon_ink = (dark_diff & outside_text).astype(np.uint8)
-            if int(icon_ink.sum()) >= 60:
+            if int(icon_ink.sum()) >= 40:
                 n_ic, _, ic_stats, _ = cv2.connectedComponentsWithStats(icon_ink, connectivity=8)
                 has_bw_icon = any(
-                    int(ic_stats[ci][4]) >= 55 and int(ic_stats[ci][2]) >= 12 and int(ic_stats[ci][3]) >= 12
+                    int(ic_stats[ci][4]) >= 40 and int(ic_stats[ci][2]) >= 8 and int(ic_stats[ci][3]) >= 8
                     for ci in range(1, n_ic)
                 )
                 if has_bw_icon:
@@ -431,6 +431,64 @@ def merge_ocr_regions_inside_closed_boxes(
     for idx, r in enumerate(final_regions, start=1):
         r["region_id"] = f"r{idx:02d}"
     return final_regions
+
+
+def trim_regions_against_yolo_icons(
+    regions: List[Dict[str, Any]],
+    img_rgb: np.ndarray,
+    yolo_icon_boxes: Optional[List[List[int]]] = None,
+) -> int:
+    """
+    Recorta a borda esquerda (`x1`) de regiões de texto de 1 linha que tenham engolido
+    um ícone detectado pelo `YOLO11n` (`icon_or_symbol`), evitando que o texto traduzido
+    apague ou sobrescreva ícones adjacentes (ex.: ícones de documento/notícia/engrenagem).
+    Retorna a quantidade de regiões ajustadas.
+    """
+    if not regions:
+        return 0
+
+    icons = yolo_icon_boxes
+    if icons is None:
+        try:
+            from .diagram_yolo_onnx import detect_protected_icon_boxes, is_diagram_yolo_available
+
+            if is_diagram_yolo_available():
+                icons = detect_protected_icon_boxes(img_rgb, conf_thresh=0.35)
+            else:
+                icons = []
+        except Exception:
+            icons = []
+
+    if not icons:
+        return 0
+
+    trimmed = 0
+    for reg in regions:
+        if int(reg.get("rotation") or 0) != 0:
+            continue
+        if int(reg.get("line_count") or 1) != 1:
+            continue
+        if reg.get("align") == "right":
+            continue
+        rx1, ry1, rx2, ry2 = [int(v) for v in reg["bbox"]]
+        reg_w = rx2 - rx1
+        if reg_w < 40:
+            continue
+        new_x1 = rx1
+        for ib in icons:
+            ix1, iy1, ix2, iy2 = [int(v) for v in ib]
+            icon_h = max(1, iy2 - iy1)
+            v_inter = max(0, min(ry2, iy2) - max(ry1, iy1))
+            if (v_inter / float(icon_h)) < 0.45:
+                continue
+            if new_x1 <= (ix2 + 2) and ix1 >= (new_x1 - 6) and ix2 < (new_x1 + reg_w * 0.45):
+                cand_x1 = ix2 + 3
+                if (rx2 - cand_x1) >= 24 and cand_x1 > new_x1:
+                    new_x1 = cand_x1
+        if new_x1 > rx1:
+            reg["bbox"] = [int(new_x1), ry1, rx2, ry2]
+            trimmed += 1
+    return trimmed
 
 
 def mark_hybrid_vector_overlapped_regions(

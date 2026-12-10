@@ -45,6 +45,11 @@ class TestVisualQAOnnx(unittest.TestCase):
         assert bad_res is not None
         self.assertGreater(bad_res["max_score"], ok_res["max_score"])
         self.assertTrue(bad_res["is_flagged"])
+        self.assertIn("structural_max_score", bad_res)
+        self.assertIn("structural_top_defect", bad_res)
+        self.assertNotEqual(bad_res["structural_top_defect"], "weight_or_font_mismatch")
+        self.assertGreaterEqual(bad_res["structural_max_score"], 0.0)
+        self.assertLessEqual(bad_res["structural_max_score"], 1.0)
 
 
 if __name__ == "__main__":

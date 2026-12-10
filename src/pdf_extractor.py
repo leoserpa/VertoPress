@@ -16,7 +16,9 @@ from typing import Any, Dict, List, Optional, Tuple
 import pymupdf
 
 from .classifier import (
+    CODE_SYNTAX_PATTERNS,
     MATH_UNICODE_CHARS,
+    _is_natural_language_mono_prose,
     classify_block,
 )
 from .font_manager import detect_font_category
@@ -273,6 +275,288 @@ def _promote_contrasting_medium_fonts_to_bold(text_dict: Dict[str, Any]) -> None
             sp["flags"] = int(sp.get("flags", 0)) | 16
 
 
+_HARD_PROMPT_CODE_RE = re.compile(
+    r'"""|\'\'\'|[{};\\`~]|->|=>|::|==|!=|<=|>=|\+=|-=|https?://|"[A-Za-z0-9_\-]+"\s*:'
+)
+_PROMPT_PY_KEYWORD_LINE_RE = re.compile(
+    r"(?m)^\s*(?:def|class|import|from\s+\S+\s+import|return|yield|raise|pass|break|continue|else\s*:|elif\s+|try\s*:|except\b|finally\s*:|with\s+.+\s+as\s+|async\s+def|await\s+\w+\(|SELECT\s+|INSERT\s+INTO|UPDATE\s+|DELETE\s+FROM|CREATE\s+TABLE)\b"
+)
+_PROMPT_ASSIGNMENT_LINE_RE = re.compile(r"(?m)^\s*[A-Za-z_][A-Za-z0-9_]*\s*=\s*")
+_PROMPT_SHORT_HEADER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9\s\-&/]{0,42}:$")
+_PROMPT_LIST_START_RE = re.compile(r"^\s*(?:[-*•]\s+|\d+[.)]\s+|#{2,6}\s+)")
+_PROMPT_INLINE_CALL_RE = re.compile(
+    r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\([^()\n]{0,100}\)"
+    r"|\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b"
+    r"|\b[A-Z][a-z]+(?:[A-Z][A-Za-z0-9]+)+\b"
+)
+
+
+def _has_uniform_chromatic_string_color(spans: List[Dict[str, Any]]) -> bool:
+    """Retorna True se todos os spans visíveis compartilham uma mesma cor cromática de string literal (ex.: verde #50a14f)."""
+    rgb_list: List[Tuple[int, int, int]] = []
+    for sp in spans:
+        if not (sp.get("text") or "").strip():
+            continue
+        col_int = int(sp.get("color", 0) or 0)
+        r_c = (col_int >> 16) & 255
+        g_c = (col_int >> 8) & 255
+        b_c = col_int & 255
+        if (max(r_c, g_c, b_c) - min(r_c, g_c, b_c)) < 40:
+            return False
+        rgb_list.append((r_c, g_c, b_c))
+    if not rgb_list:
+        return False
+    r0, g0, b0 = rgb_list[0]
+    return all(
+        abs(r - r0) <= 25 and abs(g - g0) <= 25 and abs(b - b0) <= 25
+        for r, g, b in rgb_list[1:]
+    )
+
+
+def _is_pure_quoted_code_literal(txt: str) -> bool:
+    """Rejeita literais curtos entre aspas sem prosa real (ex.: '\"gpt-4o-mini\"', '\"AAPL\"', '\"strong|neutral|weak\"')."""
+    s = txt.strip().rstrip(",").strip()
+    if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
+        inner = s[1:-1].strip()
+        if " " not in inner or len(re.findall(r"[A-Za-z]{2,}", inner)) < 3:
+            return True
+    return False
+
+
+def _split_code_box_prompt_groups(
+    logical_groups: List[List[Dict[str, Any]]],
+    code_bg_boxes: List[pymupdf.Rect],
+) -> List[List[Dict[str, Any]]]:
+    """
+    Em caixas de código com destaque de sintaxe (ex.: prompts Python em verde dentro de `\"\"\"...\"\"\"`),
+    separa linhas de código executável / delimitadores `\"\"\"` das linhas puramente de texto colorido,
+    e preserva quebras entre cabeçalhos curtos (`Tasks:`, `Steps to follow:`) e itens de lista (`- ...`, `1. ...`).
+    Não altera grupos sem texto cromático em caixas de código.
+    """
+    if not code_bg_boxes:
+        return logical_groups
+    out_groups: List[List[Dict[str, Any]]] = []
+    for group in logical_groups:
+        g_rect = pymupdf.Rect(
+            min(ln["bbox"][0] for ln in group),
+            min(ln["bbox"][1] for ln in group),
+            max(ln["bbox"][2] for ln in group),
+            max(ln["bbox"][3] for ln in group),
+        )
+        if not any(cb.intersects(g_rect) for cb in code_bg_boxes):
+            out_groups.append(group)
+            continue
+        all_sp = [sp for ln in group for sp in ln.get("spans", [])]
+        tot_c = sum(len((s.get("text") or "").strip()) for s in all_sp) or 1
+        mon_c = sum(
+            len((s.get("text") or "").strip())
+            for s in all_sp
+            if detect_font_category(s.get("font", ""), s.get("flags", 0)) == "mono"
+        )
+        if (mon_c / tot_c) < 0.65:
+            out_groups.append(group)
+            continue
+
+        def _is_pure_prompt_str_line(ln: Dict[str, Any]) -> bool:
+            txt = (ln.get("text") or "").strip()
+            if not txt:
+                return False
+            if not _has_uniform_chromatic_string_color(ln.get("spans", [])):
+                return False
+            if _HARD_PROMPT_CODE_RE.search(txt) or _PROMPT_PY_KEYWORD_LINE_RE.search(txt):
+                return False
+            if _PROMPT_ASSIGNMENT_LINE_RE.search(txt) or _is_pure_quoted_code_literal(txt):
+                return False
+            return True
+
+        flags = [_is_pure_prompt_str_line(ln) for ln in group]
+        if not any(flags):
+            out_groups.append(group)
+            continue
+
+        # Se a linha anterior (no grupo já encerrado) era código/JSON não finalizado e este grupo
+        # é uma continuação em minúscula no meio da frase (ex.: `input_user_2="... 35%\nand cash to 15%."`),
+        # reanexa ao bloco de código para jamais traduzir metade de uma string quebrada.
+        if (
+            all(flags)
+            and out_groups
+            and not _is_pure_prompt_str_line(out_groups[-1][-1])
+        ):
+            prev_last = out_groups[-1][-1]
+            cur_first = group[0]
+            prev_t = (prev_last.get("text") or "").strip()
+            cur_t = (cur_first.get("text") or "").strip()
+            v_gap = float(cur_first["bbox"][1]) - float(prev_last["bbox"][3])
+            line_h = max(6.0, float(prev_last["bbox"][3]) - float(prev_last["bbox"][1]))
+            same_box = any(
+                cb.intersects(pymupdf.Rect(prev_last["bbox"])) and cb.intersects(pymupdf.Rect(cur_first["bbox"]))
+                for cb in code_bg_boxes
+            )
+            prev_clean_opener = prev_t.endswith(('"""', "'''", "(", "[", "{", ",", ":")) and "//" not in prev_t
+            cur_is_param_doc = bool(re.match(r"^[a-z][a-z0-9_]*:\s+[A-Z]", cur_t))
+            cur_is_quoted_line = bool(re.match(r'^[frbuFRBU]?["\']', cur_t))
+            if (
+                same_box
+                and -1.0 <= v_gap <= line_h * 1.15
+                and not prev_clean_opener
+                and cur_t
+                and cur_t[0].islower()
+                and not cur_is_param_doc
+                and not cur_is_quoted_line
+            ):
+                out_groups[-1].extend(group)
+                continue
+
+        # Re-costura continuação órfã de linha quebrada dentro de prompt colorido (ex.: '... with 2-3' + '\nsentence justification.')
+        if (
+            all(flags)
+            and out_groups
+            and all(_is_pure_prompt_str_line(ln) for ln in out_groups[-1])
+        ):
+            prev_last = out_groups[-1][-1]
+            cur_first = group[0]
+            prev_txt_end = (prev_last.get("text") or "").strip()
+            cur_txt_start = (cur_first.get("text") or "").strip()
+            v_gap = float(cur_first["bbox"][1]) - float(prev_last["bbox"][3])
+            line_h = max(6.0, float(prev_last["bbox"][3]) - float(prev_last["bbox"][1]))
+            same_box = any(
+                cb.intersects(pymupdf.Rect(prev_last["bbox"])) and cb.intersects(pymupdf.Rect(cur_first["bbox"]))
+                for cb in code_bg_boxes
+            )
+            if (
+                same_box
+                and -1.0 <= v_gap <= line_h * 1.15
+                and prev_txt_end
+                and prev_txt_end[-1] not in ".!?:;)"
+                and not _PROMPT_LIST_START_RE.match(cur_txt_start)
+                and not _PROMPT_SHORT_HEADER_RE.match(cur_txt_start)
+            ):
+                out_groups[-1].extend(group)
+                continue
+
+        if len(group) < 2:
+            out_groups.append(group)
+            continue
+
+        # Mantém continuações em minúscula de meio de frase presas à linha de código/JSON imediatamente anterior
+        for _i in range(1, len(flags)):
+            if flags[_i] and not flags[_i - 1]:
+                _prev_t = (group[_i - 1].get("text") or "").strip()
+                _cur_t = (group[_i].get("text") or "").strip()
+                _prev_clean_opener = _prev_t.endswith(('"""', "'''", "(", "[", "{", ",", ":")) and "//" not in _prev_t
+                _cur_is_param_doc = bool(re.match(r"^[a-z][a-z0-9_]*:\s+[A-Z]", _cur_t))
+                _cur_is_quoted_line = bool(re.match(r'^[frbuFRBU]?["\']', _cur_t))
+                if (
+                    not _prev_clean_opener
+                    and _cur_t
+                    and _cur_t[0].islower()
+                    and not _cur_is_param_doc
+                    and not _cur_is_quoted_line
+                ):
+                    flags[_i] = False
+
+        runs: List[Tuple[bool, List[Dict[str, Any]]]] = []
+        for ln, is_str in zip(group, flags):
+            if runs and runs[-1][0] == is_str:
+                runs[-1][1].append(ln)
+            else:
+                runs.append((is_str, [ln]))
+
+        for is_str, run in runs:
+            if not is_str or len(run) < 2:
+                out_groups.append(run)
+                continue
+            sub: List[Dict[str, Any]] = [run[0]]
+            for ln in run[1:]:
+                cur_txt = (ln.get("text") or "").strip()
+                prev_txt = (sub[-1].get("text") or "").strip()
+                starts_item = bool(_PROMPT_LIST_START_RE.match(cur_txt))
+                prev_is_hdr = bool(_PROMPT_SHORT_HEADER_RE.match(prev_txt))
+                if starts_item or prev_is_hdr:
+                    out_groups.append(sub)
+                    sub = [ln]
+                else:
+                    sub.append(ln)
+            if sub:
+                out_groups.append(sub)
+    return out_groups
+
+
+def _is_colored_prompt_prose_block(
+    all_spans: List[Dict[str, Any]],
+    group_text: str,
+    b_type: str,
+) -> Tuple[bool, bool]:
+    """
+    Identifica blocos de instrução/prompt em linguagem natural pintados com cor cromática uniforme de string literal
+    dentro de caixas de código, sem jamais destravar código executável, JSON ou literais de configuração.
+    Retorna `(is_prompt_prose, needs_inline_code_protection)`.
+    """
+    if not _has_uniform_chromatic_string_color(all_spans):
+        return (False, False)
+    stripped = group_text.strip()
+    if not stripped:
+        return (False, False)
+    if (
+        _HARD_PROMPT_CODE_RE.search(stripped)
+        or _PROMPT_PY_KEYWORD_LINE_RE.search(stripped)
+        or _PROMPT_ASSIGNMENT_LINE_RE.search(stripped)
+        or _is_pure_quoted_code_literal(stripped)
+    ):
+        return (False, False)
+    if any(pat.search(ln) for ln in stripped.splitlines() for pat in CODE_SYNTAX_PATTERNS):
+        return (False, False)
+
+    gt_words = re.findall(r"[A-Za-z]{2,}", stripped)
+    # Cabeçalhos curtos de seção dentro de prompts coloridos (ex.: 'Tasks:', 'Rules:', 'Steps to follow:', 'STRICT RULES:')
+    if len(gt_words) >= 1 and _PROMPT_SHORT_HEADER_RE.match(stripped):
+        return (True, False)
+    if b_type in ("PROSE", "DIAGRAM_LABEL"):
+        if len(gt_words) >= 2:
+            return (True, False)
+        if len(gt_words) >= 1 and _PROMPT_LIST_START_RE.match(stripped):
+            return (True, False)
+        return (False, False)
+
+    if b_type == "CODE_BLOCK":
+        probe_no_calls = _PROMPT_INLINE_CALL_RE.sub("tool", stripped)
+        plain_words = [w for w in re.findall(r"[A-Za-z]{2,}", probe_no_calls) if w != "tool"]
+        if len(plain_words) >= 4 and _is_natural_language_mono_prose(probe_no_calls):
+            return (True, True)
+    return (False, False)
+
+
+def _protect_prompt_inline_code_tokens(
+    rich_text: str,
+    protected: Dict[str, str],
+) -> Tuple[str, Dict[str, str]]:
+    """Protege chamadas de ferramentas/identificadores snake_case ou CamelCase inline em prompts via `<c id="cN">`."""
+    if not rich_text:
+        return rich_text, protected
+    next_idx = 1
+    while f"c{next_idx}" in protected:
+        next_idx += 1
+    parts = re.split(r"(<c\s+[^>]*>.*?</c>|<m\s+[^>]*>.*?</m>|<[^>]+>)", rich_text, flags=re.DOTALL)
+    out_parts: List[str] = []
+    for i, part in enumerate(parts):
+        if i % 2 == 1:
+            out_parts.append(part)
+            continue
+
+        def _wrap(m: re.Match) -> str:
+            nonlocal next_idx
+            tok = m.group(0)
+            if tok.startswith("_") or tok.endswith("_"):
+                return tok
+            cid = f"c{next_idx}"
+            next_idx += 1
+            protected[cid] = html.unescape(tok)
+            return f'<c id="{cid}">{tok}</c>'
+
+        out_parts.append(_PROMPT_INLINE_CALL_RE.sub(_wrap, part))
+    return "".join(out_parts), protected
+
+
 def _extract_single_page_blocks(
     page: pymupdf.Page,
     page_num: int,
@@ -449,6 +733,8 @@ def _extract_single_page_blocks(
             if (_mx - _mn) <= 0.06 and 0.85 <= _mn <= 0.995:
                 _code_bg_boxes.append(pymupdf.Rect(_r))
 
+    logical_groups = _split_code_box_prompt_groups(logical_groups, _code_bg_boxes)
+
     # Pré-classificação leve para identificar quais caixas de fundo cinza abrigam código-fonte real (`CODE_BLOCK`)
     _pre_classified: List[Tuple[List[Dict[str, Any]], List[Dict[str, Any]], str, pymupdf.Rect, bool, str]] = []
     _boxes_with_code: set[int] = set()
@@ -474,11 +760,16 @@ def _extract_single_page_blocks(
     seq = 1
     for group, all_spans, group_text, group_rect, in_diagram, b_type in _pre_classified:
         x0, y0, x1, y1 = group_rect.x0, group_rect.y0, group_rect.x1, group_rect.y1
-        # Se um bloco predominantemente monoespaçado está dentro de uma caixa de código que já contém CODE_BLOCK,
-        # mantém o bloco travado como CODE_BLOCK (evita traduzir metade de strings Python `"""..."""`).
-        if b_type in ("PROSE", "DIAGRAM_LABEL") and _boxes_with_code:
-            _in_code_box = any(_code_bg_boxes[_bi].intersects(group_rect) for _bi in _boxes_with_code)
-            if _in_code_box:
+        _is_colored_prompt = False
+        _protect_prompt_calls = False
+        # Se um bloco predominantemente monoespaçado está dentro de uma caixa de código:
+        # - Caixas com CODE_BLOCK mantêm linhas não-cromáticas travadas como CODE_BLOCK;
+        # - Linhas puramente em linguagem natural de prompts/instruções de agente em cor cromática uniforme
+        #   de string literal (ex.: verde #50a14f dentro de `"""..."""`) são promovidas a PROSE,
+        #   protegendo chamadas de ferramentas inline (`get_income_statement(ticker)`) em tags `<c>`.
+        if b_type in ("PROSE", "DIAGRAM_LABEL", "CODE_BLOCK") and _code_bg_boxes:
+            _in_any_code_box = any(_cbox.intersects(group_rect) for _cbox in _code_bg_boxes)
+            if _in_any_code_box:
                 _tot_c = sum(len((s.get("text") or "").strip()) for s in all_spans) or 1
                 _mon_c = sum(
                     len((s.get("text") or "").strip())
@@ -486,7 +777,14 @@ def _extract_single_page_blocks(
                     if detect_font_category(s.get("font", ""), s.get("flags", 0)) == "mono"
                 )
                 if (_mon_c / _tot_c) >= 0.65:
-                    b_type = "CODE_BLOCK"
+                    _ok_prompt, _needs_call_prot = _is_colored_prompt_prose_block(all_spans, group_text, b_type)
+                    if _ok_prompt:
+                        b_type = "PROSE"
+                        _is_colored_prompt = True
+                        _protect_prompt_calls = _needs_call_prot
+                    elif b_type in ("PROSE", "DIAGRAM_LABEL") and _boxes_with_code:
+                        if any(_code_bg_boxes[_bi].intersects(group_rect) for _bi in _boxes_with_code):
+                            b_type = "CODE_BLOCK"
         if (
             b_type == "PROSE"
             and vision_zones
@@ -529,14 +827,17 @@ def _extract_single_page_blocks(
             base_italic = all(ln["italic"] for ln in group)
         base_color = _select_block_base_color(group)
         page_w = float(page.rect.width)
-        align, first_indent = _detect_alignment(
-            group,
-            [x0, y0, x1, y1],
-            in_diagram,
-            vector_regions=vector_regions,
-            page_left_margin=page_left_margin,
-            page_width=page_w,
-        )
+        if _is_colored_prompt:
+            align, first_indent = "left", 0.0
+        else:
+            align, first_indent = _detect_alignment(
+                group,
+                [x0, y0, x1, y1],
+                in_diagram,
+                vector_regions=vector_regions,
+                page_left_margin=page_left_margin,
+                page_width=page_w,
+            )
 
         rich_text, protected = _build_rich_prose_payload(
             group,
@@ -546,6 +847,8 @@ def _extract_single_page_blocks(
             base_color=base_color,
             link_rects=link_rects,
         )
+        if _protect_prompt_calls:
+            rich_text, protected = _protect_prompt_inline_code_tokens(rich_text, protected)
         if not rich_text.strip():
             continue
 

@@ -135,6 +135,112 @@ class TestPacktTocCodeAndOcrFixes(unittest.TestCase):
         self.assertFalse(any("intrinsic value" in t for t in texts))
         self.assertGreaterEqual(stats["CODE_BLOCK_LOCKED"], 2)
 
+    def test_markdown_agent_output_headings_and_bold_are_prose_not_code(self):
+        """Saídas Markdown de agentes ('### Summary', '1. **Current Ratio**: **0.8933**') devem ser PROSE; '# comment' e '**kwargs' continuam CODE_BLOCK."""
+        md_cases = [
+            "### Apple's Liquidity Ratios for the Most Recent Fiscal Year (2025)",
+            "### Summary",
+            "1. **Current Ratio**: **0.8933**",
+            "- **Significance**: Indicates that Apple has 0.8933 times the amount of current assets.",
+        ]
+        for txt in md_cases:
+            spans = [{"font": "Consolas", "flags": 0, "size": 9.0, "text": txt}]
+            self.assertEqual(
+                classify_block(spans, txt),
+                "PROSE",
+                msg=f"Esperava PROSE para saída Markdown: {txt!r}",
+            )
+
+        code_cases = [
+            "# Calculate liquidity ratio",
+            "#include <stdio.h>",
+            "def compute(**kwargs):",
+            "val = x ** 2",
+        ]
+        for txt in code_cases:
+            spans = [{"font": "Consolas", "flags": 0, "size": 9.0, "text": txt}]
+            self.assertEqual(
+                classify_block(spans, txt),
+                "CODE_BLOCK",
+                msg=f"Esperava CODE_BLOCK para código real: {txt!r}",
+            )
+
+    def test_colored_green_prompt_string_inside_code_box_is_extracted_as_prose(self):
+        """Instruções em linguagem natural em verde (string literal syntax-highlighted) dentro de caixa de código devem ser extraídas sem destravar código."""
+        doc = pymupdf.open()
+        page = doc.new_page(width=540, height=720)
+        page.draw_rect(pymupdf.Rect(72, 80, 468, 280), fill=(0.97, 0.97, 0.97), color=None)
+        green = (0x50 / 255.0, 0xA1 / 255.0, 0x4F / 255.0)
+        page.insert_text((82, 110), "- Compare current allocation to the target risk budget.", fontname="cour", fontsize=9, color=green)
+        page.insert_text((82, 128), "- Prioritize diversification and alignment with investor goals.", fontname="cour", fontsize=9, color=green)
+        page.insert_text((82, 170), 'Always explain your reasoning.""",', fontname="cour", fontsize=9, color=green)
+        page.insert_text((82, 190), 'model="gpt-4o-mini"', fontname="cour", fontsize=9, color=(0.2, 0.2, 0.2))
+
+        stats = {"SKIP": 0, "MATH_BLOCK": 0, "CODE_BLOCK_LOCKED": 0}
+        blocks = _extract_single_page_blocks(page, 1, {}, stats)
+        doc.close()
+        texts = [b["source_text"] for b in blocks]
+        self.assertTrue(any("Compare current allocation" in t for t in texts))
+        self.assertFalse(any('model="gpt-4o-mini"' in t for t in texts))
+        self.assertFalse(any('"""' in t for t in texts))
+
+    def test_colored_agent_prompt_extracts_full_instructions_and_locks_json_and_code(self):
+        """Prompts verdes completos (títulos curtos, e.g., P/E, [A | B], chamadas de tool) devem ser extraídos sem destravar JSON ou código."""
+        doc = pymupdf.open()
+        page = doc.new_page(width=540, height=720)
+        page.draw_rect(pymupdf.Rect(72, 60, 480, 420), fill=(0.97, 0.97, 0.97), color=None)
+        dark = (0x38 / 255.0, 0x3A / 255.0, 0x42 / 255.0)
+        green = (0x50 / 255.0, 0xA1 / 255.0, 0x4F / 255.0)
+
+        page.insert_text((82, 85), 'FINANCIAL_DATA_INSTRUCTIONS = """', fontname="cour", fontsize=8.5, color=dark)
+        page.insert_text((82, 98), "You are a senior financial analyst.", fontname="cour", fontsize=8.5, color=green)
+        page.insert_text((82, 122), "Tasks:", fontname="cour", fontsize=8.5, color=green)
+        page.insert_text((82, 135), "- Valuation (P/E, E/S)", fontname="cour", fontsize=8.5, color=green)
+        page.insert_text((82, 148), "1. Call get_income_statement(ticker) to fetch revenue and margins.", fontname="cour", fontsize=8.5, color=green)
+        page.insert_text((82, 161), "- VERDICT: One of [STRONG | SOLID | WEAK] (e.g., growing/declining).", fontname="cour", fontsize=8.5, color=green)
+        page.insert_text((82, 185), "{", fontname="cour", fontsize=8.5, color=green)
+        page.insert_text((82, 198), '  "ticker": "...",', fontname="cour", fontsize=8.5, color=green)
+        page.insert_text((82, 211), "}", fontname="cour", fontsize=8.5, color=green)
+        page.insert_text((82, 235), "Rules:", fontname="cour", fontsize=8.5, color=green)
+        page.insert_text((82, 248), "- Keep evidence short and specific.", fontname="cour", fontsize=8.5, color=green)
+        page.insert_text((82, 261), '"""', fontname="cour", fontsize=8.5, color=green)
+        page.insert_text((82, 285), "SELECT user_id FROM accounts;", fontname="cour", fontsize=8.5, color=green)
+        page.insert_text((82, 298), '"gpt-4o-mini"', fontname="cour", fontsize=8.5, color=green)
+        page.insert_text((82, 311), "financial_agent = Agent(model=MODEL)", fontname="cour", fontsize=8.5, color=dark)
+        page.insert_text((82, 335), 'input_user_2="Reducing equity to 50%', fontname="cour", fontsize=8.5, color=dark)
+        page.insert_text((82, 348), 'and cash to 15%."', fontname="cour", fontsize=8.5, color=green)
+        page.insert_text((82, 370), "virattt/ai-hedge-fund", fontname="cour", fontsize=8.5, color=green)
+
+        stats = {"SKIP": 0, "MATH_BLOCK": 0, "CODE_BLOCK_LOCKED": 0}
+        blocks = _extract_single_page_blocks(page, 1, {}, stats)
+        doc.close()
+
+        by_src = {b["source_text"]: b for b in blocks}
+        texts = list(by_src.keys())
+        self.assertTrue(any("You are a senior financial analyst." in t for t in texts))
+        self.assertIn("Tasks:", by_src)
+        self.assertIn("Rules:", by_src)
+        self.assertTrue(any("Valuation (P/E, E/S)" in t for t in texts))
+        self.assertTrue(any("[STRONG | SOLID | WEAK]" in t for t in texts))
+        self.assertTrue(any("Keep evidence short and specific." in t for t in texts))
+
+        # Chamada de ferramenta inline deve ser protegida em <c>
+        call_blks = [b for b in blocks if "get_income_statement(ticker)" in b["source_text"]]
+        self.assertEqual(len(call_blks), 1)
+        self.assertIn('<c id="c1">get_income_statement(ticker)</c>', call_blks[0]["source_text"])
+        self.assertEqual(call_blks[0]["protected_tokens"].get("c1"), "get_income_statement(ticker)")
+        self.assertEqual(call_blks[0]["align"], "left")
+
+        # Código executável, delimitadores, JSON, SQL, literais curtos, strings quebradas e slugs GitHub continuam travados
+        self.assertFalse(any("FINANCIAL_DATA_INSTRUCTIONS" in t for t in texts))
+        self.assertFalse(any('"""' in t for t in texts))
+        self.assertFalse(any('"ticker"' in t for t in texts))
+        self.assertFalse(any("SELECT user_id" in t for t in texts))
+        self.assertFalse(any("gpt-4o-mini" in t for t in texts))
+        self.assertFalse(any("financial_agent = Agent" in t for t in texts))
+        self.assertFalse(any("and cash to 15%" in t for t in texts))
+        self.assertFalse(any("virattt/ai-hedge-fund" in t for t in texts))
+
 
 if __name__ == "__main__":
     unittest.main()

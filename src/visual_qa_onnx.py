@@ -161,9 +161,16 @@ def score_page_pair_arrays(
     defects = {name: round(float(p), 4) for name, p in zip(defect_names, probs)}
     top_idx = int(np.argmax(probs))
     max_score = round(float(probs[top_idx]), 4)
+    struct_pairs = [(name, float(p)) for name, p in zip(defect_names, probs) if name != "weight_or_font_mismatch"]
+    if struct_pairs:
+        s_name, s_score = max(struct_pairs, key=lambda kv: kv[1])
+    else:
+        s_name, s_score = defect_names[top_idx], float(probs[top_idx])
     return {
         "max_score": max_score,
         "top_defect": defect_names[top_idx],
+        "structural_max_score": round(float(s_score), 4),
+        "structural_top_defect": s_name,
         "is_flagged": max_score >= eff_thr,
         "threshold": round(eff_thr, 3),
         "defects": defects,
@@ -216,6 +223,15 @@ def audit_pdf_visual_anomalies(
             for pi, row_p in zip(chunk_idx, probs):
                 top_idx = int(np.argmax(row_p))
                 max_sc = float(row_p[top_idx])
+                struct_pairs = [
+                    (name, float(p))
+                    for name, p in zip(defect_names, row_p)
+                    if name != "weight_or_font_mismatch"
+                ]
+                if struct_pairs:
+                    s_name, s_sc = max(struct_pairs, key=lambda kv: kv[1])
+                else:
+                    s_name, s_sc = defect_names[top_idx], max_sc
                 active = {
                     name: round(float(p), 4)
                     for name, p in zip(defect_names, row_p)
@@ -226,16 +242,18 @@ def audit_pdf_visual_anomalies(
                         "page": pi + 1,
                         "max_score": round(max_sc, 4),
                         "top_defect": defect_names[top_idx],
-                        "is_flagged": max_sc >= eff_thr,
+                        "structural_max_score": round(s_sc, 4),
+                        "structural_top_defect": s_name,
+                        "is_flagged": s_sc >= eff_thr,
                         "active_defects": active,
                     }
                 )
 
     elapsed_s = round(time.perf_counter() - t0, 2)
-    # Limiar adaptativo relativo ao próprio livro: compensa diferenças globais de
-    # espessura entre a fonte original da editora (ex.: MinionPro) e a fonte Unicode PT-BR.
+    # Limiar adaptativo sobre os defeitos estruturais (exclui weight_or_font_mismatch, que
+    # dispara globalmente em editoras como Packt/O'Reilly pela troca de família tipográfica).
     if len(results) >= 10:
-        all_scores = np.array([r["max_score"] for r in results], dtype=np.float64)
+        all_scores = np.array([r["structural_max_score"] for r in results], dtype=np.float64)
         book_median = float(np.median(all_scores))
         book_iqr = float(np.percentile(all_scores, 75) - np.percentile(all_scores, 25))
         adaptive_thr = max(eff_thr, min(0.95, book_median + max(0.06, 1.25 * book_iqr)))
@@ -243,10 +261,10 @@ def audit_pdf_visual_anomalies(
         adaptive_thr = eff_thr
 
     for r in results:
-        r["is_flagged"] = bool(r["max_score"] >= adaptive_thr)
+        r["is_flagged"] = bool(r["structural_max_score"] >= adaptive_thr)
 
     flagged = [r for r in results if r["is_flagged"]]
-    results.sort(key=lambda r: r["max_score"], reverse=True)
+    results.sort(key=lambda r: (r["structural_max_score"], r["max_score"]), reverse=True)
     return {
         "available": True,
         "pages_scanned": len(results),

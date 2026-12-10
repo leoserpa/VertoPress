@@ -27,6 +27,7 @@ from .image_region_merger import (
     attach_container_boxes_to_regions,
     mark_hybrid_vector_overlapped_regions,
     merge_ocr_regions_inside_closed_boxes,
+    trim_regions_against_yolo_icons,
 )
 from .image_ocr_rapid import (
     _detect_bold_stroke,
@@ -582,6 +583,7 @@ def _detect_text_regions_ocr(
         )
 
     if not is_cover and merged_regions:
+        trim_regions_against_yolo_icons(merged_regions, img_rgb)
         attach_container_boxes_to_regions(img_rgb, merged_regions, structural_mask=structural_mask)
 
     # Propagação de alinhamento à esquerda entre irmãos verticalmente empilhados com a mesma margem esquerda:
