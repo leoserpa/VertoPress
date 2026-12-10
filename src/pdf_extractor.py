@@ -275,8 +275,10 @@ def _promote_contrasting_medium_fonts_to_bold(text_dict: Dict[str, Any]) -> None
             sp["flags"] = int(sp.get("flags", 0)) | 16
 
 
+_FSTRING_VAR_RE = re.compile(r"\{[A-Za-z_][A-Za-z0-9_.\-]{0,40}\}")
+_PROMPT_INLINE_URL_RE = re.compile(r"https?://[^\s\"'<>)\]]*[^\s\"'<>)\].,;:!?]")
 _HARD_PROMPT_CODE_RE = re.compile(
-    r'"""|\'\'\'|[{};\\`~]|->|=>|::|==|!=|<=|>=|\+=|-=|https?://|"[A-Za-z0-9_\-]+"\s*:'
+    r'"""|\'\'\'|[{};\\`~]|->|=>|::|==|!=|<=|>=|\+=|-=|"[A-Za-z0-9_\-]+"\s*:'
 )
 _PROMPT_PY_KEYWORD_LINE_RE = re.compile(
     r"(?m)^\s*(?:def|class|import|from\s+\S+\s+import|return|yield|raise|pass|break|continue|else\s*:|elif\s+|try\s*:|except\b|finally\s*:|with\s+.+\s+as\s+|async\s+def|await\s+\w+\(|SELECT\s+|INSERT\s+INTO|UPDATE\s+|DELETE\s+FROM|CREATE\s+TABLE)\b"
@@ -285,17 +287,53 @@ _PROMPT_ASSIGNMENT_LINE_RE = re.compile(r"(?m)^\s*[A-Za-z_][A-Za-z0-9_]*\s*=\s*"
 _PROMPT_SHORT_HEADER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9\s\-&/]{0,42}:$")
 _PROMPT_LIST_START_RE = re.compile(r"^\s*(?:[-*•]\s+|\d+[.)]\s+|#{2,6}\s+)")
 _PROMPT_INLINE_CALL_RE = re.compile(
-    r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\([^()\n]{0,100}\)"
+    r"\{[A-Za-z_][A-Za-z0-9_.\-]{0,40}\}"
+    r"|https?://(?:(?!&(?:quot|lt|gt|#x27);)[^\s\"'<>)\]])+"
+    r"|\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\([^()\n]{0,100}\)"
     r"|\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b"
     r"|\b[A-Z][a-z]+(?:[A-Z][A-Za-z0-9]+)+\b"
 )
+_TRIPLE_QUOTE_OPEN_PROSE_RE = re.compile(
+    r'^(\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*=\s*)?[frbuFRBU]?(?:"""|\'\'\'))(\S.*)$',
+    re.DOTALL,
+)
+_TRIPLE_QUOTE_CLOSE_PROSE_RE = re.compile(
+    r'^(.*\S)((?:"""|\'\'\')\s*,?\s*\)?\s*)$',
+    re.DOTALL,
+)
+_DARK_JSON_KV_PROSE_RE = re.compile(
+    r'^(\s*"[^"\n]{1,60}"\s*:\s*")((?:[^"\\]|\\u[0-9a-fA-F]{4})+)("\s*,?\s*)$',
+    re.DOTALL,
+)
+_DARK_DICT_CONTENT_RE = re.compile(
+    r'^(\s*\{[^{}\n]{0,90}[\'"]content[\'"]\s*:\s*[\'"])(.+?)([\'"]\s*\}\s*,?\s*)$',
+    re.DOTALL,
+)
+_DARK_JSON_ARR_FULL_RE = re.compile(r'^(\s*")((?:[^"\\{}]|\\u[0-9a-fA-F]{4})+?)("\s*,?\s*)$', re.DOTALL)
+_DARK_JSON_ARR_OPEN_RE = re.compile(r'^(\s*")((?:[^"\\{}]|\\u[0-9a-fA-F]{4}){18,})$', re.DOTALL)
+_DARK_JSON_ARR_CLOSE_RE = re.compile(r'^((?:[^"\\{}]|\\u[0-9a-fA-F]{4}){10,}?)("\s*,?\s*)$', re.DOTALL)
+_DARK_JSON_STRUCT_ONLY_RE = re.compile(r"^\s*[\{\}\[\]],?\s*$")
+_DARK_JSON_KEY_LINE_RE = re.compile(r'^\s*"[^"\n]{1,60}"\s*:')
 
 
-def _has_uniform_chromatic_string_color(spans: List[Dict[str, Any]]) -> bool:
-    """Retorna True se todos os spans visíveis compartilham uma mesma cor cromática de string literal (ex.: verde #50a14f)."""
+def _strip_prompt_fstring_and_urls(txt: str) -> str:
+    """Remove placeholders simples `{var}` e URLs inline antes de validar sintaxe de código em prompts."""
+    out = _FSTRING_VAR_RE.sub("var", txt)
+    out = _PROMPT_INLINE_URL_RE.sub("url", out)
+    return out
+
+
+def _has_uniform_chromatic_string_color(
+    spans: List[Dict[str, Any]],
+    allow_fstring_var_spans: bool = True,
+) -> bool:
+    """Retorna True se os spans visíveis compartilham uma mesma cor cromática de string literal (ex.: verde #50a14f), permitindo spans de placeholder `{var}` em f-strings."""
     rgb_list: List[Tuple[int, int, int]] = []
     for sp in spans:
-        if not (sp.get("text") or "").strip():
+        st = (sp.get("text") or "").strip()
+        if not st:
+            continue
+        if allow_fstring_var_spans and _FSTRING_VAR_RE.fullmatch(st):
             continue
         col_int = int(sp.get("color", 0) or 0)
         r_c = (col_int >> 16) & 255
@@ -311,6 +349,40 @@ def _has_uniform_chromatic_string_color(spans: List[Dict[str, Any]]) -> bool:
         abs(r - r0) <= 25 and abs(g - g0) <= 25 and abs(b - b0) <= 25
         for r, g, b in rgb_list[1:]
     )
+
+
+def _is_triple_quote_boundary_prompt_line(ln: Dict[str, Any]) -> bool:
+    """Detecta linha de abertura/fechamento `\"\"\"` que traz prosa em cor cromática de string (ex.: `input_user_1 = \"\"\"Current Market Situation:` ou `What rebalancing action should I take?\"\"\"`)."""
+    txt = (ln.get("text") or "").strip()
+    if '"""' not in txt and "'''" not in txt:
+        return False
+    # Exige ao menos um span cromático com prosa real
+    has_chromatic_prose = False
+    for sp in ln.get("spans", []):
+        st = (sp.get("text") or "").strip()
+        if not st:
+            continue
+        col_int = int(sp.get("color", 0) or 0)
+        r_c, g_c, b_c = (col_int >> 16) & 255, (col_int >> 8) & 255, col_int & 255
+        if (max(r_c, g_c, b_c) - min(r_c, g_c, b_c)) >= 40 and len(re.findall(r"[A-Za-z]{2,}", st)) >= 2:
+            has_chromatic_prose = True
+            break
+    if not has_chromatic_prose:
+        return False
+    inner = txt
+    m_open = _TRIPLE_QUOTE_OPEN_PROSE_RE.match(inner)
+    if m_open:
+        inner = m_open.group(2).strip()
+    m_close = _TRIPLE_QUOTE_CLOSE_PROSE_RE.match(inner)
+    if m_close:
+        inner = m_close.group(1).strip()
+    if not inner or inner == txt:
+        return False
+    cleaned_inner = _strip_prompt_fstring_and_urls(inner)
+    if _HARD_PROMPT_CODE_RE.search(cleaned_inner) or _PROMPT_PY_KEYWORD_LINE_RE.search(cleaned_inner):
+        return False
+    words = re.findall(r"[A-Za-z]{2,}", cleaned_inner)
+    return len(words) >= 2
 
 
 def _is_pure_quoted_code_literal(txt: str) -> bool:
@@ -363,14 +435,16 @@ def _split_code_box_prompt_groups(
                 return False
             if not _has_uniform_chromatic_string_color(ln.get("spans", [])):
                 return False
-            if _HARD_PROMPT_CODE_RE.search(txt) or _PROMPT_PY_KEYWORD_LINE_RE.search(txt):
+            cleaned_txt = _strip_prompt_fstring_and_urls(txt)
+            if _HARD_PROMPT_CODE_RE.search(cleaned_txt) or _PROMPT_PY_KEYWORD_LINE_RE.search(cleaned_txt):
                 return False
-            if _PROMPT_ASSIGNMENT_LINE_RE.search(txt) or _is_pure_quoted_code_literal(txt):
+            if _PROMPT_ASSIGNMENT_LINE_RE.search(cleaned_txt) or _is_pure_quoted_code_literal(cleaned_txt):
                 return False
             return True
 
         flags = [_is_pure_prompt_str_line(ln) for ln in group]
-        if not any(flags):
+        tq_flags = [_is_triple_quote_boundary_prompt_line(ln) for ln in group]
+        if not any(flags) and not any(tq_flags):
             out_groups.append(group)
             continue
 
@@ -381,6 +455,7 @@ def _split_code_box_prompt_groups(
             all(flags)
             and out_groups
             and not _is_pure_prompt_str_line(out_groups[-1][-1])
+            and not _is_triple_quote_boundary_prompt_line(out_groups[-1][-1])
         ):
             prev_last = out_groups[-1][-1]
             cur_first = group[0]
@@ -411,7 +486,7 @@ def _split_code_box_prompt_groups(
         if (
             all(flags)
             and out_groups
-            and all(_is_pure_prompt_str_line(ln) for ln in out_groups[-1])
+            and all(_is_pure_prompt_str_line(ln) or _is_triple_quote_boundary_prompt_line(ln) for ln in out_groups[-1])
         ):
             prev_last = out_groups[-1][-1]
             cur_first = group[0]
@@ -428,6 +503,7 @@ def _split_code_box_prompt_groups(
                 and -1.0 <= v_gap <= line_h * 1.15
                 and prev_txt_end
                 and prev_txt_end[-1] not in ".!?:;)"
+                and not prev_txt_end.endswith(('"""', "'''", '""",', "''',"))
                 and not _PROMPT_LIST_START_RE.match(cur_txt_start)
                 and not _PROMPT_SHORT_HEADER_RE.match(cur_txt_start)
             ):
@@ -438,9 +514,19 @@ def _split_code_box_prompt_groups(
             out_groups.append(group)
             continue
 
-        # Mantém continuações em minúscula de meio de frase presas à linha de código/JSON imediatamente anterior
-        for _i in range(1, len(flags)):
-            if flags[_i] and not flags[_i - 1]:
+        # Classifica cada linha em: 'code', 'tq' (abertura/fechamento """ com prosa), ou 'str' (linha puramente cromática)
+        tags: List[str] = []
+        for is_str, is_tq in zip(flags, tq_flags):
+            if is_tq:
+                tags.append("tq")
+            elif is_str:
+                tags.append("str")
+            else:
+                tags.append("code")
+
+        # Mantém continuações em minúscula de meio de frase presas à linha imediatamente anterior
+        for _i in range(1, len(tags)):
+            if tags[_i] == "str" and tags[_i - 1] in ("code", "tq"):
                 _prev_t = (group[_i - 1].get("text") or "").strip()
                 _cur_t = (group[_i].get("text") or "").strip()
                 _prev_clean_opener = _prev_t.endswith(('"""', "'''", "(", "[", "{", ",", ":")) and "//" not in _prev_t
@@ -453,17 +539,23 @@ def _split_code_box_prompt_groups(
                     and not _cur_is_param_doc
                     and not _cur_is_quoted_line
                 ):
-                    flags[_i] = False
+                    tags[_i] = tags[_i - 1]
 
-        runs: List[Tuple[bool, List[Dict[str, Any]]]] = []
-        for ln, is_str in zip(group, flags):
-            if runs and runs[-1][0] == is_str:
+        runs: List[Tuple[str, List[Dict[str, Any]]]] = []
+        for ln, tag in zip(group, tags):
+            if tag == "tq":
+                # Cada linha de fronteira """ abre seu próprio bloco (exceto continuação minúscula já marcada como 'tq')
+                if runs and runs[-1][0] == "tq" and not _is_triple_quote_boundary_prompt_line(ln):
+                    runs[-1][1].append(ln)
+                else:
+                    runs.append(("tq", [ln]))
+            elif runs and runs[-1][0] == tag:
                 runs[-1][1].append(ln)
             else:
-                runs.append((is_str, [ln]))
+                runs.append((tag, [ln]))
 
-        for is_str, run in runs:
-            if not is_str or len(run) < 2:
+        for tag, run in runs:
+            if tag != "str" or len(run) < 2:
                 out_groups.append(run)
                 continue
             sub: List[Dict[str, Any]] = [run[0]]
@@ -479,6 +571,65 @@ def _split_code_box_prompt_groups(
                     sub.append(ln)
             if sub:
                 out_groups.append(sub)
+    return out_groups
+
+
+def _split_dark_box_json_groups(
+    logical_groups: List[List[Dict[str, Any]]],
+    dark_bg_boxes: List[pymupdf.Rect],
+) -> List[List[Dict[str, Any]]]:
+    """
+    Em caixas escuras de saída de LLM contendo JSON ou dict Python (`"highlights": [ ... ]`,
+    `"conversation_summary": "..."`, `{'role': 'assistant', 'content': '...'}`), separa cada
+    item lógico de JSON mantendo linhas quebradas da mesma string unidas no mesmo grupo.
+    """
+    if not dark_bg_boxes:
+        return logical_groups
+    out_groups: List[List[Dict[str, Any]]] = []
+    for group in logical_groups:
+        if len(group) < 2:
+            out_groups.append(group)
+            continue
+        g_rect = pymupdf.Rect(
+            min(ln["bbox"][0] for ln in group),
+            min(ln["bbox"][1] for ln in group),
+            max(ln["bbox"][2] for ln in group),
+            max(ln["bbox"][3] for ln in group),
+        )
+        if not any(db.intersects(g_rect) for db in dark_bg_boxes):
+            out_groups.append(group)
+            continue
+        texts = [(ln.get("text") or "").strip() for ln in group]
+        has_json_struct = any(
+            _DARK_JSON_STRUCT_ONLY_RE.match(t) or _DARK_JSON_KEY_LINE_RE.match(t) or _DARK_DICT_CONTENT_RE.match(t)
+            for t in texts
+        )
+        if not has_json_struct:
+            out_groups.append(group)
+            continue
+
+        sub: List[Dict[str, Any]] = [group[0]]
+        for ln in group[1:]:
+            cur_t = (ln.get("text") or "").strip()
+            prev_t = (sub[-1].get("text") or "").strip()
+            prev_closed = (
+                bool(_DARK_JSON_STRUCT_ONLY_RE.match(prev_t))
+                or prev_t.endswith(("{", "[", '",', '"', "}", "]", "},", "],"))
+                or bool(re.search(r":\s*(?:-?\d+(?:\.\d+)?|true|false|null),?\s*$", prev_t))
+            )
+            cur_new_item = (
+                bool(_DARK_JSON_STRUCT_ONLY_RE.match(cur_t))
+                or bool(_DARK_JSON_KEY_LINE_RE.match(cur_t))
+                or bool(_DARK_DICT_CONTENT_RE.match(cur_t))
+                or (cur_t.startswith('"') and prev_closed)
+            )
+            if cur_new_item or bool(_DARK_JSON_STRUCT_ONLY_RE.match(prev_t)) or prev_t.endswith(("{", "[")):
+                out_groups.append(sub)
+                sub = [ln]
+            else:
+                sub.append(ln)
+        if sub:
+            out_groups.append(sub)
     return out_groups
 
 
@@ -529,6 +680,187 @@ def _split_dark_box_react_groups(
     return out_groups
 
 
+def _match_triple_quote_boundary_prompt(
+    all_spans: List[Dict[str, Any]],
+    group_text: str,
+) -> Optional[Tuple[str, str]]:
+    """
+    Se o bloco é uma linha/parágrafo de fronteira `\"\"\"` com prosa verde (ex.: `input_user_1 = \"\"\"Current Market Situation:`
+    ou `What rebalancing action should I take?\"\"\"`), retorna `(prefix_to_protect, suffix_to_protect)` para
+    proteger deterministicamente os delimitadores em `<c>` sem jamais quebrar sintaxe Python.
+    """
+    raw = group_text
+    if '"""' not in raw and "'''" not in raw:
+        return None
+    has_chromatic_prose = False
+    for sp in all_spans:
+        st = (sp.get("text") or "").strip()
+        if not st:
+            continue
+        col_int = int(sp.get("color", 0) or 0)
+        r_c, g_c, b_c = (col_int >> 16) & 255, (col_int >> 8) & 255, col_int & 255
+        if (max(r_c, g_c, b_c) - min(r_c, g_c, b_c)) >= 40 and len(re.findall(r"[A-Za-z]{2,}", st)) >= 2:
+            has_chromatic_prose = True
+            break
+    if not has_chromatic_prose:
+        return None
+
+    prefix = ""
+    suffix = ""
+    inner = raw
+    m_open = _TRIPLE_QUOTE_OPEN_PROSE_RE.match(inner)
+    if m_open:
+        prefix = m_open.group(1)
+        inner = m_open.group(2)
+    m_close = _TRIPLE_QUOTE_CLOSE_PROSE_RE.match(inner)
+    if m_close:
+        inner = m_close.group(1)
+        suffix = m_close.group(2)
+    inner_stripped = inner.strip()
+    if not inner_stripped or (not prefix and not suffix):
+        return None
+    cleaned = _strip_prompt_fstring_and_urls(inner_stripped)
+    if (
+        _HARD_PROMPT_CODE_RE.search(cleaned)
+        or _PROMPT_PY_KEYWORD_LINE_RE.search(cleaned)
+        or _PROMPT_ASSIGNMENT_LINE_RE.search(cleaned)
+    ):
+        return None
+    if any(pat.search(ln) for ln in cleaned.splitlines() for pat in CODE_SYNTAX_PATTERNS):
+        return None
+    probe_no_calls = _PROMPT_INLINE_CALL_RE.sub("tool", cleaned)
+    plain_words = [w for w in re.findall(r"[A-Za-z]{2,}", probe_no_calls) if w != "tool"]
+    if len(plain_words) >= 3 and _is_natural_language_mono_prose(probe_no_calls):
+        return (prefix, suffix)
+    if len(plain_words) >= 2 and _PROMPT_SHORT_HEADER_RE.match(cleaned):
+        return (prefix, suffix)
+    return None
+
+
+def _match_dark_box_json_prose(group_text: str) -> Optional[Tuple[str, str]]:
+    """
+    Em caixas escuras de resposta JSON/dict de LLM, identifica campos/itens cujos VALORES são prosa
+    em inglês traduzível (>= 3 palavras) e retorna `(prefix_to_protect, suffix_to_protect)` para
+    envolver chaves, aspas e vírgulas em `<c>`, preservando 100% da sintaxe JSON/dict intacta.
+    """
+    raw = group_text.rstrip("\n")
+    stripped = raw.strip()
+    if not stripped or _DARK_JSON_STRUCT_ONLY_RE.match(stripped):
+        return None
+    # Rejeita JSON escapado aninhado (`\"market\": ...`) ou código executável
+    if '\\"' in stripped or _PROMPT_PY_KEYWORD_LINE_RE.search(stripped):
+        return None
+
+    for pat, min_words in (
+        (_DARK_DICT_CONTENT_RE, 4),
+        (_DARK_JSON_KV_PROSE_RE, 3),
+        (_DARK_JSON_ARR_FULL_RE, 3),
+        (_DARK_JSON_ARR_OPEN_RE, 4),
+        (_DARK_JSON_ARR_CLOSE_RE, 3),
+    ):
+        m = pat.match(raw)
+        if not m:
+            continue
+        if pat is _DARK_JSON_ARR_OPEN_RE:
+            prefix, val, suffix = m.group(1), m.group(2), ""
+        elif pat is _DARK_JSON_ARR_CLOSE_RE:
+            prefix, val, suffix = "", m.group(1), m.group(2)
+        else:
+            prefix, val, suffix = m.group(1), m.group(2), m.group(3)
+        # Em itens de array, garante que não é um campo chave:valor não casado
+        if pat in (_DARK_JSON_ARR_FULL_RE, _DARK_JSON_ARR_OPEN_RE, _DARK_JSON_ARR_CLOSE_RE) and '":' in val:
+            continue
+        val_clean = val.replace("\\u2019", "'").replace("\\u2018", "'").replace("\\n", " ")
+        words = re.findall(r"[A-Za-z]{2,}", val_clean)
+        if len(words) < min_words:
+            continue
+        # Evita valores puramente técnicos/URLs/paths/identificadores
+        if re.search(r"https?://|/[a-z0-9_\-]+/|_[a-z0-9]+", val_clean):
+            continue
+        return (prefix, suffix)
+    return None
+
+
+def _apply_boundary_delim_protection(
+    rich_text: str,
+    protected: Dict[str, str],
+    prefix_raw: str,
+    suffix_raw: str,
+) -> Tuple[str, Dict[str, str]]:
+    """Envolve deterministicamente prefixo/sufixo sintático (`"key": "`, `input_user_1 = \"\"\"`, `\",`) em `<c id="cN">` preservando indentação."""
+    next_idx = 1
+    while f"c{next_idx}" in protected:
+        next_idx += 1
+
+    out = rich_text
+    if prefix_raw:
+        # Preserva espaços iniciais reais com NBSP para manter a indentação exata no insert_htmlbox
+        lead_spaces = len(prefix_raw) - len(prefix_raw.lstrip(" "))
+        nbsp_prefix = "\u00a0" * lead_spaces
+        core_prefix = prefix_raw.lstrip(" ")
+        esc_prefix = html.escape(core_prefix)
+        # Trata caso onde _build_rich_prose_payload já envolveu o prefixo (ou parte dele) em `<span style="color:#HEX">...</span>`
+        plain_out = re.sub(r"<[^>]+>", "", out)
+        if plain_out.startswith(esc_prefix) or plain_out.lstrip().startswith(esc_prefix):
+            # Remove tags apenas se cobrirem exatamente o prefixo de código (ex.: `<span style="color:#383a42">input_user_1 = </span>&quot;&quot;&quot;`)
+            m_span = re.match(r'^(\s*<span\s+style="color:(#[0-9a-fA-F]{6})">)(.*?)(</span>)(.*)$', out, re.DOTALL)
+            if m_span and (m_span.group(3) + m_span.group(5)).startswith(esc_prefix):
+                sp_col = m_span.group(2)
+                sp_txt = m_span.group(3)
+                rest_after_span = m_span.group(5)
+                rem_len = len(esc_prefix) - len(sp_txt)
+                if rem_len >= 0:
+                    c1 = f"c{next_idx}"
+                    next_idx += 1
+                    protected[c1] = html.unescape(sp_txt)
+                    part1 = f'{nbsp_prefix}<span style="color:{sp_col}"><c id="{c1}">{sp_txt}</c></span>'
+                    if rem_len > 0:
+                        rem_esc = rest_after_span[:rem_len]
+                        c2 = f"c{next_idx}"
+                        next_idx += 1
+                        protected[c2] = html.unescape(rem_esc)
+                        out = f'{part1}<c id="{c2}">{rem_esc}</c>{rest_after_span[rem_len:]}'
+                    else:
+                        out = f"{part1}{rest_after_span}"
+            elif out.lstrip().startswith(esc_prefix):
+                rest = out.lstrip()[len(esc_prefix):]
+                cid = f"c{next_idx}"
+                next_idx += 1
+                protected[cid] = core_prefix
+                out = f'{nbsp_prefix}<c id="{cid}">{esc_prefix}</c>{rest}'
+
+    if suffix_raw:
+        core_suffix = suffix_raw.rstrip()
+        esc_suffix = html.escape(core_suffix)
+        m_end_span = re.match(r'^(.*)(<span\s+style="color:(#[0-9a-fA-F]{6})">)(.*?)(</span>\s*)$', out, re.DOTALL)
+        if m_end_span and (m_end_span.group(1) + m_end_span.group(4)).rstrip().endswith(esc_suffix):
+            body_before = m_end_span.group(1)
+            sp_col = m_end_span.group(3)
+            sp_txt = m_end_span.group(4)
+            rem_len = len(esc_suffix) - len(sp_txt)
+            if rem_len >= 0 and body_before.endswith(esc_suffix[:rem_len]):
+                c_end = f"c{next_idx}"
+                next_idx += 1
+                protected[c_end] = html.unescape(sp_txt)
+                part_end = f'<span style="color:{sp_col}"><c id="{c_end}">{sp_txt}</c></span>'
+                if rem_len > 0:
+                    pre_esc = esc_suffix[:rem_len]
+                    c_pre = f"c{next_idx}"
+                    next_idx += 1
+                    protected[c_pre] = html.unescape(pre_esc)
+                    out = f'{body_before[:-rem_len]}<c id="{c_pre}">{pre_esc}</c>{part_end}'
+                else:
+                    out = f"{body_before}{part_end}"
+        elif out.rstrip().endswith(esc_suffix):
+            trimmed = out.rstrip()[:-len(esc_suffix)]
+            cid = f"c{next_idx}"
+            next_idx += 1
+            protected[cid] = core_suffix
+            out = f'{trimmed}<c id="{cid}">{esc_suffix}</c>'
+
+    return out, protected
+
+
 def _is_colored_prompt_prose_block(
     all_spans: List[Dict[str, Any]],
     group_text: str,
@@ -544,25 +876,27 @@ def _is_colored_prompt_prose_block(
     stripped = group_text.strip()
     if not stripped:
         return (False, False)
+    cleaned = _strip_prompt_fstring_and_urls(stripped)
+    has_fstring_or_url = cleaned != stripped
     if (
-        _HARD_PROMPT_CODE_RE.search(stripped)
-        or _PROMPT_PY_KEYWORD_LINE_RE.search(stripped)
-        or _PROMPT_ASSIGNMENT_LINE_RE.search(stripped)
-        or _is_pure_quoted_code_literal(stripped)
+        _HARD_PROMPT_CODE_RE.search(cleaned)
+        or _PROMPT_PY_KEYWORD_LINE_RE.search(cleaned)
+        or _PROMPT_ASSIGNMENT_LINE_RE.search(cleaned)
+        or _is_pure_quoted_code_literal(cleaned)
     ):
         return (False, False)
-    if any(pat.search(ln) for ln in stripped.splitlines() for pat in CODE_SYNTAX_PATTERNS):
+    if any(pat.search(ln) for ln in cleaned.splitlines() for pat in CODE_SYNTAX_PATTERNS):
         return (False, False)
 
-    gt_words = re.findall(r"[A-Za-z]{2,}", stripped)
+    gt_words = re.findall(r"[A-Za-z]{2,}", cleaned)
     # Cabeçalhos curtos de seção dentro de prompts coloridos (ex.: 'Tasks:', 'Rules:', 'Steps to follow:', 'STRICT RULES:')
-    if len(gt_words) >= 1 and _PROMPT_SHORT_HEADER_RE.match(stripped):
-        return (True, False)
+    if len(gt_words) >= 1 and _PROMPT_SHORT_HEADER_RE.match(cleaned):
+        return (True, has_fstring_or_url)
     if b_type in ("PROSE", "DIAGRAM_LABEL"):
         if len(gt_words) >= 2:
-            return (True, False)
-        if len(gt_words) >= 1 and _PROMPT_LIST_START_RE.match(stripped):
-            return (True, False)
+            return (True, has_fstring_or_url)
+        if len(gt_words) >= 1 and _PROMPT_LIST_START_RE.match(cleaned):
+            return (True, has_fstring_or_url)
         return (False, False)
 
     if b_type == "CODE_BLOCK":
@@ -595,10 +929,15 @@ def _protect_prompt_inline_code_tokens(
             tok = m.group(0)
             if tok.startswith("_") or tok.endswith("_"):
                 return tok
+            trail = ""
+            if tok.startswith(("http://", "https://")):
+                while tok and tok[-1] in ".,;:!?":
+                    trail = tok[-1] + trail
+                    tok = tok[:-1]
             cid = f"c{next_idx}"
             next_idx += 1
             protected[cid] = html.unescape(tok)
-            return f'<c id="{cid}">{tok}</c>'
+            return f'<c id="{cid}">{tok}</c>{trail}'
 
         out_parts.append(_PROMPT_INLINE_CALL_RE.sub(_wrap, part))
     return "".join(out_parts), protected
@@ -785,6 +1124,7 @@ def _extract_single_page_blocks(
 
     logical_groups = _split_code_box_prompt_groups(logical_groups, _code_bg_boxes)
     logical_groups = _split_dark_box_react_groups(logical_groups, _dark_bg_boxes)
+    logical_groups = _split_dark_box_json_groups(logical_groups, _dark_bg_boxes)
 
     # Pré-classificação leve para identificar quais caixas de fundo cinza abrigam código-fonte real (`CODE_BLOCK`)
     _pre_classified: List[Tuple[List[Dict[str, Any]], List[Dict[str, Any]], str, pymupdf.Rect, bool, str]] = []
@@ -813,11 +1153,13 @@ def _extract_single_page_blocks(
         x0, y0, x1, y1 = group_rect.x0, group_rect.y0, group_rect.x1, group_rect.y1
         _is_colored_prompt = False
         _protect_prompt_calls = False
+        _boundary_delims: Optional[Tuple[str, str]] = None
+        raw_group_text = "\n".join(ln["text"] for ln in group)
         # Se um bloco predominantemente monoespaçado está dentro de uma caixa de código:
         # - Caixas com CODE_BLOCK mantêm linhas não-cromáticas travadas como CODE_BLOCK;
         # - Linhas puramente em linguagem natural de prompts/instruções de agente em cor cromática uniforme
-        #   de string literal (ex.: verde #50a14f dentro de `"""..."""`) são promovidas a PROSE,
-        #   protegendo chamadas de ferramentas inline (`get_income_statement(ticker)`) em tags `<c>`.
+        #   de string literal (ex.: verde #50a14f dentro de `"""..."""`), incluindo f-strings `{var}`,
+        #   URLs inline e linhas de fronteira `"""` com prosa, são promovidas a PROSE com proteção `<c>`.
         if b_type in ("PROSE", "DIAGRAM_LABEL", "CODE_BLOCK") and _code_bg_boxes:
             _in_any_code_box = any(_cbox.intersects(group_rect) for _cbox in _code_bg_boxes)
             if _in_any_code_box:
@@ -833,9 +1175,35 @@ def _extract_single_page_blocks(
                         b_type = "PROSE"
                         _is_colored_prompt = True
                         _protect_prompt_calls = _needs_call_prot
-                    elif b_type in ("PROSE", "DIAGRAM_LABEL") and _boxes_with_code:
-                        if any(_code_bg_boxes[_bi].intersects(group_rect) for _bi in _boxes_with_code):
-                            b_type = "CODE_BLOCK"
+                    else:
+                        _tq_delims = _match_triple_quote_boundary_prompt(all_spans, raw_group_text)
+                        if _tq_delims is not None:
+                            b_type = "PROSE"
+                            _is_colored_prompt = True
+                            _protect_prompt_calls = True
+                            _boundary_delims = _tq_delims
+                        elif b_type in ("PROSE", "DIAGRAM_LABEL") and _boxes_with_code:
+                            if any(_code_bg_boxes[_bi].intersects(group_rect) for _bi in _boxes_with_code):
+                                b_type = "CODE_BLOCK"
+
+        # Em caixas escuras de saída JSON/dict de LLM, extrai valores em prosa protegendo chaves/aspas em `<c>`
+        # e trava campos JSON curtos/numéricos (`"company": "Apple",`) para jamais traduzir chaves ou literais de código.
+        if b_type in ("CODE_BLOCK", "PROSE", "DIAGRAM_LABEL") and _dark_bg_boxes:
+            if any(_db.intersects(group_rect) for _db in _dark_bg_boxes):
+                _is_json_shape = (
+                    bool(_DARK_JSON_KEY_LINE_RE.match(raw_group_text))
+                    or bool(_DARK_DICT_CONTENT_RE.match(raw_group_text))
+                    or raw_group_text.lstrip().startswith('"')
+                    or raw_group_text.rstrip().endswith(('",', '"'))
+                )
+                if _is_json_shape:
+                    _json_delims = _match_dark_box_json_prose(raw_group_text)
+                    if _json_delims is not None:
+                        b_type = "PROSE"
+                        _is_colored_prompt = True
+                        _boundary_delims = _json_delims
+                    elif _DARK_JSON_KEY_LINE_RE.match(raw_group_text):
+                        b_type = "CODE_BLOCK"
         if (
             b_type == "PROSE"
             and vision_zones
@@ -898,6 +1266,13 @@ def _extract_single_page_blocks(
             base_color=base_color,
             link_rects=link_rects,
         )
+        if _boundary_delims is not None:
+            rich_text, protected = _apply_boundary_delim_protection(
+                rich_text,
+                protected,
+                _boundary_delims[0],
+                _boundary_delims[1],
+            )
         if _protect_prompt_calls:
             rich_text, protected = _protect_prompt_inline_code_tokens(rich_text, protected)
         if not rich_text.strip():

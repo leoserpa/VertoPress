@@ -822,8 +822,9 @@ _RESIDUAL_PT_STOPWORDS = frozenset({
     "suas", "não", "são", "está", "foi", "ser", "entre", "sobre", "após",
     "até", "pela", "pelo", "ou", "ao", "aos", "às",
 })
+_RESIDUAL_FSTRING_URL_RE = re.compile(r"\{[A-Za-z_][A-Za-z0-9_.\-]{0,40}\}|https?://[^\s\"'<>)\]]+")
 _RESIDUAL_CODE_LINE_RE = re.compile(
-    r'"""|\'\'\'|https?://|^\s*(?:def|class|import|from\s+\S+\s+import|return|SELECT|INSERT|UPDATE)\b|[={};]'
+    r'^\s*(?:def|class|import|from\s+\S+\s+import|return|SELECT|INSERT|UPDATE)\b|[;]|\\"'
 )
 
 
@@ -834,14 +835,16 @@ def scan_compiled_pdf_for_residual_english(
 ) -> Dict[str, Any]:
     """
     Varre automaticamente o PDF compilado em busca de linhas em prosa inglesa não traduzidas
-    dentro de caixas escuras de saída de agente, strings verdes de prompt e comentários quebrados,
-    eliminando a necessidade de folhear página por página para encontrar inglês residual.
+    dentro de caixas escuras de saída de agente, strings verdes de prompt, comentários quebrados
+    e caixas com mistura de idiomas (EN + PT-BR no mesmo quadro), eliminando a necessidade de
+    folhear página por página para encontrar inglês residual.
     """
     empty_res: Dict[str, Any] = {
         "pages_count": 0,
         "dark_box_pages": [],
         "colored_prompt_pages": [],
         "comment_pages": [],
+        "mixed_box_pages": [],
         "findings_sample": [],
     }
     if not _is_nonempty_pdf(compiled_pdf):
@@ -850,6 +853,7 @@ def scan_compiled_pdf_for_residual_english(
     dark_pages: set[int] = set()
     prompt_pages: set[int] = set()
     comment_pages: set[int] = set()
+    mixed_box_pages: set[int] = set()
     findings: List[Dict[str, Any]] = []
 
     comp_doc = pymupdf.open(str(compiled_pdf))
@@ -860,13 +864,23 @@ def scan_compiled_pdf_for_residual_english(
             page = comp_doc[p_idx]
             pno = p_idx + 1
             dark_boxes: List[pymupdf.Rect] = []
+            light_boxes: List[pymupdf.Rect] = []
             for d in page.get_drawings() or []:
                 r = d.get("rect")
                 fill = d.get("fill")
                 if r and isinstance(fill, (tuple, list)) and len(fill) >= 3:
                     dr = pymupdf.Rect(r)
-                    if dr.width >= 150.0 and dr.height >= 20.0 and max(float(fill[0]), float(fill[1]), float(fill[2])) <= 0.35:
-                        dark_boxes.append(dr)
+                    if dr.width >= 150.0 and dr.height >= 20.0:
+                        f0, f1, f2 = float(fill[0]), float(fill[1]), float(fill[2])
+                        mn_f, mx_f = min(f0, f1, f2), max(f0, f1, f2)
+                        if mx_f <= 0.35:
+                            dark_boxes.append(dr)
+                        elif dr.width >= 180.0 and dr.height >= 40.0 and (mx_f - mn_f) <= 0.06 and 0.85 <= mn_f <= 0.995:
+                            light_boxes.append(dr)
+
+            all_boxes = [("dark", db) for db in dark_boxes] + [("light", lb) for lb in light_boxes]
+            box_has_en = [False] * len(all_boxes)
+            box_has_pt = [False] * len(all_boxes)
 
             raw_dict = page.get_text("dict")
             for b in raw_dict.get("blocks", []):
@@ -877,14 +891,27 @@ def scan_compiled_pdf_for_residual_english(
                     txt = "".join(s.get("text", "") for s in spans).strip()
                     if not txt or _RESIDUAL_CODE_LINE_RE.search(txt):
                         continue
-                    words = [w.lower() for w in re.findall(r"[A-Za-zÀ-ÿ]{2,}", txt)]
-                    if len(words) < 5:
+                    probe_txt = _RESIDUAL_FSTRING_URL_RE.sub(" ", txt)
+                    # Ignora atribuições Python puras sem prosa em string tripla (ex.: `model = "gpt-4o-mini"`)
+                    if "=" in probe_txt and '"""' not in probe_txt and "'''" not in probe_txt:
+                        continue
+                    words = [w.lower() for w in re.findall(r"[A-Za-zÀ-ÿ]{2,}", probe_txt)]
+                    if len(words) < 4:
                         continue
                     en_hits = sum(1 for w in words if w in _RESIDUAL_EN_STOPWORDS)
                     pt_hits = sum(1 for w in words if w in _RESIDUAL_PT_STOPWORDS)
-                    if en_hits < 2 or pt_hits > 0:
-                        continue
                     lr = pymupdf.Rect(ln.get("bbox", (0, 0, 0, 0)))
+
+                    # Rastreia mistura de idiomas dentro da mesma caixa escura ou clara
+                    for bi, (_, brect) in enumerate(all_boxes):
+                        if brect.intersects(lr):
+                            if pt_hits >= 1 and pt_hits >= en_hits:
+                                box_has_pt[bi] = True
+                            elif en_hits >= 2 and pt_hits == 0 and len(words) >= 5:
+                                box_has_en[bi] = True
+
+                    if en_hits < 2 or pt_hits > 0 or len(words) < 5:
+                        continue
                     cols = {int(s.get("color", 0) or 0) for s in spans if (s.get("text") or "").strip()}
                     kind = None
                     if any(db.intersects(lr) for db in dark_boxes):
@@ -904,21 +931,25 @@ def scan_compiled_pdf_for_residual_english(
                     ):
                         comment_pages.add(pno)
                         kind = "comment"
-                    if kind and len(findings) < 30:
+                    if kind and len(findings) < 40:
                         findings.append({
                             "page": pno,
                             "kind": kind,
                             "text_sample": txt[:90],
                         })
+
+            if any(box_has_en[bi] and box_has_pt[bi] for bi in range(len(all_boxes))):
+                mixed_box_pages.add(pno)
     finally:
         comp_doc.close()
 
-    all_pages = dark_pages | prompt_pages | comment_pages
+    all_pages = dark_pages | prompt_pages | comment_pages | mixed_box_pages
     return {
         "pages_count": len(all_pages),
         "dark_box_pages": sorted(dark_pages),
         "colored_prompt_pages": sorted(prompt_pages),
         "comment_pages": sorted(comment_pages),
+        "mixed_box_pages": sorted(mixed_box_pages),
         "findings_sample": findings,
     }
 

@@ -182,7 +182,10 @@ class TestPacktTocCodeAndOcrFixes(unittest.TestCase):
         texts = [b["source_text"] for b in blocks]
         self.assertTrue(any("Compare current allocation" in t for t in texts))
         self.assertFalse(any('model="gpt-4o-mini"' in t for t in texts))
-        self.assertFalse(any('"""' in t for t in texts))
+        # Linha de fechamento `Always explain your reasoning.""",` agora é extraída com `""",` protegido em <c>
+        closing_blks = [b for b in blocks if "Always explain your reasoning." in b["source_text"]]
+        self.assertEqual(len(closing_blks), 1)
+        self.assertIn('""",', closing_blks[0]["protected_tokens"].values())
 
     def test_colored_agent_prompt_extracts_full_instructions_and_locks_json_and_code(self):
         """Prompts verdes completos (títulos curtos, e.g., P/E, [A | B], chamadas de tool) devem ser extraídos sem destravar JSON ou código."""
@@ -288,6 +291,81 @@ class TestPacktTocCodeAndOcrFixes(unittest.TestCase):
             self.assertIn(1, res["dark_box_pages"])
             self.assertIn(1, res["comment_pages"])
             self.assertEqual(res["pages_count"], 1)
+
+    def test_fstring_url_triple_quote_and_dark_box_json_values_are_extracted_safely(self):
+        """Prompts f-string `{var}`, URLs inline, linhas de fronteira `\"\"\"` e valores JSON/dict em caixas escuras devem ser extraídos com `<c>` sem quebrar sintaxe."""
+        from src.verifier_pdf_scans import scan_compiled_pdf_for_residual_english
+        import tempfile
+        from pathlib import Path
+
+        doc = pymupdf.open()
+        page = doc.new_page(width=540, height=720)
+        dark_bg = (0.16, 0.17, 0.21)
+        light_bg = (0.97, 0.97, 0.97)
+        white = (0.97, 0.97, 0.95)
+        green = (0x50 / 255.0, 0xA1 / 255.0, 0x4F / 255.0)
+        dark_ink = (0x38 / 255.0, 0x3A / 255.0, 0x42 / 255.0)
+        red_ink = (0xE4 / 255.0, 0x56 / 255.0, 0x49 / 255.0)
+
+        # Caixa clara: f-string com {var}, URL inline e fronteiras """
+        page.draw_rect(pymupdf.Rect(72, 50, 480, 220), fill=light_bg, color=None)
+        page.insert_text((82, 72), "input_user_1 = ", fontname="cour", fontsize=8.0, color=dark_ink)
+        page.insert_text((154, 72), '"""Current Market Situation:', fontname="cour", fontsize=8.0, color=green)
+        page.insert_text((82, 96), 'f"Get news between ', fontname="cour", fontsize=8.0, color=green)
+        page.insert_text((174, 96), "{two_days_ago}", fontname="cour", fontsize=8.0, color=red_ink)
+        page.insert_text((242, 96), ' and today."', fontname="cour", fontsize=8.0, color=green)
+        page.insert_text((82, 120), '"Use only this resource: https://www.reuters.com/."', fontname="cour", fontsize=8.0, color=green)
+        page.insert_text((82, 144), 'What rebalancing action should I take?"""', fontname="cour", fontsize=8.0, color=green)
+        page.insert_text((82, 168), '"""', fontname="cour", fontsize=8.0, color=green)
+        page.insert_text((82, 192), 'model = "gpt-4o-mini"', fontname="cour", fontsize=8.0, color=dark_ink)
+
+        # Caixa escura: JSON e dict Python de resposta de LLM (misturando PT e EN para testar mixed_box_pages)
+        page.draw_rect(pymupdf.Rect(72, 260, 480, 460), fill=dark_bg, color=None)
+        page.insert_text((82, 282), "{", fontname="cour", fontsize=8.0, color=white)
+        page.insert_text((82, 296), '  "company": "Apple",', fontname="cour", fontsize=8.0, color=white)
+        page.insert_text((82, 310), '  "conversation_summary": "The conversation tracked portfolio rebalancing across markets.",', fontname="cour", fontsize=8.0, color=white)
+        page.insert_text((82, 324), '  "trajectory": "[ { \\"market\\": \\"high\\" } ]",', fontname="cour", fontsize=8.0, color=white)
+        page.insert_text((82, 338), '  "highlights": [', fontname="cour", fontsize=8.0, color=white)
+        page.insert_text((82, 352), '    "Revenue increased 6% year-over-year to $98.7 billion",', fontname="cour", fontsize=8.0, color=white)
+        page.insert_text((82, 366), '    "A liquidez em caixa deve ser equilibrada com cuidado para preservar flexibilidade"', fontname="cour", fontsize=8.0, color=white)
+        page.insert_text((82, 380), "  ]", fontname="cour", fontsize=8.0, color=white)
+        page.insert_text((82, 394), "}", fontname="cour", fontsize=8.0, color=white)
+        page.insert_text((82, 420), "{'role': 'assistant', 'content': 'The winner of the 2022 World Cup was Argentina.'}", fontname="cour", fontsize=8.0, color=white)
+
+        stats = {"SKIP": 0, "MATH_BLOCK": 0, "CODE_BLOCK_LOCKED": 0}
+        blocks = _extract_single_page_blocks(page, 1, {}, stats)
+
+        # Verifica prompts coloridos (f-string, URL, fronteiras """)
+        self.assertTrue(any("Current Market Situation:" in b["source_text"] for b in blocks))
+        self.assertTrue(any("{two_days_ago}" in b["protected_tokens"].values() for b in blocks))
+        self.assertTrue(any("https://www.reuters.com/" in b["protected_tokens"].values() for b in blocks))
+        self.assertTrue(any("What rebalancing action should I take?" in b["source_text"] and '"""' in b["protected_tokens"].values() for b in blocks))
+        # Bare """ e model = "gpt-4o-mini" continuam travados
+        self.assertFalse(any(b["source_text"].strip() == '"""' for b in blocks))
+        self.assertFalse(any("gpt-4o-mini" in b["source_text"] for b in blocks))
+
+        # Verifica JSON/dict em caixa escura: chaves e aspas protegidas em <c>, valores curtos/escapados travados
+        conv_blks = [b for b in blocks if "The conversation tracked portfolio rebalancing" in b["source_text"]]
+        self.assertEqual(len(conv_blks), 1)
+        self.assertIn('"conversation_summary": "', conv_blks[0]["protected_tokens"].values())
+        hl_blks = [b for b in blocks if "Revenue increased 6% year-over-year" in b["source_text"]]
+        self.assertEqual(len(hl_blks), 1)
+        self.assertIn('"', hl_blks[0]["protected_tokens"].values())
+        dict_blks = [b for b in blocks if "The winner of the 2022 World Cup" in b["source_text"]]
+        self.assertEqual(len(dict_blks), 1)
+        self.assertIn("{'role': 'assistant', 'content': '", dict_blks[0]["protected_tokens"].values())
+        self.assertFalse(any('"company"' in b["source_text"] for b in blocks))
+        self.assertFalse(any('\\"market\\"' in b["source_text"] for b in blocks))
+
+        # Verifica detecção de caixa mista EN + PT-BR no scanner residual_english
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "mixed.pdf"
+            doc.save(str(p))
+            doc.close()
+            res = scan_compiled_pdf_for_residual_english(p)
+            self.assertIn(1, res["mixed_box_pages"])
+            self.assertIn(1, res["dark_box_pages"])
+            self.assertIn(1, res["colored_prompt_pages"])
 
 
 if __name__ == "__main__":
