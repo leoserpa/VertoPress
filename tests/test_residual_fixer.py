@@ -7,7 +7,10 @@ from unittest import mock
 
 import pymupdf
 
+from src.proof_sheet import select_high_density_proof_pages
 from src.residual_fixer import apply_residual_queue, scan_and_extract_residual_blocks
+from src.verifier import audit_project_quality, verify_single_batch
+from src.verifier_linguistics import check_inline_math_invariance
 from src.verifier_pdf_scans import scan_compiled_pdf_for_residual_english
 
 
@@ -160,6 +163,120 @@ class TestResidualFixer(unittest.TestCase):
                 self.assertEqual(applied["patched_pages"], [1])
                 self.assertEqual(applied["scan_before"]["pages_count"], 1)
                 self.assertEqual(applied["scan_after"]["pages_count"], 0)
+
+    def test_inline_math_invariance_catches_translated_variables_and_missing_symbols(self):
+        """check_inline_math_invariance deve alertar símbolos/variáveis matemáticas corrompidas sem falsos positivos em prosa normal."""
+        src = "We compute P(A|B) and E[R_t] using risk-free rate R_f with volatility σ and sum ∑ over i."
+        good_trn = "Calculamos P(A | B) e E[R_t] usando a taxa livre de risco R_f com volatilidade σ e soma ∑ sobre i."
+        bad_trn = "Calculamos P(Evento|Dado) e E[Retorno] usando a taxa livre de risco R_livre com volatilidade sigma."
+
+        self.assertEqual(check_inline_math_invariance(src, good_trn), [])
+        bad_warns = check_inline_math_invariance(src, bad_trn)
+        self.assertGreaterEqual(len(bad_warns), 3)
+        joined = " ".join(bad_warns)
+        self.assertIn("σ", joined)
+        self.assertIn("∑", joined)
+        self.assertIn("P(A|B)", joined)
+        self.assertIn("R_f", joined)
+
+        # Prosa normal com parênteses (ex.: f(example)) ou tags <c>/<m> não deve gerar falso positivo
+        prose_src = 'See notes P(example) and <m id="m1">E[X]</m> in <c id="c1">user_id</c>.'
+        prose_trn = 'Veja notas P(exemplo) e <m id="m1">E[X]</m> em <c id="c1">user_id</c>.'
+        self.assertEqual(check_inline_math_invariance(prose_src, prose_trn), [])
+
+    def test_proof_sheet_stratified_includes_mixed_box_pages_and_audit_strict_residual(self):
+        """proof-sheet --stratified deve incluir mixed_box_pages automaticamente e audit --strict-residual deve bloquear."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp_work = Path(td) / "work"
+            book_id = "demo_mixed_audit"
+            proj = tmp_work / book_id
+            (proj / "batches").mkdir(parents=True)
+            (proj / "images").mkdir(parents=True)
+
+            src_pdf = Path(td) / "src.pdf"
+            out_pdf = Path(td) / "out.pdf"
+            doc = pymupdf.open()
+            for idx in range(1, 5):
+                pg = doc.new_page(width=540, height=720)
+                pg.insert_text((72, 72), f"Page {idx} normal text", fontname="helv", fontsize=10.5)
+                if idx == 3:
+                    pg.draw_rect(pymupdf.Rect(72, 120, 460, 220), fill=(0.16, 0.17, 0.21), color=None)
+                    white = (0.97, 0.97, 0.95)
+                    pg.insert_text((82, 150), '"Strong performance emerging markets",', fontname="cour", fontsize=8.5, color=white)
+                    pg.insert_text((82, 175), '"Forte desempenho em mercados emergentes"', fontname="cour", fontsize=8.5, color=white)
+            doc.save(str(src_pdf))
+            doc.save(str(out_pdf))
+            doc.close()
+
+            (proj / "manifest.json").write_text(
+                json.dumps({"book_id": book_id, "source_pdf": str(src_pdf), "total_pages": 4, "extracted_page_range": [1, 4]}),
+                encoding="utf-8",
+            )
+            (proj / "build_report.json").write_text(json.dumps({"output_pdf": str(out_pdf)}), encoding="utf-8")
+            (proj / "images_manifest.json").write_text(json.dumps({"images": []}), encoding="utf-8")
+            (proj / "glossary.json").write_text(json.dumps({"terms": {}}), encoding="utf-8")
+            (proj / "toc.json").write_text(json.dumps([]), encoding="utf-8")
+
+            batch_path = proj / "batches" / "batch_001.json"
+            batch_path.write_text(
+                json.dumps(
+                    {
+                        "batch_index": 1,
+                        "blocks": [
+                            {
+                                "id": f"p00{i}_b001",
+                                "page": i,
+                                "type": "PROSE",
+                                "source_text": f"Page {i} normal text with P(A|B).",
+                                "translated_text": f"Texto normal da página {i} com P(A|B)." if i != 2 else f"Texto normal da página {i} com P(Evento|Dado).",
+                                "orig_line_count": 1,
+                                "source_char_count": 32,
+                                "target_char_budget": 50,
+                                "bbox": [72.0, 60.0, 320.0, 76.0],
+                                "redact_bbox": [72.0, 60.0, 320.0, 76.0],
+                                "font_category": "sans",
+                                "orig_font_name": "Helvetica",
+                                "font_size": 10.5,
+                                "bold": False,
+                                "italic": False,
+                                "color": "#000000",
+                                "align": "left",
+                                "line_height": 1.2,
+                                "first_line_indent": 0.0,
+                                "protected_tokens": {},
+                            }
+                            for i in range(1, 5)
+                        ],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
+            with (
+                mock.patch("src.proof_sheet.WORK_DIR", tmp_work),
+                mock.patch("src.pdf_builder.WORK_DIR", tmp_work),
+                mock.patch("src.verifier.WORK_DIR", tmp_work),
+                mock.patch("src.image_auditor.WORK_DIR", tmp_work),
+            ):
+                # 1) check-batch captura a fórmula alterada na página 2
+                chk = verify_single_batch(book_id, "batch_001.json", auto_fix=False)
+                self.assertEqual(chk["math_invariance_warnings_count"], 1)
+                self.assertEqual(chk["math_invariance_warnings"][0]["id"], "p002_b001")
+
+                # 2) proof-sheet --stratified puxa automaticamente a página 3 (mixed_box_pages)
+                picked = select_high_density_proof_pages(book_id, max_pages=4, stratified=True, translated_pdf_path=out_pdf)
+                self.assertIn(3, picked)
+
+                # 3) audit com fail_on_mixed_boxes=False alerta mas não falha por mixed_box; True reprova
+                aud_soft = audit_project_quality(book_id, strict_compiled_pdf=True, fail_on_mixed_boxes=False)
+                self.assertEqual(aud_soft["compiled_pdf_qa"]["mixed_box_pages_count"], 1)
+                self.assertTrue(aud_soft["compiled_pdf_qa"]["residual_english_alert"])
+                self.assertIn("fix-residual", aud_soft["compiled_pdf_qa"]["recommended_action"])
+
+                aud_strict = audit_project_quality(book_id, strict_compiled_pdf=True, fail_on_mixed_boxes=True)
+                self.assertEqual(aud_strict["status"], "FAILED")
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@ from .verifier_linguistics import (
     check_cross_page_stitch_continuity,
     check_cross_reference_consistency,
     check_english_word_leaks_in_pt_br,
+    check_inline_math_invariance,
     check_negation_invariance,
     check_numeric_invariance,
     check_prose_figure_ui_coherence,
@@ -288,6 +289,7 @@ def verify_single_batch(
     html_tag_fixes: List[Dict[str, Any]] = []
     numeric_warnings: List[Dict[str, Any]] = []
     negation_warnings: List[Dict[str, Any]] = []
+    math_invariance_warnings: List[Dict[str, Any]] = []
     xref_warnings: List[Dict[str, Any]] = []
     duplicate_word_warnings: List[Dict[str, Any]] = []
     spelling_warnings: List[Dict[str, Any]] = []
@@ -477,6 +479,10 @@ def verify_single_batch(
         neg_w = check_negation_invariance(src, cur)
         if neg_w:
             negation_warnings.append({"id": bid, "warnings": neg_w})
+        if b.get("type") not in ("CODE_COMMENT", "CODE_BLOCK"):
+            math_w = check_inline_math_invariance(src, cur)
+            if math_w:
+                math_invariance_warnings.append({"id": bid, "warnings": math_w})
         xr_w = check_cross_reference_consistency(src, cur)
         if xr_w:
             xref_warnings.append({"id": bid, "warnings": xr_w})
@@ -552,6 +558,8 @@ def verify_single_batch(
         "html_tag_fixes_count": len(html_tag_fixes),
         "numeric_warnings_count": len(numeric_warnings),
         "negation_warnings_count": len(negation_warnings),
+        "math_invariance_warnings_count": len(math_invariance_warnings),
+        "math_invariance_warnings": math_invariance_warnings[:15],
         "xref_warnings_count": len(xref_warnings),
         "duplicate_word_warnings_count": len(duplicate_word_warnings),
         "duplicate_word_warnings": duplicate_word_warnings[:10],
@@ -583,6 +591,7 @@ def audit_project_quality(
     book_id: str,
     strict_compiled_pdf: bool = True,
     scan_rendered_images: bool = False,
+    fail_on_mixed_boxes: bool = False,
 ) -> Dict[str, Any]:
     """
     Executa a Auditoria Editorial 10/10 completa combinando:
@@ -640,6 +649,10 @@ def audit_project_quality(
         "broken_running_headers_count": 0,
         "untranslated_headings_count": 0,
         "lost_math_symbols_count": 0,
+        "mixed_box_pages_count": 0,
+        "residual_english_pages_count": 0,
+        "residual_english_alert": False,
+        "recommended_action": None,
         "glyph_overlaps_sample": [],
         "vector_text_overlaps_sample": [],
         "margin_overflows_sample": [],
@@ -671,6 +684,8 @@ def audit_project_quality(
             "flagged_count": 0,
             "top_suspect_pages": [],
         }
+        mixed_cnt = len(res_en.get("mixed_box_pages", []))
+        res_pages_cnt = int(res_en.get("pages_count", 0))
         compiled_qa = {
             "checked": True,
             "pdf_path": str(compiled_pdf),
@@ -681,6 +696,12 @@ def audit_project_quality(
             "untranslated_headings_count": hh["untranslated_headings_count"],
             "lost_math_symbols_count": len(lm),
             "emptied_colored_boxes_count": len(ecb),
+            "mixed_box_pages_count": mixed_cnt,
+            "residual_english_pages_count": res_pages_cnt,
+            "residual_english_alert": bool(mixed_cnt > 0),
+            "recommended_action": (
+                f"vertopress fix-residual {book_id} --extract" if mixed_cnt > 0 else None
+            ),
             "residual_english": res_en,
             "visual_qa_onnx": visual_qa_onnx,
             "glyph_overlaps_sample": gov[:15],
@@ -727,6 +748,7 @@ def audit_project_quality(
         or compiled_qa["untranslated_headings_count"] > 0
         or compiled_qa["lost_math_symbols_count"] > 0
         or compiled_qa.get("emptied_colored_boxes_count", 0) > 0
+        or (fail_on_mixed_boxes and compiled_qa.get("mixed_box_pages_count", 0) > 0)
     )
     layout_hard_fail = (callout_cols > 0 or bbox_overlaps > 0)
     overall_status = (

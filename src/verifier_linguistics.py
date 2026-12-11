@@ -240,6 +240,84 @@ def check_negation_invariance(source_text: str, translated_text: str) -> List[st
     return []
 
 
+_INLINE_MATH_SYMBOLS = frozenset("∑∏∫√∞≈≠≤≥±∂∇∈∉∀∃αβγδεθλμρστφωΔΣΩ")
+_INLINE_MATH_CALL_RE = re.compile(
+    r"(?<![A-Za-z0-9_])((?:Var|Cov|[PpQqfgFhHG])\([^()\n]{1,18}\)|(?:Var|Cov|E)\[[^\[\]\n]{1,18}\])"
+)
+_INLINE_MATH_ARG_TOKEN_RE = re.compile(r"^(?:[A-Za-zα-ωΑ-Ω](?:_[A-Za-z0-9]{1,2}|[0-9]{0,2})?|\d+)$")
+_INLINE_MATH_SUBSCRIPT_RE = re.compile(
+    r"(?<![A-Za-z0-9_/.])([A-Za-zα-ωΑ-Ω]_[A-Za-z0-9]{1,2})(?![A-Za-z0-9_])"
+)
+
+
+def _strip_protected_and_html(text: str) -> str:
+    clean = re.sub(r"<(?:c|m|code)\b[^>]*>.*?</(?:c|m|code)>", " ", text, flags=re.IGNORECASE | re.DOTALL)
+    return re.sub(r"<[^>]+>", " ", clean)
+
+
+def _extract_inline_math_calls(clean_text: str) -> List[str]:
+    found: List[str] = []
+    for m in _INLINE_MATH_CALL_RE.finditer(clean_text):
+        expr = m.group(1)
+        open_idx = expr.find("(") if "(" in expr else expr.find("[")
+        inner = expr[open_idx + 1:-1].strip()
+        if not inner:
+            continue
+        tokens = [t for t in re.split(r"[\s,|+\-;]+", inner) if t]
+        if not (1 <= len(tokens) <= 4):
+            continue
+        if all(_INLINE_MATH_ARG_TOKEN_RE.fullmatch(t) for t in tokens):
+            found.append(expr)
+    return found
+
+
+def check_inline_math_invariance(source_text: str, translated_text: str) -> List[str]:
+    """
+    Audita a preservação de notação matemática solta em prosa (fora de tags `<c>`/`<m>`):
+    - Símbolos matemáticos e gregos Unicode (`∑`, `∫`, `√`, `≤`, `≥`, `α`, `β`, `σ`, `λ`, etc.)
+    - Expressões funcionais/probabilísticas curtas (`P(A|B)`, `f(x)`, `E[R_t]`, `Var(X)`)
+    - Variáveis com subscrito simples (`R_f`, `w_i`, `x_t`, `β_1`)
+    Evita tradução indevida de variáveis matemáticas em blocos de texto comum.
+    """
+    if not source_text or not translated_text:
+        return []
+
+    clean_src = _strip_protected_and_html(source_text)
+    clean_trn = _strip_protected_and_html(translated_text)
+    warnings: List[str] = []
+
+    missing_syms = sorted({ch for ch in clean_src if ch in _INLINE_MATH_SYMBOLS and ch not in clean_trn})
+    if missing_syms:
+        warnings.append(f"Símbolos matemáticos do original ausentes na tradução: {missing_syms}")
+
+    compact_trn = re.sub(r"\s+", "", clean_trn)
+    missing_exprs: List[str] = []
+    seen_exprs: set[str] = set()
+    for expr in _extract_inline_math_calls(clean_src):
+        compact_expr = re.sub(r"\s+", "", expr)
+        if compact_expr in seen_exprs:
+            continue
+        seen_exprs.add(compact_expr)
+        if compact_expr not in compact_trn:
+            missing_exprs.append(expr)
+    if missing_exprs:
+        warnings.append(f"Expressões matemáticas do original alteradas/ausentes na tradução: {missing_exprs}")
+
+    missing_subs: List[str] = []
+    seen_subs: set[str] = set()
+    for m in _INLINE_MATH_SUBSCRIPT_RE.finditer(clean_src):
+        sub = m.group(1)
+        if sub in seen_subs:
+            continue
+        seen_subs.add(sub)
+        if sub not in clean_trn:
+            missing_subs.append(sub)
+    if missing_subs:
+        warnings.append(f"Variáveis matemáticas com subscrito alteradas/ausentes na tradução: {missing_subs}")
+
+    return warnings
+
+
 _EN_XREF_RE = re.compile(
     r"\b(figure|fig\.?|table|section|sec\.?|listing|chapter|chap\.?)\s+(\d+(?:\.\d+)*[a-z]?)\b",
     re.IGNORECASE,

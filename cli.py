@@ -487,6 +487,7 @@ def cmd_audit(args: argparse.Namespace) -> None:
         args.book_id,
         strict_compiled_pdf=not bool(getattr(args, "skip_compiled_pdf", False)),
         scan_rendered_images=bool(getattr(args, "scan_images", False)),
+        fail_on_mixed_boxes=bool(getattr(args, "strict_residual", False)),
     )
     print(json.dumps(rep, indent=2, ensure_ascii=False))
     if bool(getattr(args, "strict", False)) and rep.get("status") != "PASSED":
@@ -773,6 +774,7 @@ def main() -> None:
     p_aud = sub.add_parser("audit", help="Executa auditoria editorial 10/10 (simulador tipográfico, glossário, PDF compilado, cabeçalhos e colisões)")
     p_aud.add_argument("book_id", help="ID do livro em work/<book_id>")
     p_aud.add_argument("--strict", action="store_true", help="Retorna código de saída 1 quando status != PASSED (portão bloqueante de CI/release)")
+    p_aud.add_argument("--strict-residual", action="store_true", help="Reprova a auditoria se o PDF compilado contiver caixas misturando EN + PT-BR (`mixed_box_pages_count > 0`)")
     p_aud.add_argument("--scan-images", action="store_true", help="Inclui varredura OCR nas imagens renderizadas durante a auditoria")
     p_aud.add_argument("--skip-compiled-pdf", action="store_true", help="Pula os scans no PDF final compilado (útil antes do build)")
     p_aud.set_defaults(func=cmd_audit)

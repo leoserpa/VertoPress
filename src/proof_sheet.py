@@ -16,7 +16,62 @@ from .pdf_builder import load_all_project_blocks
 from .verifier import _save_page_comparison, scan_compiled_pdf_for_glyph_overlaps
 
 
-def select_high_density_proof_pages(book_id: str, max_pages: int = 10, stratified: bool = True) -> List[int]:
+def _collect_mixed_box_pages_for_proof(
+    project_dir: Path,
+    manifest: Dict[str, Any],
+    translated_pdf_path: Optional[Path] = None,
+) -> List[int]:
+    """
+    Obtém páginas com caixas mistas EN/PT-BR para inclusão automática na prancha estratificada:
+    1. Reutiliza `audit_report.json` (`compiled_pdf_qa.residual_english.mixed_box_pages`) em O(1) quando presente.
+    2. Caso contrário, se houver PDF compilado com até 80 páginas, executa `scan_compiled_pdf_for_residual_english`.
+    """
+    audit_rep_path = project_dir / "audit_report.json"
+    if audit_rep_path.exists():
+        try:
+            adata = json.loads(audit_rep_path.read_text(encoding="utf-8"))
+            cached = (
+                (adata.get("compiled_pdf_qa") or {})
+                .get("residual_english", {})
+                .get("mixed_box_pages")
+            )
+            if isinstance(cached, list) and cached:
+                return [int(p) for p in cached if isinstance(p, int)]
+        except Exception:
+            pass
+
+    cand_pdf = translated_pdf_path
+    if cand_pdf is None:
+        brep_path = project_dir / "build_report.json"
+        if brep_path.exists():
+            try:
+                raw_out = str(json.loads(brep_path.read_text(encoding="utf-8")).get("output_pdf") or "").strip()
+                if raw_out and Path(raw_out).is_file():
+                    cand_pdf = Path(raw_out)
+            except Exception:
+                cand_pdf = None
+    if cand_pdf is None or not cand_pdf.is_file():
+        return []
+
+    try:
+        with pymupdf.open(str(cand_pdf)) as doc:
+            if len(doc) > 80:
+                return []
+        from .verifier_pdf_scans import scan_compiled_pdf_for_residual_english
+
+        sp, ep = manifest.get("extracted_page_range", [1, int(manifest.get("total_pages", 1))])
+        res = scan_compiled_pdf_for_residual_english(cand_pdf, start_page=int(sp), end_page=int(ep))
+        return [int(p) for p in (res.get("mixed_box_pages") or [])]
+    except Exception:
+        return []
+
+
+def select_high_density_proof_pages(
+    book_id: str,
+    max_pages: int = 10,
+    stratified: bool = True,
+    translated_pdf_path: Optional[Path] = None,
+) -> List[int]:
     """
     Seleciona até `max_pages` páginas críticas do livro cobrindo de forma estratificada as 5 categorias de risco:
     1. Capa (1), Sumário (TOC) e abertura de Prefácio ('sobre este livro')
@@ -75,6 +130,11 @@ def select_high_density_proof_pages(book_id: str, max_pages: int = 10, stratifie
         except Exception:
             pass
 
+        # Inclui automaticamente até 2 páginas com caixas mistas EN/PT-BR para inspeção visual obrigatória
+        for p in _collect_mixed_box_pages_for_proof(project_dir, manifest, translated_pdf_path=translated_pdf_path)[:2]:
+            if sp <= p <= ep and p not in selected and len(selected) < max_pages - 1:
+                selected.append(p)
+
     eq_pages = sorted({
         int(b["page"]) for b in blocks
         if b.get("vector_fraction") or b.get("erase_vector_drawings") or int(b.get("rotation", 0)) in (90, 270) or b.get("type") == "MATH_BLOCK"
@@ -129,7 +189,16 @@ def generate_editorial_proof_sheet(
         if translated_pdf_path is None:
             translated_pdf_path = OUTPUT_DIR / f"{source_pdf.stem}_PT-BR.pdf"
 
-    target_pages = pages if pages else select_high_density_proof_pages(book_id, max_pages=max_pages, stratified=stratified)
+    target_pages = (
+        pages
+        if pages
+        else select_high_density_proof_pages(
+            book_id,
+            max_pages=max_pages,
+            stratified=stratified,
+            translated_pdf_path=translated_pdf_path,
+        )
+    )
     proofs_dir = project_dir / "proofs"
     proofs_dir.mkdir(parents=True, exist_ok=True)
 

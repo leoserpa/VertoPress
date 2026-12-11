@@ -50,7 +50,7 @@ Para livros completos ou capítulos grandes, divida o trabalho nos **6 papéis e
      ```bash
      .venv/bin/traduz-livro check-batch <book_id> batch_NNN.json
      ```
-   - O comando `check-batch` aplica auto-correção PT-BR, o polidor editorial (`\u00a0` em `Figura 9.4`, `200 ms`, travessões `—`, meia-risca `–` e eliminação de forcas tipográficas), verifica balanço de tags HTML (`<b>, <i>, <u>, <s>, <span>, <code>, <sup>, <sub>`), auto-restaura tokens `<c>`/`<m>` e audita invariância numérica/negação.
+   - O comando `check-batch` aplica auto-correção PT-BR, o polidor editorial (`\u00a0` em `Figura 9.4`, `200 ms`, travessões `—`, meia-risca `–` e eliminação de forcas tipográficas), verifica balanço de tags HTML (`<b>, <i>, <u>, <s>, <span>, <code>, <sup>, <sub>`), auto-restaura tokens `<c>`/`<m>` e audita invariância numérica, de negação e de fórmulas matemáticas soltas (`math_invariance_warnings`).
 
 4. **Estágio 4 — Agente `Vector Chart & Hybrid Screenshot Inspector`**:
    - Confirma que 100% dos rótulos de gráficos vetoriais sem fonte (`"erase_vector_drawings": true` e `"rotation": 90`) estão traduzidos em PT-BR e cabem nas legendas dos gráficos, e verifica se blocos de texto sobrepostos a capturas de tela (`hybrid_screenshot_callouts`) respeitam o orçamento horizontal das caixas brancas da imagem.
@@ -70,10 +70,12 @@ Para livros completos ou capítulos grandes, divida o trabalho nos **6 papéis e
    .venv/bin/traduz-livro check-code-comments <book_id> --apply
    .venv/bin/traduz-livro check-images <book_id>
    .venv/bin/traduz-livro build <book_id> [--output output/Livro_PT-BR.pdf] [--pages X,Y,Z] [--theme sepia]
+   .venv/bin/traduz-livro fix-residual <book_id>
    .venv/bin/traduz-livro audit <book_id> --strict
    .venv/bin/traduz-livro proof-sheet <book_id> --stratified
    .venv/bin/traduz-livro sync-tm
    ```
    - O `doctor --apply` autocorrige parágrafos de corpo classificados como `center`, marcadores `■`/`\uf0a1` fundidos no meio de parágrafos, números de página omitidos no Sumário e caudas duplicadas em parágrafos divididos.
-   - O `audit <book_id> --strict` é o **portão bloqueante de entrega**: valida automaticamente no PDF compilado `glyph_overlaps == 0`, `margin_overflows == 0`, cabeçalhos correntes íntegros, títulos curtos traduzidos, `block_bbox_overlaps == 0` e integridade visual de botões/widgets em imagens (`ui_widget_loss`).
-   - O Revisor-Chefe **DEVE** abrir as imagens `work/<book_id>/proofs/page_*_comparison.png` das **5 categorias críticas** (Sumário/Prefácio, Gráficos Vetoriais, Capturas Híbridas, Diagramas/Anotações de Código e Índice Remissivo) com `read_file` e confirmar `glyph_overlaps_count == 0` antes de entregar o resultado ao usuário.
+   - O `fix-residual <book_id>` varre o PDF compilado em busca de inglês residual e caixas mistas EN/PT-BR (usando heurística + `lingua-language-detector`); se `extractable_blocks_count > 0`, execute `fix-residual <book_id> --extract`, traduza os blocos enfileirados em `residual_queue.json` e aplique `fix-residual <book_id> --apply` antes do `audit --strict`.
+   - O `audit <book_id> --strict` é o **portão bloqueante de entrega**: valida automaticamente no PDF compilado `glyph_overlaps == 0`, `margin_overflows == 0`, cabeçalhos correntes íntegros, títulos curtos traduzidos, `block_bbox_overlaps == 0`, integridade visual de botões/widgets em imagens (`ui_widget_loss`) e alerta de caixas mistas (`mixed_box_pages_count`; bloqueante opcional com `--strict-residual`).
+   - O Revisor-Chefe **DEVE** abrir as imagens `work/<book_id>/proofs/page_*_comparison.png` das **5 categorias críticas** (Sumário/Prefácio, Gráficos Vetoriais, Capturas Híbridas, Diagramas/Anotações de Código e Índice Remissivo — além de eventuais páginas com caixas mistas EN/PT-BR puxadas automaticamente pelo `--stratified`) com `read_file` e confirmar `glyph_overlaps_count == 0` antes de entregar o resultado ao usuário.
