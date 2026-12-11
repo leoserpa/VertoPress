@@ -66,6 +66,12 @@ _PROMPT_CHOICE_ENUM_RE = re.compile(r"\[[A-Z][A-Z0-9\s\-_]*(?:\s*\|\s*[A-Z][A-Z0
 _PROSE_WORD_SLASH_RE = re.compile(r"(?<![/\w.\-])([A-Za-z]{1,20})/([A-Za-z]{1,20})(?![/\w\-]|\.[A-Za-z0-9])")
 _PROSE_ACRONYM_SLASH_RE = re.compile(r"(?<![/\w.\-])([A-Z]{1,5})/([A-Z]{1,5})(?![/\w\-]|\.[A-Za-z0-9])")
 _PATH_OR_URL_SIGNAL_RE = re.compile(r"(?:https?://|//|\./|\.\./|/[A-Za-z0-9_\-]+/)")
+# Aproximação numérica em prosa financeira (`~29.3`, `~11.8×`), sem afetar operador bitwise `~x`
+_PROSE_APPROX_NUM_RE = re.compile(r"~(?=\d)")
+# Rótulos de papel/cabeçalho de saída de agente em console (`[Agent Response]`, `[FinancialAnalyst]`)
+_CONSOLE_ROLE_BADGE_RE = re.compile(r"(?m)^\s*\[[A-Z][A-Za-z ]{1,24}\](?=\s|$)")
+# Ponto e vírgula separando cláusulas em prosa (`trailing earnings; JPM at`), sem afetar `;` em código
+_PROSE_SEMICOLON_RE = re.compile(r"(?<=[A-Za-z0-9×%\)]);\s+(?=[A-Z])")
 
 
 def _is_natural_language_mono_prose(cleaned: str) -> bool:
@@ -86,6 +92,9 @@ def _is_natural_language_mono_prose(cleaned: str) -> bool:
     probe = _PROMPT_CHOICE_ENUM_RE.sub("choices", probe)
     probe = NATURAL_PLACEHOLDER_RE.sub("placeholder", probe)
     probe = _PROSE_LATIN_ABBR_RE.sub("eg", probe)
+    probe = _PROSE_APPROX_NUM_RE.sub("", probe)
+    probe = _CONSOLE_ROLE_BADGE_RE.sub("Agent", probe)
+    probe = _PROSE_SEMICOLON_RE.sub(", ", probe)
     if not _PATH_OR_URL_SIGNAL_RE.search(probe):
         probe = _PROSE_ACRONYM_SLASH_RE.sub(r"\1\2", probe)
     words = re.findall(r"[A-Za-z]{2,}", probe)

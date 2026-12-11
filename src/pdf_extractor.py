@@ -305,6 +305,10 @@ _DARK_JSON_KV_PROSE_RE = re.compile(
     r'^(\s*"[^"\n]{1,60}"\s*:\s*")((?:[^"\\]|\\u[0-9a-fA-F]{4})+)("\s*,?\s*)$',
     re.DOTALL,
 )
+_DARK_JSON_KV_OPEN_PROSE_RE = re.compile(
+    r'^(\s*"[^"\n]{1,60}"\s*:\s*")((?:[^"\\{}]|\\u[0-9a-fA-F]{4}){18,})$',
+    re.DOTALL,
+)
 _DARK_DICT_CONTENT_RE = re.compile(
     r'^(\s*\{[^{}\n]{0,90}[\'"]content[\'"]\s*:\s*[\'"])(.+?)([\'"]\s*\}\s*,?\s*)$',
     re.DOTALL,
@@ -680,6 +684,62 @@ def _split_dark_box_react_groups(
     return out_groups
 
 
+_DARK_CONSOLE_LOG_LINE_RE = re.compile(
+    r"^\s*(?:"
+    r"={6,}\s*$|-{6,}\s*$"
+    r"|\[(?:token usage|Tool|FunctionCall|FunctionExecutionResult)\b"
+    r"|\[[A-Za-z][A-Za-z0-9_]*\]\s*\[(?:Tool|FunctionCall|FunctionExecutionResult)\b"
+    r"|(?:arguments|content|args)\s*=\s*['\"{\[]"
+    r")"
+    r"|\binput\s*=\s*[\d,]+\s+output\s*=\s*[\d,]+",
+    re.IGNORECASE,
+)
+
+
+def _split_dark_box_console_groups(
+    logical_groups: List[List[Dict[str, Any]]],
+    dark_bg_boxes: List[pymupdf.Rect],
+) -> List[List[Dict[str, Any]]]:
+    """
+    Em caixas escuras de console/terminal que misturam logs técnicos (`[Tool: ...]`, `[FunctionCall(...)]`,
+    `[token usage] input=...`, separadores `====`) com linhas de saída em prosa/resumo (`Running agent...`,
+    `Investment memo...`, `Summary`, `Takeaway`), separa os blocos técnicos dos blocos de prosa para que
+    apenas a prosa seja extraída para tradução, mantendo chamadas de ferramenta e métricas de tokens travadas.
+    """
+    if not dark_bg_boxes:
+        return logical_groups
+    out_groups: List[List[Dict[str, Any]]] = []
+    for group in logical_groups:
+        if len(group) < 2:
+            out_groups.append(group)
+            continue
+        g_rect = pymupdf.Rect(
+            min(ln["bbox"][0] for ln in group),
+            min(ln["bbox"][1] for ln in group),
+            max(ln["bbox"][2] for ln in group),
+            max(ln["bbox"][3] for ln in group),
+        )
+        if not any(db.intersects(g_rect) for db in dark_bg_boxes):
+            out_groups.append(group)
+            continue
+        flags = [bool(_DARK_CONSOLE_LOG_LINE_RE.search((ln.get("text") or "").strip())) for ln in group]
+        if not any(flags) or all(flags):
+            out_groups.append(group)
+            continue
+        sub: List[Dict[str, Any]] = [group[0]]
+        prev_is_log = flags[0]
+        for ln, is_log in zip(group[1:], flags[1:]):
+            if is_log != prev_is_log:
+                out_groups.append(sub)
+                sub = [ln]
+                prev_is_log = is_log
+            else:
+                sub.append(ln)
+        if sub:
+            out_groups.append(sub)
+    return out_groups
+
+
 def _match_triple_quote_boundary_prompt(
     all_spans: List[Dict[str, Any]],
     group_text: str,
@@ -754,6 +814,7 @@ def _match_dark_box_json_prose(group_text: str) -> Optional[Tuple[str, str]]:
     for pat, min_words in (
         (_DARK_DICT_CONTENT_RE, 4),
         (_DARK_JSON_KV_PROSE_RE, 3),
+        (_DARK_JSON_KV_OPEN_PROSE_RE, 4),
         (_DARK_JSON_ARR_FULL_RE, 3),
         (_DARK_JSON_ARR_OPEN_RE, 4),
         (_DARK_JSON_ARR_CLOSE_RE, 3),
@@ -761,7 +822,7 @@ def _match_dark_box_json_prose(group_text: str) -> Optional[Tuple[str, str]]:
         m = pat.match(raw)
         if not m:
             continue
-        if pat is _DARK_JSON_ARR_OPEN_RE:
+        if pat in (_DARK_JSON_ARR_OPEN_RE, _DARK_JSON_KV_OPEN_PROSE_RE):
             prefix, val, suffix = m.group(1), m.group(2), ""
         elif pat is _DARK_JSON_ARR_CLOSE_RE:
             prefix, val, suffix = "", m.group(1), m.group(2)
@@ -1124,6 +1185,7 @@ def _extract_single_page_blocks(
 
     logical_groups = _split_code_box_prompt_groups(logical_groups, _code_bg_boxes)
     logical_groups = _split_dark_box_react_groups(logical_groups, _dark_bg_boxes)
+    logical_groups = _split_dark_box_console_groups(logical_groups, _dark_bg_boxes)
     logical_groups = _split_dark_box_json_groups(logical_groups, _dark_bg_boxes)
 
     # Pré-classificação leve para identificar quais caixas de fundo cinza abrigam código-fonte real (`CODE_BLOCK`)

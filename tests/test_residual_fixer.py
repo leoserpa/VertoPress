@@ -335,6 +335,56 @@ class TestResidualFixer(unittest.TestCase):
             self.assertEqual(after["blocks"][0]["source_text"], "smolagents (Hugging Face): Minimalist code-first agents")
             self.assertEqual(after["blocks"][1]["translated_text"], "")
 
+    def test_dark_console_output_and_page_split_json_kv_extract_prose_safely(self):
+        """Caixas escuras de console ([Tool: ...] / [token usage]) e JSON KV quebrado entre páginas devem extrair prosa mantendo logs/chaves travados."""
+        from collections import defaultdict
+        from src.pdf_extractor import _extract_single_page_blocks
+
+        doc = pymupdf.open()
+        p1 = doc.new_page(width=540, height=720)
+        p1.draw_rect(pymupdf.Rect(72, 100, 468, 280), fill=(0.16, 0.17, 0.21), color=None)
+        white = (0.97, 0.97, 0.95)
+        y = 120
+        for line in (
+            "Task: Compare Apple (AAPL) and JPMorgan (JPM) on P/E ratios...",
+            "============================================================",
+            "[Tool: get_stock_data] args={'ticker': 'AAPL'}",
+            "[Agent Response]",
+            "Summary",
+            "- Apple (AAPL): price $195.30, EPS $6.67 → P/E = 29.28.",
+            "- AAPL trades at ~29.3× trailing earnings; JPM at ~11.8×.",
+            "[token usage] input=1,293 output=1,512 total=2,805",
+        ):
+            p1.insert_text((82, y), line, fontname="cour", fontsize=8.0, color=white)
+            y += 14
+
+        p2 = doc.new_page(width=540, height=720)
+        p2.draw_rect(pymupdf.Rect(72, 100, 468, 220), fill=(0.16, 0.17, 0.21), color=None)
+        y = 120
+        for line in (
+            "{",
+            '  "aapl_pe": 29.28,',
+            '  "memo": "Summary: Apple (AAPL) trades at a P/E of 29.28x',
+            "    versus JPMorgan (JPM) at 11.79x. AAPL's higher multiple",
+            "    reflects growth expectations and franchise premium; JPM's",
+        ):
+            p2.insert_text((82, y), line, fontname="cour", fontsize=8.0, color=white)
+            y += 14
+
+        blks1 = _extract_single_page_blocks(doc[0], 1, {}, defaultdict(int))
+        texts1 = " || ".join(b["source_text"] for b in blks1)
+        self.assertIn("Compare Apple", texts1)
+        self.assertIn("Agent Response", texts1)
+        self.assertIn("trailing earnings", texts1)
+        self.assertNotIn("get_stock_data", texts1)
+        self.assertNotIn("token usage", texts1)
+
+        blks2 = _extract_single_page_blocks(doc[1], 2, {}, defaultdict(int))
+        memo_blks = [b for b in blks2 if "Summary: Apple" in b["source_text"]]
+        self.assertEqual(len(memo_blks), 1)
+        self.assertEqual(memo_blks[0]["protected_tokens"].get("c1"), '"memo": "')
+        doc.close()
+
 
 if __name__ == "__main__":
     unittest.main()

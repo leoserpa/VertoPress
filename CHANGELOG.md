@@ -15,6 +15,9 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/). Ent
     - Adicionada `check_inline_math_invariance` em `check-batch` (`math_invariance_warnings`) para detectar tradução indevida de variáveis/subscritos (`R_f`, `E[R_t]`, `P(A|B)`) e perda de símbolos matemáticos Unicode (`∑`, `∫`, `σ`, `λ`) em prosa comum.
 
 ### Fixed
+- **Extração de saídas de console em caixas escuras (`[Tool: ...]`, `[token usage]`) e strings JSON quebradas entre páginas** (`src/pdf_extractor.py`, `src/classifier.py`, `tests/test_residual_fixer.py`):
+  - Adicionado `_split_dark_box_console_groups` para separar linhas técnicas de log/ferramenta (`[Tool: ...]`, `[FunctionCall(...)]`, `[token usage] input=...`, separadores `====`) de linhas de resumo/prosa dentro da mesma caixa escura, mantendo logs e métricas 100% travados como `CODE_BLOCK`.
+  - Adicionado `_DARK_JSON_KV_OPEN_PROSE_RE` em `_match_dark_box_json_prose` para extrair campos JSON cujo valor textual continua na página seguinte (protegendo `"chave": "` em `<c>`), e refinado `_is_natural_language_mono_prose` para aproximações financeiras (`~29.3`), rótulos `[Agent Response]` e `;` entre cláusulas em prosa.
 - **Bloqueio de fusão título + parágrafo no `doctor --preflight`** (`src/layout_doctor.py`, `tests/test_residual_fixer.py`):
   - Exigida compatibilidade de peso (`bold`), tamanho de fonte (`abs(font_size_a - font_size_b) <= 1.0`) e `layout_role != "heading"` antes de mesclar blocos consecutivos em `diagnose_and_heal_project_layout(..., preflight=True)`, impedindo que títulos terminados sem ponto e seguidos por parágrafo iniciado em minúscula (ex.: `smolagents`) sejam fundidos em um único bloco inteiro em negrito.
 - **Extração determinística de valores JSON/dict em caixas escuras, f-strings `{var}`, URLs inline, fronteiras `"""` e detecção de caixas mistas EN/PT-BR** (`src/pdf_extractor.py`, `src/verifier_pdf_scans.py`, `tests/test_packt_toc_code_and_ocr_fixes.py`):
