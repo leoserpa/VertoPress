@@ -385,6 +385,42 @@ class TestResidualFixer(unittest.TestCase):
         self.assertEqual(memo_blks[0]["protected_tokens"].get("c1"), '"memo": "')
         doc.close()
 
+    def test_green_prompt_templates_with_brackets_comparisons_and_dividers_extract_cleanly(self):
+        """Templates de prompt em verde com `[2-3 sentences: ...]`, `<title>`, `>2.0`, `<1.0`, cabeçalhos ALL-CAPS e divisores `═══` devem extrair prosa preservando código/divisores."""
+        from collections import defaultdict
+        from src.pdf_extractor import _extract_single_page_blocks
+
+        doc = pymupdf.open()
+        p = doc.new_page(width=540, height=720)
+        p.draw_rect(pymupdf.Rect(72, 60, 468, 420), fill=(0.97, 0.97, 0.97), color=None)
+        green = (0x50 / 255.0, 0xA1 / 255.0, 0x4F / 255.0)
+        dark = (0x38 / 255.0, 0x3A / 255.0, 0x42 / 255.0)
+        y = 82
+        p.insert_text((82, y), 'PROMPT = """', fontname="cour", fontsize=8.0, color=dark)
+        y += 14
+        for line in (
+            "EXECUTIVE SUMMARY",
+            "------------------------------------",
+            "[2-3 sentences: what does this company do,",
+            "and what is the single most important thing.]",
+            "- Debt/Equity: >2.0 is high leverage territory",
+            "- Current Ratio: <1.0 means liabilities exceed assets",
+            "- RAW NEWS SOURCES: List every article [N] <title> -- <publisher> (<published_at>) | <sentiment>",
+        ):
+            p.insert_text((82, y), line, fontname="cour", fontsize=8.0, color=green)
+            y += 14
+        p.insert_text((82, y), '"""', fontname="cour", fontsize=8.0, color=dark)
+
+        blks = _extract_single_page_blocks(doc[0], 1, {}, defaultdict(int))
+        texts = " || ".join(b["source_text"] for b in blks)
+        self.assertIn("EXECUTIVE SUMMARY", texts)
+        self.assertIn("what does this company do", texts)
+        self.assertIn("high leverage territory", texts)
+        self.assertIn("liabilities exceed assets", texts)
+        self.assertIn("RAW NEWS", texts)
+        self.assertNotIn("------------------------------------", texts)
+        doc.close()
+
 
 if __name__ == "__main__":
     unittest.main()

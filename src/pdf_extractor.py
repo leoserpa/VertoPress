@@ -437,6 +437,8 @@ def _split_code_box_prompt_groups(
             txt = (ln.get("text") or "").strip()
             if not txt:
                 return False
+            if re.fullmatch(r"[\-=_*~#\u2500\u2501\u2550]{5,}", txt):
+                return False
             if not _has_uniform_chromatic_string_color(ln.get("spans", [])):
                 return False
             cleaned_txt = _strip_prompt_fstring_and_urls(txt)
@@ -950,8 +952,14 @@ def _is_colored_prompt_prose_block(
         return (False, False)
 
     gt_words = re.findall(r"[A-Za-z]{2,}", cleaned)
-    # Cabeçalhos curtos de seção dentro de prompts coloridos (ex.: 'Tasks:', 'Rules:', 'Steps to follow:', 'STRICT RULES:')
+    # Cabeçalhos curtos de seção dentro de prompts coloridos (ex.: 'Tasks:', 'Rules:', 'EXECUTIVE SUMMARY', 'RISK FACTORS')
     if len(gt_words) >= 1 and _PROMPT_SHORT_HEADER_RE.match(cleaned):
+        return (True, has_fstring_or_url)
+    if (
+        "\n" not in cleaned
+        and re.fullmatch(r"[A-Z][A-Z0-9 &/\-]{3,48}", cleaned)
+        and any(len(w) >= 4 for w in gt_words)
+    ):
         return (True, has_fstring_or_url)
     if b_type in ("PROSE", "DIAGRAM_LABEL"):
         if len(gt_words) >= 2:
@@ -961,9 +969,17 @@ def _is_colored_prompt_prose_block(
         return (False, False)
 
     if b_type == "CODE_BLOCK":
-        probe_no_calls = _PROMPT_INLINE_CALL_RE.sub("tool", stripped)
-        plain_words = [w for w in re.findall(r"[A-Za-z]{2,}", probe_no_calls) if w != "tool"]
-        if len(plain_words) >= 4 and _is_natural_language_mono_prose(probe_no_calls):
+        # Normaliza convenções de templates de prompt em strings verdes (`[2-3 sentences: ...]`,
+        # `<title>`, `>2.0`, `<1.0`, `|`, `->`, ` / `) mantendo código executável/JSON 100% travado.
+        probe_no_calls = _PROMPT_INLINE_CALL_RE.sub("tool", cleaned)
+        probe_no_calls = re.sub(r"<[A-Za-z_][A-Za-z0-9_\-]{0,30}>", "slot", probe_no_calls)
+        probe_no_calls = re.sub(r"\[([^\[\]]{1,400})\]", r" \1 ", probe_no_calls)
+        probe_no_calls = re.sub(r"[<>]=?\s*\d+(?:\.\d+)?", " 1 ", probe_no_calls)
+        probe_no_calls = re.sub(r"\s*(?:\||->|=>)\s*", " ", probe_no_calls)
+        probe_no_calls = re.sub(r"\s+/\s+", " ", probe_no_calls)
+        probe_no_calls = re.sub(r"\$\s*", "", probe_no_calls)
+        plain_words = [w for w in re.findall(r"[A-Za-z]{2,}", probe_no_calls) if w not in ("tool", "slot")]
+        if len(plain_words) >= 3 and _is_natural_language_mono_prose(probe_no_calls):
             return (True, True)
     return (False, False)
 
