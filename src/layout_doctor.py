@@ -162,6 +162,9 @@ def diagnose_and_heal_project_layout(
                         and btype == "PROSE"
                         and b_next.get("type") == "PROSE"
                         and not nb_trn
+                        and bool(b.get("bold", False)) == bool(b_next.get("bold", False))
+                        and abs(float(b.get("font_size") or 0.0) - float(b_next.get("font_size") or 0.0)) <= 1.0
+                        and (b.get("context_hint") or {}).get("layout_role") != "heading"
                     ):
                         bx0, by0, bx1, by1 = [float(v) for v in b.get("bbox", [0, 0, 0, 0])]
                         nx0, ny0, nx1, ny1 = [float(v) for v in b_next.get("bbox", [0, 0, 0, 0])]

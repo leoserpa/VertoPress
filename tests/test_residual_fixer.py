@@ -278,6 +278,63 @@ class TestResidualFixer(unittest.TestCase):
                 aud_strict = audit_project_quality(book_id, strict_compiled_pdf=True, fail_on_mixed_boxes=True)
                 self.assertEqual(aud_strict["status"], "FAILED")
 
+    def test_layout_doctor_preflight_does_not_merge_heading_into_lowercase_body(self):
+        """doctor --preflight jamais deve fundir título em negrito/maior com parágrafo regular iniciado em minúscula."""
+        from src.layout_doctor import diagnose_and_heal_project_layout
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_work = Path(td) / "work"
+            book_id = "demo_heading_merge"
+            proj = tmp_work / book_id
+            (proj / "batches").mkdir(parents=True)
+            (proj / "manifest.json").write_text(
+                json.dumps({"book_id": book_id, "source_pdf": "", "total_pages": 1}),
+                encoding="utf-8",
+            )
+            batch_path = proj / "batches" / "batch_001.json"
+            batch_path.write_text(
+                json.dumps(
+                    {
+                        "batch_index": 1,
+                        "blocks": [
+                            {
+                                "id": "p001_b001",
+                                "page": 1,
+                                "type": "PROSE",
+                                "source_text": "smolagents (Hugging Face): Minimalist code-first agents",
+                                "translated_text": "",
+                                "bbox": [72.0, 256.22, 435.32, 276.45],
+                                "font_size": 14.0,
+                                "bold": True,
+                                "first_line_indent": 0.0,
+                                "context_hint": {"layout_role": "heading"},
+                            },
+                            {
+                                "id": "p001_b002",
+                                "page": 1,
+                                "type": "PROSE",
+                                "source_text": "<b>smolagents</b> is Hugging Face's lightweight framework.",
+                                "translated_text": "",
+                                "bbox": [72.0, 278.3, 463.1, 310.0],
+                                "font_size": 10.5,
+                                "bold": False,
+                                "first_line_indent": 0.0,
+                                "context_hint": {"layout_role": "body_prose"},
+                            },
+                        ],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch("src.layout_doctor.WORK_DIR", tmp_work):
+                rep = diagnose_and_heal_project_layout(book_id, auto_fix=True, preflight=True)
+                self.assertEqual(rep["preflight_merged_splits"], [])
+            after = json.loads(batch_path.read_text(encoding="utf-8"))
+            self.assertEqual(after["blocks"][0]["source_text"], "smolagents (Hugging Face): Minimalist code-first agents")
+            self.assertEqual(after["blocks"][1]["translated_text"], "")
+
 
 if __name__ == "__main__":
     unittest.main()
