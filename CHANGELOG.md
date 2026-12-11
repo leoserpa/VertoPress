@@ -15,6 +15,7 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/). Ent
     - Adicionada `check_inline_math_invariance` em `check-batch` (`math_invariance_warnings`) para detectar tradução indevida de variáveis/subscritos (`R_f`, `E[R_t]`, `P(A|B)`) e perda de símbolos matemáticos Unicode (`∑`, `∫`, `σ`, `λ`) em prosa comum.
 
 ### Fixed
+- **Alinhamento de versão do pacote com a release atual (`1.1.0`)** (`pyproject.toml`, `src/__init__.py`): unificados `version = "1.1.0"` e `__version__ = "1.1.0"` para corresponder à linha de release atual no GitHub (`v1.1.0-models`), removendo a divergência anterior (`2.5.0` vs. `1.0.0`).
 - **Extração de templates de prompt em verde com colchetes `[...]`, placeholders `<campo>`, comparações `>2.0`/`<1.0` e divisores `═══`/`───`** (`src/pdf_extractor.py`, `tests/test_residual_fixer.py`):
   - `_split_code_box_prompt_groups` passa a isolar linhas puramente divisórias (`---`, `===`, `───`, `═══`) mantendo-as travadas e impedindo que contaminem cabeçalhos ou parágrafos vizinhos.
   - `_is_colored_prompt_prose_block` passa a reconhecer cabeçalhos ALL-CAPS de seção (`EXECUTIVE SUMMARY`, `RISK FACTORS`) e instruções de template entre colchetes (`[2-3 sentences: ...]`), placeholders `<title>`, comparações numéricas (`>2.0`, `<1.0`), `|` e `->` dentro de strings uniformemente cromáticas, mantendo código executável e JSON 100% travados.
