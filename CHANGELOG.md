@@ -5,6 +5,8 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/). Ent
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-11
+
 ### Added
 - **Comando CLI `vertopress fix-residual` e detecção de frases curtas via `lingua-language-detector`** (`src/residual_fixer.py`, `src/verifier_pdf_scans.py`, `cli.py`, `tests/test_residual_fixer.py`):
   - **Fluxo fechado `fix-residual <book_id>`**: automatiza o ciclo completo pós-build de auditoria de inglês residual e caixas mistas EN/PT-BR — varredura dry-run por padrão, extração cirúrgica de blocos faltantes para os lotes donos e `work/<book_id>/residual_queue.json` (`--extract`), bloqueio `PENDING_TRANSLATION` se houver blocos sem tradução, validação `check-batch`, emenda atômica das páginas afetadas (`--apply`) e revarredura antes $\rightarrow$ depois.

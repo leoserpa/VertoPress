@@ -142,7 +142,7 @@ VertoPress/
 │   └── en/                        # Diátaxis documentation in English (tutorial, how-to, reference, explanation)
 ├── workflows/
 │   └── editorial_workflow.py      # Multi-agent workflow orchestrator (`run_workflow`)
-├── assets/fonts/                  # 32 embedded Unicode PT-BR & Math fonts (OFL/Apache)
+├── assets/fonts/                  # 32 embedded open Unicode PT-BR & Math fonts
 ├── profiles/                      # Declarative publisher profiles (Manning, O'Reilly, Apress, Packt, PragProg, No Starch, Wiley, Springer, Academic)
 ├── src/                           # 50 modules in Python for extraction, typesetting, ONNX CPU QA, and auditing
 └── tests/                         # 269 automated regression & Golden Fixture tests (unit and E2E)
