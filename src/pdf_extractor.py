@@ -157,6 +157,8 @@ def _normalize_broken_smallcaps_line(r_ln: Dict[str, Any]) -> None:
     spans = r_ln.get("spans") or []
     if not spans:
         return
+    if any(detect_font_category(s.get("font", ""), s.get("flags", 0)) == "mono" for s in spans):
+        return
     max_sz = max(float(s.get("size", 10.0)) for s in spans)
     if max_sz > 11.8:
         return
@@ -289,6 +291,7 @@ _PROMPT_LIST_START_RE = re.compile(r"^\s*(?:[-*•]\s+|\d+[.)]\s+|#{2,6}\s+)")
 _PROMPT_INLINE_CALL_RE = re.compile(
     r"\{[A-Za-z_][A-Za-z0-9_.\-]{0,40}\}"
     r"|https?://(?:(?!&(?:quot|lt|gt|#x27);)[^\s\"'<>)\]])+"
+    r"|\b[A-Z][A-Z0-9_]{2,24}=[A-Za-z0-9_.\-]+\b"
     r"|\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\([^()\n]{0,100}\)"
     r"|\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b"
     r"|\b[A-Z][a-z]+(?:[A-Z][A-Za-z0-9]+)+\b"
@@ -1041,7 +1044,82 @@ def _is_colored_prompt_prose_block(
         plain_words = [w for w in re.findall(r"[A-Za-z]{2,}", probe_no_calls) if w not in ("tool", "slot")]
         if len(plain_words) >= 3 and _is_natural_language_mono_prose(probe_no_calls):
             return (True, True)
+        ws_alpha_words = [
+            t
+            for t in probe_no_calls.split()
+            if re.search(r"[A-Za-z]{2,}", t)
+            and "/" not in t
+            and t.strip(".,;:!?()[]\"'") not in ("tool", "slot")
+        ]
+        if len(ws_alpha_words) >= 4:
+            from .lang_detector import detect_residual_english
+
+            if detect_residual_english(probe_no_calls, min_confidence=0.92, min_words=4) is not None:
+                return (True, True)
     return (False, False)
+
+
+_DARK_SHELL_CMD_RE = re.compile(
+    r"^\s*(?:\$\s*)?(?:pip3?|uv|poetry|conda|python3?|node|npm|npx|yarn|pnpm|git|docker|kubectl|curl|wget|brew|apt(?:-get)?|chmod|mkdir|cd|ls|export|uvicorn|streamlit|pytest|bash|sh|make|cargo|go)\s+",
+    re.IGNORECASE,
+)
+_DARK_TELEMETRY_OR_TRACE_RE = re.compile(
+    r"(?m)(?:"
+    r"^\s*\[\s*\]\s+(?:agent|tool|llm|span|step)\b"
+    r"|^\s*(?:ticker|symbol)\s+verdict\b"
+    r"|^\s*[A-Z]{2,5}\s+[A-Z_]{4,}\s+\d+"
+    r"|^\s*Traceback\s+\(most recent call last\)"
+    r"|^\s*File\s+\"[^\"]+\",\s+line\s+\d+"
+    r"|^\s*[A-Za-z]+Error:\s+"
+    r")"
+)
+
+
+def _is_dark_box_lingua_prose(raw_group_text: str) -> bool:
+    """
+    Rede de segurança estatística (`lingua-language-detector`) para blocos dentro de caixas escuras
+    classificados como `CODE_BLOCK` por heurística rígida (ex.: nomes CamelCase como `ProfitabilityAgent`,
+    árvores `└─`, colchetes `[~250 words ...]`, tokens `ACTION=BUY;`).
+    Rejeita rigorosamente comandos shell, código executável, stack traces, JSON/dicts puros e telemetria.
+    """
+    stripped = raw_group_text.strip()
+    if not stripped or _DARK_JSON_STRUCT_ONLY_RE.match(stripped):
+        return False
+    if (
+        _DARK_JSON_KEY_LINE_RE.match(stripped)
+        or _DARK_DICT_OBJ_START_RE.match(stripped)
+        or '\\"' in stripped
+        or _DARK_SHELL_CMD_RE.match(stripped)
+        or _DARK_TELEMETRY_OR_TRACE_RE.search(stripped)
+        or _PROMPT_PY_KEYWORD_LINE_RE.search(stripped)
+        or _PROMPT_ASSIGNMENT_LINE_RE.search(stripped)
+    ):
+        return False
+    lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+    if not lines or all(_DARK_CONSOLE_LOG_LINE_RE.search(ln) for ln in lines):
+        return False
+    if any(pat.search(ln) for ln in lines for pat in CODE_SYNTAX_PATTERNS):
+        return False
+    # Rejeita literais JSON/Python puros (`{"a": 1}`, `['x', 'y']`) ou resumos com dict de telemetria (`{'FAIRLY_VALUED': 5}`)
+    if stripped.startswith(("{", "[")) and stripped.endswith(("}", "]", "},", "],")) and re.search(r"""['"][A-Za-z0-9_]+['"]\s*:""", stripped):
+        return False
+    if re.search(r"""\{['"][A-Z0-9_]{2,}['"]\s*:\s*\d+\}""", stripped):
+        return False
+
+    probe = _PROMPT_INLINE_CALL_RE.sub(" ", stripped)
+    probe = re.sub(r"[└├│─═]+", " ", probe)
+    probe = re.sub(r"[\[\]<>|]", " ", probe)
+    probe = re.sub(r"\s+", " ", probe).strip()
+    ws_alpha_words = [
+        t
+        for t in probe.split()
+        if re.search(r"[A-Za-z]{2,}", t) and "/" not in t
+    ]
+    if len(ws_alpha_words) < 4:
+        return False
+    from .lang_detector import detect_residual_english
+
+    return detect_residual_english(probe, min_confidence=0.92, min_words=4) is not None
 
 
 def _protect_prompt_inline_code_tokens(
@@ -1348,6 +1426,10 @@ def _extract_single_page_blocks(
                         _protect_dark_dict = True
                     elif _DARK_JSON_KEY_LINE_RE.match(raw_group_text):
                         b_type = "CODE_BLOCK"
+                elif b_type == "CODE_BLOCK" and _is_dark_box_lingua_prose(raw_group_text):
+                    b_type = "PROSE"
+                    _is_colored_prompt = True
+                    _protect_prompt_calls = True
         if (
             b_type == "PROSE"
             and vision_zones

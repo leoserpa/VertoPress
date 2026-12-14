@@ -5,6 +5,12 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/). Ent
 
 ## [Unreleased]
 
+### Added
+- **Rede de segurança estatística (`lingua-language-detector`) integrada ao `extract` para caixas escuras e prompts verdes** (`src/pdf_extractor.py`, `tests/test_residual_fixer.py`):
+  - Adicionada `_is_dark_box_lingua_prose` (e fallback em `_is_colored_prompt_prose_block`) que promove automaticamente prosa inglesa real (`>= 4` palavras, confiança `>= 0,92`) mesmo diante de formatos não previstos (nomes `CamelCase` como `ProfitabilityAgent`, árvores `└─`, colchetes `[~250 words ...]`, tokens `ACTION=BUY; CONFIDENCE=68`), envolvendo automaticamente tokens `UPPER_KEY=VAL`, `CamelCase` e `snake_case` em `<c id="cN">`.
+  - Blindagem rigorosa contra falsos positivos: comandos shell (`pip install`, `git`, `docker`, etc.), código Python/SQL, stack traces, slugs de repositório (`owner/repo-name`), JSON/dicts puros e traces de telemetria (`[ ] agent:...`, `{'FAIRLY_VALUED': 5}`) permanecem 100% travados como `CODE_BLOCK`.
+  - `_normalize_broken_smallcaps_line` agora ignora linhas em fonte monoespaçada para nunca converter identificadores `CamelCase` (como `ProfitabilityAgent`) em caixas de código/console no topo da página (`y0 < 85`) para maiúsculas.
+
 ### Fixed
 - **Extração de listas de dicts Python, JSON compacto e citações Markdown (`> `, `###✅`) em caixas escuras** (`src/pdf_extractor.py`, `src/classifier.py`, `tests/test_residual_fixer.py`):
   - Adicionados `_DARK_DICT_OBJ_START_RE`, `_is_dark_dict_prose_object` e `_protect_dark_dict_syntax` para extrair valores em prosa de dicts Python (`[{'name': '...', 'rationale': '...'}]`) e JSON compacto (`[{"score":7,"reasoning":"..."}]`) em caixas escuras, travando 100% das chaves, metadados numéricos, aspas e colchetes em tags `<c id="cN">`.

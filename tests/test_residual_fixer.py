@@ -457,6 +457,45 @@ class TestResidualFixer(unittest.TestCase):
         self.assertTrue(any('"score":7' in v for v in all_prot_vals))
         doc.close()
 
+    def test_lingua_extract_safety_net_promotes_dark_prose_and_locks_code_and_telemetry(self):
+        """Rede de segurança lingua no extract deve promover prosa em caixa escura (protegendo CamelCase e KEY=VAL em <c>) e manter shell, código, stack traces e telemetria travados."""
+        from collections import defaultdict
+        from src.pdf_extractor import _extract_single_page_blocks
+
+        doc = pymupdf.open()
+        p = doc.new_page(width=540, height=720)
+        p.draw_rect(pymupdf.Rect(72, 50, 468, 420), fill=(0.16, 0.17, 0.21), color=None)
+        white = (0.97, 0.97, 0.95)
+        y = 74
+        for line in (
+            "Ratios extracted for AAPL. Handing off to the ProfitabilityAgent for scoring.",
+            "[~250 words synthesizing fundamentals, ending with: ACTION=BUY; CONFIDENCE=68]",
+            "pip install google-genai",
+            "[ ] agent:OrchestratorAgent (9665 ms)",
+            "[ ] tool:financial_data_analysis (3423 ms)",
+            "total cost: $0.00255 verdict distribution: {'FAIRLY_VALUED': 5}",
+            "def compute_sharpe(returns): return returns.mean()",
+        ):
+            p.insert_text((82, y), line, fontname="cour", fontsize=7.5, color=white)
+            y += 32
+
+        blks = _extract_single_page_blocks(doc[0], 1, {}, defaultdict(int))
+        texts = " || ".join(b["source_text"] for b in blks)
+        # Prosa real em inglês promovida com tokens técnicos protegidos em <c>
+        self.assertIn("Handing off to the", texts)
+        self.assertIn("synthesizing fundamentals", texts)
+        all_prot_vals = [v for b in blks for v in (b.get("protected_tokens") or {}).values()]
+        self.assertIn("ProfitabilityAgent", all_prot_vals)
+        self.assertIn("ACTION=BUY", all_prot_vals)
+        self.assertIn("CONFIDENCE=68", all_prot_vals)
+        # Comandos shell, telemetria e código Python 100% travados
+        self.assertNotIn("pip install", texts)
+        self.assertNotIn("OrchestratorAgent", texts)
+        self.assertNotIn("financial_data_analysis", texts)
+        self.assertNotIn("FAIRLY_VALUED", texts)
+        self.assertNotIn("compute_sharpe", texts)
+        doc.close()
+
 
 if __name__ == "__main__":
     unittest.main()
