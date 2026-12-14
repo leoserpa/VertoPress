@@ -695,6 +695,7 @@ def _split_dark_box_react_groups(
 _DARK_CONSOLE_LOG_LINE_RE = re.compile(
     r"^\s*(?:"
     r"={6,}\s*$|-{6,}\s*$"
+    r"|={2,}\s+\S.*?\s*={2,}\s*$"
     r"|\[(?:token usage|Tool|FunctionCall|FunctionExecutionResult)\b"
     r"|\[[A-Za-z][A-Za-z0-9_]*\]\s*\[(?:Tool|FunctionCall|FunctionExecutionResult)\b"
     r"|(?:arguments|content|args)\s*=\s*['\"{\[]"

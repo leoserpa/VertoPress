@@ -434,6 +434,8 @@ class TestResidualFixer(unittest.TestCase):
         for line in (
             "###✅ Bottom Line Recommendation",
             "> **AAPL appears moderately overvalued relative to the sector.**",
+            "=== FNOLAgent ===",
+            "Parsed 4 documents. Front bumper + headlight damage.",
             "[{'name': 'Buy NVDA Weekly Put Options', 'rationale': 'Direct single-name protection against an adverse earnings move.'},",
             '[{"score":7,"reasoning":"Protection (7/10): The 95/80 put spread provides meaningful downside protection."}]',
         ):
@@ -444,6 +446,8 @@ class TestResidualFixer(unittest.TestCase):
         texts = " || ".join(b["source_text"] for b in blks)
         self.assertIn("Bottom Line Recommendation", texts)
         self.assertIn("AAPL appears moderately overvalued", texts)
+        self.assertIn("Parsed 4 documents", texts)
+        self.assertNotIn("=== FNOLAgent ===", texts)
         self.assertIn("Buy NVDA Weekly Put Options", texts)
         self.assertIn("Direct single-name protection", texts)
         self.assertIn("Protection (7/10)", texts)
