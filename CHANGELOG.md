@@ -5,6 +5,11 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/). Ent
 
 ## [Unreleased]
 
+### Fixed
+- **Extração de listas de dicts Python, JSON compacto e citações Markdown (`> `, `###✅`) em caixas escuras** (`src/pdf_extractor.py`, `src/classifier.py`, `tests/test_residual_fixer.py`):
+  - Adicionados `_DARK_DICT_OBJ_START_RE`, `_is_dark_dict_prose_object` e `_protect_dark_dict_syntax` para extrair valores em prosa de dicts Python (`[{'name': '...', 'rationale': '...'}]`) e JSON compacto (`[{"score":7,"reasoning":"..."}]`) em caixas escuras, travando 100% das chaves, metadados numéricos, aspas e colchetes em tags `<c id="cN">`.
+  - Atualizados `_MD_HEADING_PREFIX_RE` (suportando títulos Markdown com emoji/símbolo como `###✅`) e `_MD_BLOCKQUOTE_PREFIX_RE` (suportando citações `> ...` em saídas Markdown monoespaçadas).
+
 ## [1.2.0] - 2026-12-11
 
 ### Added

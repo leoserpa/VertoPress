@@ -316,6 +316,8 @@ _DARK_DICT_CONTENT_RE = re.compile(
 _DARK_JSON_ARR_FULL_RE = re.compile(r'^(\s*")((?:[^"\\{}]|\\u[0-9a-fA-F]{4})+?)("\s*,?\s*)$', re.DOTALL)
 _DARK_JSON_ARR_OPEN_RE = re.compile(r'^(\s*")((?:[^"\\{}]|\\u[0-9a-fA-F]{4}){18,})$', re.DOTALL)
 _DARK_JSON_ARR_CLOSE_RE = re.compile(r'^((?:[^"\\{}]|\\u[0-9a-fA-F]{4}){10,}?)("\s*,?\s*)$', re.DOTALL)
+_DARK_DICT_CLOSE_RE = re.compile(r"^((?:[^'\\{}]|\\u[0-9a-fA-F]{4}){12,}?)('\s*\}\s*\]?\s*,?\s*)$", re.DOTALL)
+_DARK_DICT_OBJ_START_RE = re.compile(r"""^\s*\[?\{\s*['"][A-Za-z_][A-Za-z0-9_]{0,40}['"]\s*:""")
 _DARK_JSON_STRUCT_ONLY_RE = re.compile(r"^\s*[\{\}\[\]],?\s*$")
 _DARK_JSON_KEY_LINE_RE = re.compile(r'^\s*"[^"\n]{1,60}"\s*:')
 
@@ -607,7 +609,10 @@ def _split_dark_box_json_groups(
             continue
         texts = [(ln.get("text") or "").strip() for ln in group]
         has_json_struct = any(
-            _DARK_JSON_STRUCT_ONLY_RE.match(t) or _DARK_JSON_KEY_LINE_RE.match(t) or _DARK_DICT_CONTENT_RE.match(t)
+            _DARK_JSON_STRUCT_ONLY_RE.match(t)
+            or _DARK_JSON_KEY_LINE_RE.match(t)
+            or _DARK_DICT_CONTENT_RE.match(t)
+            or _DARK_DICT_OBJ_START_RE.match(t)
             for t in texts
         )
         if not has_json_struct:
@@ -620,13 +625,14 @@ def _split_dark_box_json_groups(
             prev_t = (sub[-1].get("text") or "").strip()
             prev_closed = (
                 bool(_DARK_JSON_STRUCT_ONLY_RE.match(prev_t))
-                or prev_t.endswith(("{", "[", '",', '"', "}", "]", "},", "],"))
+                or prev_t.endswith(("{", "[", '",', '"', "}", "]", "},", "],", "'}", "'},", "'}]"))
                 or bool(re.search(r":\s*(?:-?\d+(?:\.\d+)?|true|false|null),?\s*$", prev_t))
             )
             cur_new_item = (
                 bool(_DARK_JSON_STRUCT_ONLY_RE.match(cur_t))
                 or bool(_DARK_JSON_KEY_LINE_RE.match(cur_t))
                 or bool(_DARK_DICT_CONTENT_RE.match(cur_t))
+                or bool(_DARK_DICT_OBJ_START_RE.match(cur_t))
                 or (cur_t.startswith('"') and prev_closed)
             )
             if cur_new_item or bool(_DARK_JSON_STRUCT_ONLY_RE.match(prev_t)) or prev_t.endswith(("{", "[")):
@@ -820,13 +826,14 @@ def _match_dark_box_json_prose(group_text: str) -> Optional[Tuple[str, str]]:
         (_DARK_JSON_ARR_FULL_RE, 3),
         (_DARK_JSON_ARR_OPEN_RE, 4),
         (_DARK_JSON_ARR_CLOSE_RE, 3),
+        (_DARK_DICT_CLOSE_RE, 3),
     ):
         m = pat.match(raw)
         if not m:
             continue
         if pat in (_DARK_JSON_ARR_OPEN_RE, _DARK_JSON_KV_OPEN_PROSE_RE):
             prefix, val, suffix = m.group(1), m.group(2), ""
-        elif pat is _DARK_JSON_ARR_CLOSE_RE:
+        elif pat in (_DARK_JSON_ARR_CLOSE_RE, _DARK_DICT_CLOSE_RE):
             prefix, val, suffix = "", m.group(1), m.group(2)
         else:
             prefix, val, suffix = m.group(1), m.group(2), m.group(3)
@@ -922,6 +929,58 @@ def _apply_boundary_delim_protection(
             out = f'{trimmed}<c id="{cid}">{esc_suffix}</c>'
 
     return out, protected
+
+
+_DARK_DICT_SYNTAX_ESCAPED_RE = re.compile(
+    r"(?:"
+    r"\[?\{\s*(?:(?:&#x27;|&quot;)[A-Za-z_][A-Za-z0-9_]{0,40}(?:&#x27;|&quot;)\s*:\s*(?:-?\d+(?:\.\d+)?|true|false|null)\s*,\s*)*"
+    r"(?:&#x27;|&quot;)[A-Za-z_][A-Za-z0-9_]{0,40}(?:&#x27;|&quot;)\s*:\s*(?:&#x27;|&quot;)"
+    r"|(?:&#x27;|&quot;)\s*,\s*(?:&#x27;|&quot;)[A-Za-z_][A-Za-z0-9_]{0,40}(?:&#x27;|&quot;)\s*:\s*(?:&#x27;|&quot;)"
+    r"|(?:&#x27;|&quot;)?\s*\}\s*\]?\s*,?\s*$"
+    r")"
+)
+
+
+def _is_dark_dict_prose_object(raw_group_text: str) -> bool:
+    """Detecta objetos dict Python ou JSON compacto em caixas escuras contendo valores em prosa traduzível (>= 4 palavras)."""
+    stripped = raw_group_text.strip()
+    if not _DARK_DICT_OBJ_START_RE.match(stripped):
+        return False
+    if '\\"' in stripped or _PROMPT_PY_KEYWORD_LINE_RE.search(stripped):
+        return False
+    # Remove chaves e pontuação estrutural para contar palavras reais de prosa nos valores
+    vals_only = re.sub(r"""['"][A-Za-z_][A-Za-z0-9_]{0,40}['"]\s*:""", " ", stripped)
+    words = re.findall(r"[A-Za-z]{2,}", vals_only)
+    return len(words) >= 4
+
+
+def _protect_dark_dict_syntax(
+    rich_text: str,
+    protected: Dict[str, str],
+) -> Tuple[str, Dict[str, str]]:
+    """Envolve chaves, aspas estruturais, números de metadado (`"score":7`) e chaves/colchetes de dicts em caixas escuras com `<c id="cN">`."""
+    if not rich_text:
+        return rich_text, protected
+    next_idx = 1
+    while f"c{next_idx}" in protected:
+        next_idx += 1
+
+    def _wrap_syn(m: re.Match) -> str:
+        nonlocal next_idx
+        tok = m.group(0)
+        cid = f"c{next_idx}"
+        next_idx += 1
+        protected[cid] = html.unescape(tok)
+        return f'<c id="{cid}">{tok}</c>'
+
+    parts = re.split(r"(<c\s+[^>]*>.*?</c>|<m\s+[^>]*>.*?</m>|<[^>]+>)", rich_text, flags=re.DOTALL)
+    out_parts: List[str] = []
+    for i, part in enumerate(parts):
+        if i % 2 == 1:
+            out_parts.append(part)
+        else:
+            out_parts.append(_DARK_DICT_SYNTAX_ESCAPED_RE.sub(_wrap_syn, part))
+    return "".join(out_parts), protected
 
 
 def _is_colored_prompt_prose_block(
@@ -1231,6 +1290,7 @@ def _extract_single_page_blocks(
         x0, y0, x1, y1 = group_rect.x0, group_rect.y0, group_rect.x1, group_rect.y1
         _is_colored_prompt = False
         _protect_prompt_calls = False
+        _protect_dark_dict = False
         _boundary_delims: Optional[Tuple[str, str]] = None
         raw_group_text = "\n".join(ln["text"] for ln in group)
         # Se um bloco predominantemente monoespaçado está dentro de uma caixa de código:
@@ -1271,8 +1331,9 @@ def _extract_single_page_blocks(
                 _is_json_shape = (
                     bool(_DARK_JSON_KEY_LINE_RE.match(raw_group_text))
                     or bool(_DARK_DICT_CONTENT_RE.match(raw_group_text))
+                    or bool(_DARK_DICT_OBJ_START_RE.match(raw_group_text))
                     or raw_group_text.lstrip().startswith('"')
-                    or raw_group_text.rstrip().endswith(('",', '"'))
+                    or raw_group_text.rstrip().endswith(('",', '"', "'}", "'},", "'}]"))
                 )
                 if _is_json_shape:
                     _json_delims = _match_dark_box_json_prose(raw_group_text)
@@ -1280,6 +1341,10 @@ def _extract_single_page_blocks(
                         b_type = "PROSE"
                         _is_colored_prompt = True
                         _boundary_delims = _json_delims
+                    elif _is_dark_dict_prose_object(raw_group_text):
+                        b_type = "PROSE"
+                        _is_colored_prompt = True
+                        _protect_dark_dict = True
                     elif _DARK_JSON_KEY_LINE_RE.match(raw_group_text):
                         b_type = "CODE_BLOCK"
         if (
@@ -1351,6 +1416,8 @@ def _extract_single_page_blocks(
                 _boundary_delims[0],
                 _boundary_delims[1],
             )
+        if _protect_dark_dict:
+            rich_text, protected = _protect_dark_dict_syntax(rich_text, protected)
         if _protect_prompt_calls:
             rich_text, protected = _protect_prompt_inline_code_tokens(rich_text, protected)
         if not rich_text.strip():

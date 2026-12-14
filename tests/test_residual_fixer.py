@@ -421,6 +421,38 @@ class TestResidualFixer(unittest.TestCase):
         self.assertNotIn("------------------------------------", texts)
         doc.close()
 
+    def test_dark_box_python_dicts_compact_json_and_md_blockquote_extract_safely(self):
+        """Caixas escuras com dicts Python (`[{'name': ..., 'rationale': ...}]`), JSON compacto (`[{"score":7,"reasoning":"..."}]`) e citações Markdown (`> `, `###✅`) devem extrair prosa com sintaxe travada em `<c>`."""
+        from collections import defaultdict
+        from src.pdf_extractor import _extract_single_page_blocks
+
+        doc = pymupdf.open()
+        p = doc.new_page(width=540, height=720)
+        p.draw_rect(pymupdf.Rect(72, 60, 468, 380), fill=(0.16, 0.17, 0.21), color=None)
+        white = (0.97, 0.97, 0.95)
+        y = 82
+        for line in (
+            "###✅ Bottom Line Recommendation",
+            "> **AAPL appears moderately overvalued relative to the sector.**",
+            "[{'name': 'Buy NVDA Weekly Put Options', 'rationale': 'Direct single-name protection against an adverse earnings move.'},",
+            '[{"score":7,"reasoning":"Protection (7/10): The 95/80 put spread provides meaningful downside protection."}]',
+        ):
+            p.insert_text((82, y), line, fontname="cour", fontsize=7.5, color=white)
+            y += 28
+
+        blks = _extract_single_page_blocks(doc[0], 1, {}, defaultdict(int))
+        texts = " || ".join(b["source_text"] for b in blks)
+        self.assertIn("Bottom Line Recommendation", texts)
+        self.assertIn("AAPL appears moderately overvalued", texts)
+        self.assertIn("Buy NVDA Weekly Put Options", texts)
+        self.assertIn("Direct single-name protection", texts)
+        self.assertIn("Protection (7/10)", texts)
+        # Chaves e sintaxe de dict/JSON devem estar protegidas em protected_tokens
+        all_prot_vals = [v for b in blks for v in (b.get("protected_tokens") or {}).values()]
+        self.assertTrue(any("'name':" in v for v in all_prot_vals))
+        self.assertTrue(any('"score":7' in v for v in all_prot_vals))
+        doc.close()
+
 
 if __name__ == "__main__":
     unittest.main()

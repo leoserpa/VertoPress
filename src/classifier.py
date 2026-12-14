@@ -54,8 +54,9 @@ PROMPT_SINGLE_LABEL_RE = re.compile(
 NATURAL_PLACEHOLDER_RE = re.compile(r"<[a-z][a-z0-9\s\-]{2,40}>|\[[A-Z][A-Z0-9\s\-_]{2,35}\]|\{+[a-zA-Z_][a-zA-Z0-9_\s\-]{1,40}\}+")
 
 
-# Cabeçalhos Markdown (2..6 '#' + espaço, jamais '# ' de comentário Python ou '#include') e negrito fechado (**...**)
-_MD_HEADING_PREFIX_RE = re.compile(r"(?m)^\s*#{2,6}\s+")
+# Cabeçalhos Markdown (2..6 '#' + espaço ou símbolo como emoji, jamais '# ' de comentário Python ou '#include'), citações (`> `) e negrito fechado (**...**)
+_MD_HEADING_PREFIX_RE = re.compile(r"(?m)^\s*#{2,6}(?:\s+|(?=[^\w#]))")
+_MD_BLOCKQUOTE_PREFIX_RE = re.compile(r"(?m)^\s*>\s+")
 _MD_BOLD_INLINE_RE = re.compile(r"\*\*([A-Za-z0-9][^*]{0,80})\*\*")
 _MD_LIST_PREFIX_RE = re.compile(r"(?m)^\s*(?:[•◦▪\-*]\s+|\d+[.)]\s+)")
 # Abreviações latinas comuns em prosa técnica que não são acesso a atributo (`obj.attr`)
@@ -87,6 +88,7 @@ def _is_natural_language_mono_prose(cleaned: str) -> bool:
     # Remove cabeçalhos Markdown (## .. ######), marcadores de lista e negrito fechado (**texto**)
     # sem afetar comentários de código ('# comment'), diretivas ('#include') ou '**kwargs'.
     probe = _MD_HEADING_PREFIX_RE.sub("", cleaned)
+    probe = _MD_BLOCKQUOTE_PREFIX_RE.sub("", probe)
     probe = _MD_LIST_PREFIX_RE.sub("", probe)
     probe = _MD_BOLD_INLINE_RE.sub(r"\1", probe)
     probe = _PROMPT_CHOICE_ENUM_RE.sub("choices", probe)
