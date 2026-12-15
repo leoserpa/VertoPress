@@ -419,7 +419,7 @@ def inject_batch_glossary_hints(book_id: str, work_dir: Optional[Path] = None) -
     if toc_path.exists():
         try:
             toc_items = json.loads(toc_path.read_text(encoding="utf-8")) or []
-        except Exception:
+        except (OSError, json.JSONDecodeError):
             toc_items = []
 
     batches_updated = 0
@@ -452,6 +452,9 @@ def inject_batch_glossary_hints(book_id: str, work_dir: Optional[Path] = None) -
             changed = True
         if chap_ctx is not None and bdata.get("batch_chapter_context") != chap_ctx:
             bdata["batch_chapter_context"] = chap_ctx
+            changed = True
+        elif chap_ctx is None and "batch_chapter_context" in bdata:
+            bdata.pop("batch_chapter_context", None)
             changed = True
         if changed:
             from .tm_store import _atomic_write_json

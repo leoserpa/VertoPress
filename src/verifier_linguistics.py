@@ -1010,7 +1010,8 @@ def check_acronym_invariance(
         return []
 
     trn_upper = trn_plain.upper()
-    trn_raw_upper = (translated_text or "").upper()
+    # Remove apenas tags HTML preservando conteúdo interno de `<c>`/`<m>`/`<code>` (evita mascarar siglas como `ID`, `SPAN`, `CODE` via atributos HTML)
+    trn_no_tags_upper = re.sub(r"<[^>]+>", " ", translated_text or "").upper()
     missing: List[str] = []
     seen: set = set()
     for acr in _UPPER_ACRONYM_RE.findall(src_plain):
@@ -1020,7 +1021,7 @@ def check_acronym_invariance(
         equivalents = _PT_BR_ACRONYM_EQUIVALENTS.get(acr, (acr,))
         found = any(
             (re.search(rf"\b{re.escape(eq)}\b", trn_upper) is not None)
-            or (re.search(rf"\b{re.escape(eq)}\b", trn_raw_upper) is not None)
+            or (re.search(rf"\b{re.escape(eq)}\b", trn_no_tags_upper) is not None)
             for eq in equivalents
         )
         if not found:

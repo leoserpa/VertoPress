@@ -304,6 +304,8 @@ _TRIPLE_QUOTE_CLOSE_PROSE_RE = re.compile(
     r'^(.*\S)((?:"""|\'\'\')\s*,?\s*\)?\s*)$',
     re.DOTALL,
 )
+_DOCTEST_LINE_RE = re.compile(r"^\s*(?:>>>|\.\.\.)(?:\s|$)")
+_STANDALONE_DOCSTRING_OPEN_RE = re.compile(r"^\s*(?:r|f|rf|fr)?(?:\"\"\"|''')\s*\S", re.IGNORECASE)
 _DARK_JSON_KV_PROSE_RE = re.compile(
     r'^(\s*"[^"\n]{1,60}"\s*:\s*")((?:[^"\\]|\\u[0-9a-fA-F]{4})+)("\s*,?\s*)$',
     re.DOTALL,
@@ -378,7 +380,7 @@ def _is_triple_quote_boundary_prompt_line(ln: Dict[str, Any]) -> bool:
             break
     if not has_chromatic_prose:
         # Permite também abertura isolada de docstring monocromática (`"""A node in...`, sem atribuição `=`)
-        if not re.match(r"^\s*(?:r|f|rf|fr)?(?:\"\"\"|''')\s*\S", txt, re.IGNORECASE):
+        if not _STANDALONE_DOCSTRING_OPEN_RE.match(txt):
             return False
     inner = txt
     m_open = _TRIPLE_QUOTE_OPEN_PROSE_RE.match(inner)
@@ -813,10 +815,6 @@ def _match_triple_quote_boundary_prompt(
     if len(plain_words) >= 2 and _PROMPT_SHORT_HEADER_RE.match(cleaned):
         return (prefix, suffix)
     return None
-
-
-_DOCTEST_LINE_RE = re.compile(r"^\s*(?:>>>|\.\.\.)(?:\s|$)")
-_STANDALONE_DOCSTRING_OPEN_RE = re.compile(r"^\s*(?:r|f|rf|fr)?(?:\"\"\"|''')\s*\S", re.IGNORECASE)
 
 
 def _is_open_docstring_prose_block(
@@ -1426,7 +1424,9 @@ def _extract_single_page_blocks(
 
     page_blocks: List[Dict[str, Any]] = []
     seq = 1
-    _open_docstring_quote: Dict[int, Optional[str]] = {}
+    # Estado por caixa de código: None | ("doc", quote) | ("locked", quote)
+    # Rastrear também strings atribuídas monocromáticas ("locked") impede inversão de paridade no fechamento `"""`.
+    _open_triple_state: Dict[int, Optional[Tuple[str, str]]] = {}
     for group, all_spans, group_text, group_rect, in_diagram, b_type in _pre_classified:
         x0, y0, x1, y1 = group_rect.x0, group_rect.y0, group_rect.x1, group_rect.y1
         _is_colored_prompt = False
@@ -1445,7 +1445,8 @@ def _extract_single_page_blocks(
             _matching_cboxes = [_bi for _bi, _cbox in enumerate(_code_bg_boxes) if _cbox.intersects(group_rect)]
             if _matching_cboxes:
                 _cbox_idx = _matching_cboxes[0]
-                _active_doc_q = _open_docstring_quote.get(_cbox_idx)
+                _cur_triple = _open_triple_state.get(_cbox_idx)
+                _active_doc_q = _cur_triple[1] if (_cur_triple and _cur_triple[0] == "doc") else None
                 _tot_c = sum(len((s.get("text") or "").strip()) for s in all_spans) or 1
                 _mon_c = sum(
                     len((s.get("text") or "").strip())
@@ -1459,7 +1460,7 @@ def _extract_single_page_blocks(
                         _is_colored_prompt = True
                         _protect_prompt_calls = _needs_call_prot
                     else:
-                        _allow_mono_doc = bool(_STANDALONE_DOCSTRING_OPEN_RE.match(raw_group_text))
+                        _allow_mono_doc = bool(_cur_triple is None and _STANDALONE_DOCSTRING_OPEN_RE.match(raw_group_text))
                         _tq_delims = _match_triple_quote_boundary_prompt(
                             all_spans, raw_group_text, allow_monochrome=_allow_mono_doc
                         )
@@ -1482,23 +1483,29 @@ def _extract_single_page_blocks(
                         elif b_type in ("PROSE", "DIAGRAM_LABEL") and _boxes_with_code:
                             if any(_bi in _boxes_with_code for _bi in _matching_cboxes):
                                 b_type = "CODE_BLOCK"
-                # Atualiza estado de abertura/fechamento de docstring (`"""` / `'''`) para os blocos seguintes na mesma caixa
-                # (monocromático abre apenas em docstrings isoladas sem `=`, preservando `VAR = """` monocromático travado).
-                if _active_doc_q is None:
-                    _opens_standalone_doc = any(
-                        _STANDALONE_DOCSTRING_OPEN_RE.match(ln.get("text") or "")
-                        or (ln.get("text") or "").strip() in ('"""', "'''")
-                        for ln in group
-                    )
-                    _opens_colored_doc = _is_colored_prompt or _has_uniform_chromatic_string_color(all_spans)
-                    if _opens_standalone_doc or _opens_colored_doc:
-                        if raw_group_text.count('"""') % 2 == 1:
-                            _open_docstring_quote[_cbox_idx] = '"""'
-                        elif raw_group_text.count("'''") % 2 == 1:
-                            _open_docstring_quote[_cbox_idx] = "'''"
+                # Atualiza estado de abertura/fechamento de aspas triplas (`"""` / `'''`) na caixa:
+                # - Docstring isolada ou string colorida abre ("doc", q);
+                # - Atribuição monocromática (`VAR = """`) abre ("locked", q) para fechar corretamente no `"""` final.
+                if _cur_triple is None:
+                    _opened_q: Optional[str] = None
+                    if raw_group_text.count('"""') % 2 == 1:
+                        _opened_q = '"""'
+                    elif raw_group_text.count("'''") % 2 == 1:
+                        _opened_q = "'''"
+                    if _opened_q is not None:
+                        _opens_standalone_doc = any(
+                            _STANDALONE_DOCSTRING_OPEN_RE.match(ln.get("text") or "")
+                            or (ln.get("text") or "").strip() in ('"""', "'''")
+                            for ln in group
+                        )
+                        _opens_colored_doc = _is_colored_prompt or _has_uniform_chromatic_string_color(all_spans)
+                        _open_triple_state[_cbox_idx] = (
+                            "doc" if (_opens_standalone_doc or _opens_colored_doc) else "locked",
+                            _opened_q,
+                        )
                 else:
-                    if raw_group_text.count(_active_doc_q) % 2 == 1:
-                        _open_docstring_quote[_cbox_idx] = None
+                    if raw_group_text.count(_cur_triple[1]) % 2 == 1:
+                        _open_triple_state[_cbox_idx] = None
 
         # Em caixas escuras de saída JSON/dict de LLM, extrai valores em prosa protegendo chaves/aspas em `<c>`
         # e trava campos JSON curtos/numéricos (`"company": "Apple",`) para jamais traduzir chaves ou literais de código.

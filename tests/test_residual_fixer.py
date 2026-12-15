@@ -816,6 +816,52 @@ class TestResidualFixer(unittest.TestCase):
             self.assertEqual(saved["batch_chapter_context"]["chapter_en"], "Chapter 1: Foundations")
             self.assertEqual(saved["batch_chapter_context"]["section_pt_br"], "1.2 Pipelines de agentes")
 
+            # Se toc.json for removido, batch_chapter_context obsoleto deve ser limpo
+            (book_dir / "toc.json").unlink()
+            inject_batch_glossary_hints("mkf_book", work_dir=work_dir)
+            saved2 = json.loads(bpath.read_text(encoding="utf-8"))
+            self.assertNotIn("batch_chapter_context", saved2)
+
+    def test_ocr_review_fixes_docstring_parity_and_html_attr_acronym_masking(self):
+        """Fechamento \"\"\" de atribuição monocromática não deve inverter paridade de docstring; atributo id=\"c1\" não deve mascarar sigla ID ausente."""
+        from collections import defaultdict
+        from src.pdf_extractor import _extract_single_page_blocks
+        from src.verifier_linguistics import check_acronym_invariance
+
+        # 1) Paridade de """ após VAR = """ monocromático
+        doc = pymupdf.open()
+        p = doc.new_page(width=540, height=720)
+        p.draw_rect(pymupdf.Rect(72, 100, 468, 360), fill=(0.95, 0.95, 0.95), color=None)
+        black = (0.1, 0.1, 0.1)
+        for yy, txt in [
+            (120, 'PROMPT = """'),
+            (152, "Estimate the intrinsic value of a stock using two methods."),
+            (184, '"""'),
+            (216, "This line sits outside the closed triple-quoted assignment."),
+        ]:
+            p.insert_text((82, yy), txt, fontname="cour", fontsize=8.0, color=black)
+        blks = _extract_single_page_blocks(doc[0], 1, {}, defaultdict(int))
+        texts = " || ".join(b["source_text"] for b in blks)
+        self.assertNotIn("Estimate the intrinsic value", texts)
+        self.assertNotIn("outside the closed triple-quoted", texts)
+        doc.close()
+
+        # 2) Atributo HTML id="c1" não deve mascarar ausência da sigla ID
+        acr = check_acronym_invariance(
+            "Verify the customer ID before calling the internal service.",
+            'Verifique o número do cliente antes de chamar <c id="c1">svc()</c>.',
+        )
+        self.assertTrue(acr)
+        self.assertIn("ID", acr[0]["acronyms"])
+        # Conteúdo interno de <c> continua sendo reconhecido como sigla preservada
+        self.assertEqual(
+            check_acronym_invariance(
+                "Verify the customer ID before calling the internal service.",
+                'Verifique o <c id="c1">ID</c> do cliente antes de chamar o serviço.',
+            ),
+            [],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

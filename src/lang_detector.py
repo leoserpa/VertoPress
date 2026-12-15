@@ -51,7 +51,7 @@ _EN_SEGMENT_FUNCTION_WORDS = frozenset({
     "within", "before", "after", "about", "their", "these", "those", "have",
     "has", "were", "been", "being", "are", "was", "for", "your", "our",
     "they", "them", "must", "will", "not", "only", "also", "more", "most",
-    "each", "every", "such", "other", "both", "than", "then", "into", "onto",
+    "each", "every", "such", "other", "both", "than", "then", "onto",
     "using", "based", "given", "shown", "below", "above",
 })
 

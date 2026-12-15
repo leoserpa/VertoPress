@@ -23,6 +23,10 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/). Ent
   - `_normalize_broken_smallcaps_line` agora ignora linhas em fonte monoespaçada para nunca converter identificadores `CamelCase` (como `ProfitabilityAgent`) em caixas de código/console no topo da página (`y0 < 85`) para maiúsculas.
 
 ### Fixed
+- **Correções apontadas pelo Open Code Review** (`src/pdf_extractor.py`, `src/verifier_linguistics.py`, `src/glossary_enforcer.py`, `src/lang_detector.py`, `tests/test_residual_fixer.py`):
+  - Corrigida inversão de paridade no rastreamento de aspas triplas (`_open_triple_state` com estado `("locked", quote)`) para que o `"""` de fechamento de atribuições monocromáticas (`VAR = """`) nunca abra falsamente uma docstring.
+  - Removidas tags HTML antes da busca de acrônimos em `check_acronym_invariance`, impedindo que atributos como `<c id="c1">` ou `<span style="...">` mascarem siglas ausentes (`ID`, `SPAN`, `CODE`).
+  - Limpeza de `batch_chapter_context` obsoleto em `inject_batch_glossary_hints` quando `toc.json` não possui capítulo ativo, estreitamento de exceção para `(OSError, json.JSONDecodeError)`, remoção de `"into"` duplicado em `_EN_SEGMENT_FUNCTION_WORDS` e reuso de `_STANDALONE_DOCSTRING_OPEN_RE`.
 - **Extração de listas de dicts Python, JSON compacto e citações Markdown (`> `, `###✅`) em caixas escuras** (`src/pdf_extractor.py`, `src/classifier.py`, `tests/test_residual_fixer.py`):
   - Adicionados `_DARK_DICT_OBJ_START_RE`, `_is_dark_dict_prose_object` e `_protect_dark_dict_syntax` para extrair valores em prosa de dicts Python (`[{'name': '...', 'rationale': '...'}]`) e JSON compacto (`[{"score":7,"reasoning":"..."}]`) em caixas escuras, travando 100% das chaves, metadados numéricos, aspas e colchetes em tags `<c id="cN">`.
   - Atualizados `_MD_HEADING_PREFIX_RE` (suportando títulos Markdown com emoji/símbolo como `###✅`) e `_MD_BLOCKQUOTE_PREFIX_RE` (suportando citações `> ...` em saídas Markdown monoespaçadas).
