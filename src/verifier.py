@@ -20,6 +20,7 @@ from .verifier_linguistics import (
     check_numeric_invariance,
     check_prose_figure_ui_coherence,
     check_pt_br_editorial_format,
+    check_style_fidelity,
     check_untranslated_echo,
     sanitize_pt_br_typography,
 )
@@ -258,17 +259,20 @@ def verify_single_batch(
     book_id: str,
     batch_file: str,
     auto_fix: bool = True,
+    strict: bool = True,
 ) -> Dict[str, Any]:
     """
     Validador rápido (<0.1s) de lote individual (`batch_NNN.json`) para subagentes `batch-translator`:
     - Verifica se há blocos sem tradução (`missing_translations`).
     - Aplica (se `auto_fix=True`) o linter PT-BR (`lint_and_fix_pt_br_text`), o polidor editorial
       (`polish_editorial_pt_br`), o glossário do projeto e o balanceador de tags HTML (`<b>, <i>, <u>, <s>, <span>, <code>`).
-    - Verifica preservação de tokens `<c>`/`<m>`, invariância numérica/negação/referências cruzadas
-      e estouros de orçamento de caracteres (`over_budget_blocks`).
+    - Verifica preservação de tokens `<c>`/`<m>`, invariância numérica/negação/matemática/referências cruzadas,
+      fidelidade de estilo (`<b>`/`<i>`), inglês residual por bloco e por sentença (`lingua`) e estouros de orçamento.
+    - Com `strict=True` (padrão), reprova (`FAILED`) o lote diante de eco em inglês, inglês residual, títulos de
+      passos em inglês, corrupção matemática ou negrito fantasma extenso.
     """
     from .editorial_polisher import polish_editorial_pt_br
-    from .lang_detector import detect_residual_english
+    from .lang_detector import detect_residual_english, detect_residual_english_segments
     from .pt_spellchecker import check_pt_br_spelling, extract_glossary_whitelist
 
     project_dir = WORK_DIR / book_id
@@ -297,6 +301,7 @@ def verify_single_batch(
     untranslated_echo_warnings: List[Dict[str, Any]] = []
     english_step_heading_warnings: List[Dict[str, Any]] = []
     residual_english_warnings: List[Dict[str, Any]] = []
+    phantom_style_warnings: List[Dict[str, Any]] = []
     toc_corrupted_warnings: List[Dict[str, Any]] = []
     typography_fixes: List[Dict[str, Any]] = []
     over_budget_blocks: List[Dict[str, Any]] = []
@@ -463,15 +468,39 @@ def verify_single_batch(
                         "en_confidence": lingua_hit["en_confidence"] if lingua_hit else 1.0,
                     })
 
-        # Detector estatístico (lingua) de frases/parágrafos de prosa inteiros ainda em inglês
-        if b.get("type") == "PROSE":
-            res_en = detect_residual_english(cur, min_confidence=0.92, min_words=5)
+        # Detector estatístico (lingua) de inglês residual no bloco inteiro e frase por frase / linha por linha
+        b_type_cur = b.get("type") or "PROSE"
+        if b_type_cur in ("PROSE", "HEADING", "CAPTION", "DIAGRAM_LABEL"):
+            res_en = detect_residual_english_segments(cur, min_confidence=0.92, min_words=5)
             if res_en is not None:
                 residual_english_warnings.append({
                     "id": bid,
                     "en_confidence": res_en["en_confidence"],
                     "excerpt": res_en["excerpt"],
+                    "segment_level": bool(res_en.get("segment_level", False)),
                 })
+        elif b_type_cur == "CODE_COMMENT":
+            clean_cc = re.sub(r"^\s*(?:#+|//+|/\*+|\*+)\s*", "", cur)
+            res_en = detect_residual_english_segments(
+                clean_cc, min_confidence=0.94, min_words=5, segment_min_confidence=0.95
+            )
+            if res_en is not None:
+                residual_english_warnings.append({
+                    "id": bid,
+                    "en_confidence": res_en["en_confidence"],
+                    "excerpt": res_en["excerpt"],
+                    "segment_level": bool(res_en.get("segment_level", False)),
+                })
+
+        if b_type_cur not in ("CODE_COMMENT", "CODE_BLOCK", "MATH_BLOCK", "SKIP"):
+            style_w = check_style_fidelity(
+                src,
+                cur,
+                block_bold=bool(b.get("bold", False)),
+                block_italic=bool(b.get("italic", False)),
+            )
+            if style_w:
+                phantom_style_warnings.append({"id": bid, "issues": style_w})
 
         num_w = check_numeric_invariance(src, cur)
         if num_w:
@@ -544,11 +573,33 @@ def verify_single_batch(
 
     semantic_qa_warnings = audit_batch_semantics(blocks)
 
-    status = "PASSED" if (len(missing_translations) == 0 and len(toc_corrupted_warnings) == 0) else "FAILED"
+    blocking_reasons: List[str] = []
+    if missing_translations:
+        blocking_reasons.append(f"missing_translations={len(missing_translations)}")
+    if toc_corrupted_warnings:
+        blocking_reasons.append(f"toc_corrupted={len(toc_corrupted_warnings)}")
+    if strict:
+        if untranslated_echo_warnings:
+            blocking_reasons.append(f"untranslated_echo={len(untranslated_echo_warnings)}")
+        if residual_english_warnings:
+            blocking_reasons.append(f"residual_english={len(residual_english_warnings)}")
+        if english_step_heading_warnings:
+            blocking_reasons.append(f"english_step_headings={len(english_step_heading_warnings)}")
+        if math_invariance_warnings:
+            blocking_reasons.append(f"math_invariance={len(math_invariance_warnings)}")
+        high_phantom_bold = [
+            w for w in phantom_style_warnings
+            if any(iss.get("kind") == "phantom_bold_added" and iss.get("severity") == "high" for iss in w.get("issues", []))
+        ]
+        if high_phantom_bold:
+            blocking_reasons.append(f"phantom_bold_high={len(high_phantom_bold)}")
+
+    status = "PASSED" if not blocking_reasons else "FAILED"
     return {
         "book_id": book_id,
         "batch_file": b_path.name,
         "status": status,
+        "blocking_reasons": blocking_reasons,
         "total_blocks": len(blocks),
         "translated_blocks": len(blocks) - len(missing_translations),
         "missing_translations": missing_translations,
@@ -574,6 +625,8 @@ def verify_single_batch(
         "english_step_heading_warnings": english_step_heading_warnings[:15],
         "residual_english_warnings_count": len(residual_english_warnings),
         "residual_english_warnings": residual_english_warnings[:15],
+        "phantom_style_warnings_count": len(phantom_style_warnings),
+        "phantom_style_warnings": phantom_style_warnings[:15],
         "semantic_qa_warnings_count": len(semantic_qa_warnings),
         "semantic_qa_warnings": semantic_qa_warnings[:15],
         "toc_corrupted_warnings_count": len(toc_corrupted_warnings),
@@ -591,7 +644,7 @@ def audit_project_quality(
     book_id: str,
     strict_compiled_pdf: bool = True,
     scan_rendered_images: bool = False,
-    fail_on_mixed_boxes: bool = False,
+    fail_on_mixed_boxes: bool = True,
 ) -> Dict[str, Any]:
     """
     Executa a Auditoria Editorial 10/10 completa combinando:

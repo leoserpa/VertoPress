@@ -36,9 +36,24 @@ _PT_STOPWORDS = frozenset({
 })
 
 _PROTECTED_TAG_RE = re.compile(r"<(?:c|m|code)\b[^>]*>.*?</(?:c|m|code)>", re.IGNORECASE | re.DOTALL)
+_BR_TAG_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
 _WORD_RE = re.compile(r"[A-Za-zÀ-ÿ]+")
+_CURLY_QUOTE_TITLE_RE = re.compile(r"“[^”]{2,120}”")
+_SEGMENT_SPLIT_RE = re.compile(r"(?:\n+|(?<=[.!?])\s+|\s+(?:—|--)\s+)")
+
+# Palavras funcionais inequívocas do inglês (evita falso positivo em listas de nomes próprios/produtos)
+_EN_SEGMENT_FUNCTION_WORDS = frozenset({
+    "the", "and", "with", "from", "that", "this", "which", "should", "would",
+    "could", "between", "however", "instead", "when", "where", "while",
+    "through", "across", "without", "under", "into", "against", "during",
+    "within", "before", "after", "about", "their", "these", "those", "have",
+    "has", "were", "been", "being", "are", "was", "for", "your", "our",
+    "they", "them", "must", "will", "not", "only", "also", "more", "most",
+    "each", "every", "such", "other", "both", "than", "then", "into", "onto",
+    "using", "based", "given", "shown", "below", "above",
+})
 
 
 def _get_detector() -> Optional[Any]:
@@ -119,4 +134,53 @@ def detect_residual_english(
             "en_confidence": round(en_conf, 3),
             "excerpt": cleaned[:100],
         }
+    return None
+
+
+def detect_residual_english_segments(
+    text: str,
+    min_confidence: float = 0.92,
+    min_words: int = 5,
+    segment_min_confidence: float = 0.93,
+) -> Optional[Dict[str, Any]]:
+    """
+    Detecta inglês residual tanto no bloco inteiro quanto **frase por frase / linha por linha**
+    (capturando trechos mistos EN + PT-BR dentro do mesmo parágrafo ou caixa escura).
+
+    Ignora tags `<c>`/`<m>`/`<code>`, URLs e títulos curtos entre aspas tipográficas (`“...”`),
+    e exige pelo menos uma palavra funcional inequívoca do inglês nos sub-segmentos para
+    jamais gerar falso positivo em listas de nomes de produtos ou bibliotecas.
+    """
+    whole_hit = detect_residual_english(text, min_confidence=min_confidence, min_words=min_words)
+    if whole_hit is not None:
+        return whole_hit
+
+    det = _get_detector()
+    if det is None or not text:
+        return None
+
+    pre = _PROTECTED_TAG_RE.sub(" ", str(text))
+    pre = _BR_TAG_RE.sub("\n", pre)
+    pre = _HTML_TAG_RE.sub(" ", pre)
+    pre = _URL_RE.sub(" ", pre)
+    pre = _CURLY_QUOTE_TITLE_RE.sub(" ", pre)
+
+    for raw_seg in _SEGMENT_SPLIT_RE.split(pre):
+        seg = re.sub(r"\s+", " ", raw_seg).strip(" \t\r\n>•-*#[]()")
+        if not seg:
+            continue
+        if _PT_DIACRITICS_RE.search(seg):
+            continue
+        words = _WORD_RE.findall(seg)
+        if len(words) < min_words:
+            continue
+        low_words = [w.lower() for w in words]
+        if any(w in _PT_STOPWORDS for w in low_words):
+            continue
+        if not any(w in _EN_SEGMENT_FUNCTION_WORDS for w in low_words):
+            continue
+        seg_hit = detect_residual_english(seg, min_confidence=segment_min_confidence, min_words=min_words)
+        if seg_hit is not None:
+            seg_hit["segment_level"] = True
+            return seg_hit
     return None

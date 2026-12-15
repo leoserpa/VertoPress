@@ -483,11 +483,14 @@ def cmd_verify(args: argparse.Namespace) -> None:
 
 
 def cmd_audit(args: argparse.Namespace) -> None:
+    fail_mixed = not bool(getattr(args, "allow_residual", False))
+    if bool(getattr(args, "strict_residual", False)):
+        fail_mixed = True
     rep = audit_project_quality(
         args.book_id,
         strict_compiled_pdf=not bool(getattr(args, "skip_compiled_pdf", False)),
         scan_rendered_images=bool(getattr(args, "scan_images", False)),
-        fail_on_mixed_boxes=bool(getattr(args, "strict_residual", False)),
+        fail_on_mixed_boxes=fail_mixed,
     )
     print(json.dumps(rep, indent=2, ensure_ascii=False))
     if bool(getattr(args, "strict", False)) and rep.get("status") != "PASSED":
@@ -634,7 +637,14 @@ def cmd_term_fix(args: argparse.Namespace) -> None:
 def cmd_check_batch(args: argparse.Namespace) -> None:
     results = []
     for bf in args.batch_files:
-        results.append(verify_single_batch(args.book_id, bf, auto_fix=not bool(getattr(args, "no_fix", False))))
+        results.append(
+            verify_single_batch(
+                args.book_id,
+                bf,
+                auto_fix=not bool(getattr(args, "no_fix", False)),
+                strict=not bool(getattr(args, "lenient", False)),
+            )
+        )
     overall = "PASSED" if all(r["status"] == "PASSED" for r in results) else "FAILED"
     print(json.dumps({"action": "check-batch", "status": overall, "batches": results}, indent=2, ensure_ascii=False))
 
@@ -774,7 +784,8 @@ def main() -> None:
     p_aud = sub.add_parser("audit", help="Executa auditoria editorial 10/10 (simulador tipográfico, glossário, PDF compilado, cabeçalhos e colisões)")
     p_aud.add_argument("book_id", help="ID do livro em work/<book_id>")
     p_aud.add_argument("--strict", action="store_true", help="Retorna código de saída 1 quando status != PASSED (portão bloqueante de CI/release)")
-    p_aud.add_argument("--strict-residual", action="store_true", help="Reprova a auditoria se o PDF compilado contiver caixas misturando EN + PT-BR (`mixed_box_pages_count > 0`)")
+    p_aud.add_argument("--strict-residual", action="store_true", help="(Ativo por padrão) Reprova a auditoria se o PDF compilado contiver caixas misturando EN + PT-BR (`mixed_box_pages_count > 0`)")
+    p_aud.add_argument("--allow-residual", action="store_true", help="Permite concluir a auditoria sem reprovar por caixas mistas EN + PT-BR (`mixed_box_pages_count > 0`)")
     p_aud.add_argument("--scan-images", action="store_true", help="Inclui varredura OCR nas imagens renderizadas durante a auditoria")
     p_aud.add_argument("--skip-compiled-pdf", action="store_true", help="Pula os scans no PDF final compilado (útil antes do build)")
     p_aud.set_defaults(func=cmd_audit)
@@ -833,6 +844,7 @@ def main() -> None:
     p_chk.add_argument("book_id", help="ID do livro em work/<book_id>")
     p_chk.add_argument("batch_files", nargs="+", help="Nome(s) ou caminho(s) do(s) lote(s) JSON (ex: batch_001.json)")
     p_chk.add_argument("--no-fix", action="store_true", help="Apenas audita sem aplicar auto-correção in-place")
+    p_chk.add_argument("--lenient", action="store_true", help="Modo permissivo: mantém inglês residual, matemática e negrito fantasma apenas como avisos")
     p_chk.set_defaults(func=cmd_check_batch)
 
     p_cc = sub.add_parser("check-code-comments", help="Audita e higieniza comentários de código (CODE_COMMENT) preservando 100%% da sintaxe e flags CLI")

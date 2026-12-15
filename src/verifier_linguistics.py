@@ -766,4 +766,80 @@ def sanitize_pt_br_typography(text: str, auto_fix: bool = True) -> Tuple[str, Li
     return (final_text, issues)
 
 
+_BOLD_SPAN_RE = re.compile(r"<(?:b|strong)\b[^>]*>(.*?)</(?:b|strong)>", re.IGNORECASE | re.DOTALL)
+_ITALIC_SPAN_RE = re.compile(r"<(?:i|em)\b[^>]*>(.*?)</(?:i|em)>", re.IGNORECASE | re.DOTALL)
+_PROTECTED_INLINE_RE = re.compile(r"<(?:c|m|code)\b[^>]*>.*?</(?:c|m|code)>", re.IGNORECASE | re.DOTALL)
+
+
+def _measure_styled_spans(text: str, span_re: re.Pattern) -> Tuple[int, int]:
+    """Retorna `(total_alpha_chars, total_words)` contidos em spans de estilo (`<b>` ou `<i>`) fora de `<c>/<m>/<code>`."""
+    cleaned = _PROTECTED_INLINE_RE.sub(" ", text or "")
+    chars = 0
+    words = 0
+    for m in span_re.finditer(cleaned):
+        inner = re.sub(r"<[^>]+>", " ", m.group(1))
+        inner = re.sub(r"\s+", " ", inner).strip()
+        chars += sum(1 for ch in inner if ch.isalnum())
+        words += len(re.findall(r"[A-Za-zÀ-ÿ0-9]+", inner))
+    return chars, words
+
+
+def check_style_fidelity(
+    source_text: str,
+    translated_text: str,
+    *,
+    block_bold: bool = False,
+    block_italic: bool = False,
+) -> List[Dict[str, Any]]:
+    """
+    Detecta deriva de negrito (`<b>`) e itálico (`<i>`) entre `source_text` e `translated_text`:
+    - `phantom_bold_added`: tradução inseriu `<b>` quando o inglês não tinha negrito (`severity="high"` se >= 35% do bloco ou >= 4 palavras);
+    - `missing_source_bold`: inglês tinha trecho relevante em `<b>` (>= 2 palavras e >= 10 caracteres) que desapareceu na tradução;
+    - `phantom_italic_added`: tradução colocou >= 40% do bloco (>= 5 palavras) em `<i>` sem itálico no original (preserva estrangeirismos curtos em itálico).
+    """
+    if not source_text or not translated_text:
+        return []
+    if translated_text in ("[REMOVE_WATERMARK]", "[REDACT_ONLY]"):
+        return []
+
+    plain_trn = re.sub(r"<[^>]+>", " ", _PROTECTED_INLINE_RE.sub(" ", translated_text))
+    trn_total_chars = max(1, sum(1 for ch in plain_trn if ch.isalnum()))
+
+    src_b_chars, src_b_words = _measure_styled_spans(source_text, _BOLD_SPAN_RE)
+    trn_b_chars, trn_b_words = _measure_styled_spans(translated_text, _BOLD_SPAN_RE)
+    src_i_chars, _src_i_words = _measure_styled_spans(source_text, _ITALIC_SPAN_RE)
+    trn_i_chars, trn_i_words = _measure_styled_spans(translated_text, _ITALIC_SPAN_RE)
+
+    findings: List[Dict[str, Any]] = []
+    if not block_bold and src_b_chars == 0 and trn_b_chars > 0:
+        b_ratio = round(trn_b_chars / trn_total_chars, 2)
+        sev = "high" if (b_ratio >= 0.35 or trn_b_words >= 4) else "low"
+        findings.append({
+            "kind": "phantom_bold_added",
+            "severity": sev,
+            "bold_words": trn_b_words,
+            "bold_ratio": b_ratio,
+            "message": f"Negrito <b> inexistente no original inserido na tradução ({trn_b_words} palavra(s), {int(b_ratio * 100)}% do bloco)",
+        })
+    elif not block_bold and src_b_chars >= 10 and src_b_words >= 2 and trn_b_chars == 0:
+        findings.append({
+            "kind": "missing_source_bold",
+            "severity": "medium",
+            "message": f"Negrito estrutural <b> do original ({src_b_words} palavras) perdido na tradução",
+        })
+
+    if not block_italic and src_i_chars == 0 and trn_i_words >= 5 and (trn_i_chars / trn_total_chars) >= 0.40:
+        i_ratio = round(trn_i_chars / trn_total_chars, 2)
+        findings.append({
+            "kind": "phantom_italic_added",
+            "severity": "medium",
+            "italic_words": trn_i_words,
+            "italic_ratio": i_ratio,
+            "message": f"Itálico <i> extenso inexistente no original inserido na tradução ({trn_i_words} palavras, {int(i_ratio * 100)}% do bloco)",
+        })
+
+    return findings
+
+
+
 

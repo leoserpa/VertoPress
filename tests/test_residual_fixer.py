@@ -496,6 +496,148 @@ class TestResidualFixer(unittest.TestCase):
         self.assertNotIn("compute_sharpe", texts)
         doc.close()
 
+    def test_detect_residual_english_segments_catches_mixed_paragraph_without_false_positives(self):
+        """detect_residual_english_segments deve pegar frase inglesa dentro de parágrafo PT-BR sem falso positivo em nomes de produtos ou citações."""
+        from src.lang_detector import detect_residual_english_segments, is_lingua_available
+
+        if not is_lingua_available():
+            self.skipTest("lingua-language-detector indisponível")
+
+        mixed = (
+            "A análise fundamentalista resume o cenário atual. "
+            "AAPL appears moderately overvalued relative to the Technology sector. "
+            "Os múltiplos sugerem margem de segurança limitada."
+        )
+        hit = detect_residual_english_segments(mixed)
+        self.assertIsNotNone(hit)
+        self.assertTrue(hit.get("segment_level"))
+        self.assertIn("overvalued", hit["excerpt"])
+
+        clean_pt = (
+            "No artigo “Attention Is All You Need”, os autores usam LangGraph, LlamaIndex e OpenAI Agents SDK "
+            "para coordenar fluxos com <c id=\"c1\">get_income_statement(ticker)</c>."
+        )
+        self.assertIsNone(detect_residual_english_segments(clean_pt))
+
+    def test_check_batch_strict_blocks_residual_english_echo_math_and_phantom_bold(self):
+        """check-batch (strict=True) deve reprovar inglês residual misto, eco EN, matemática alterada e negrito fantasma extenso."""
+        from unittest.mock import patch
+        from src.verifier_linguistics import check_style_fidelity
+
+        # 1) check_style_fidelity: negrito fantasma extenso = high; itálico curto de estrangeirismo = limpo
+        st_high = check_style_fidelity(
+            "Keep evidence short and specific for every metric.",
+            "<b>Mantenha as evidências curtas e específicas para cada métrica.</b>",
+        )
+        self.assertTrue(any(f["kind"] == "phantom_bold_added" and f["severity"] == "high" for f in st_high))
+        self.assertEqual(
+            check_style_fidelity(
+                "Compare the portfolio against the benchmark.",
+                "Compare a carteira em relação ao <i>benchmark</i>.",
+            ),
+            [],
+        )
+
+        # 2) verify_single_batch strict=True reprova e expõe blocking_reasons; strict=False permite
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_work = Path(tmp)
+            book_id = "strict_batch_book"
+            bdir = tmp_work / book_id / "batches"
+            bdir.mkdir(parents=True)
+            bpath = bdir / "batch_001.json"
+            bpath.write_text(
+                json.dumps(
+                    {
+                        "batch_index": 1,
+                        "blocks": [
+                            {
+                                "id": "p001_b001",
+                                "page": 1,
+                                "type": "PROSE",
+                                "source_text": "We evaluate the Sharpe ratio carefully across regimes.",
+                                "translated_text": "Avaliamos o cenário atual. The consistent premium across multiples remains too high for entry.",
+                            },
+                            {
+                                "id": "p001_b002",
+                                "page": 1,
+                                "type": "PROSE",
+                                "source_text": "Keep evidence short and specific for every metric.",
+                                "translated_text": "<b>Mantenha as evidências curtas e específicas para cada métrica.</b>",
+                            },
+                            {
+                                "id": "p001_b003",
+                                "page": 1,
+                                "type": "PROSE",
+                                "source_text": "The variance formula uses Var(X) = E[X^2] - E[X]^2.",
+                                "translated_text": "A fórmula da variância usa Variância(X) = E[X^2] - E[X]^2.",
+                            },
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            with patch("src.verifier.WORK_DIR", tmp_work):
+                rep_strict = verify_single_batch(book_id, "batch_001.json", auto_fix=False, strict=True)
+                self.assertEqual(rep_strict["status"], "FAILED")
+                reasons = " ".join(rep_strict["blocking_reasons"])
+                self.assertIn("residual_english", reasons)
+                self.assertIn("phantom_bold_high", reasons)
+                self.assertIn("math_invariance", reasons)
+
+                rep_lenient = verify_single_batch(book_id, "batch_001.json", auto_fix=False, strict=False)
+                self.assertEqual(rep_lenient["status"], "PASSED")
+
+    def test_monochrome_multiparagraph_docstring_extraction_and_doctest_lock(self):
+        """Docstrings multi-parágrafo monocromáticas em caixa de código devem extrair todos os parágrafos de prosa travando código e doctests."""
+        from collections import defaultdict
+        from src.pdf_extractor import _extract_single_page_blocks
+
+        doc = pymupdf.open()
+        p = doc.new_page(width=540, height=720)
+        p.draw_rect(pymupdf.Rect(72, 100, 468, 380), fill=(0.95, 0.95, 0.95), color=None)
+        black = (0.1, 0.1, 0.1)
+        lines = [
+            (120, "class Node:"),
+            (136, '    """A node in the LATS search tree.'),
+            (168, "    state is a snapshot of the market after this action was applied."),
+            (180, "    value is the running average of normalized evaluator scores."),
+            (212, "    >>> node.update(0.5)"),
+            (244, '    """'),
+            (276, "    def __init__(self, state):"),
+            (290, "        self.state = state"),
+        ]
+        for yy, txt in lines:
+            p.insert_text((82, yy), txt, fontname="cour", fontsize=8.0, color=black)
+
+        blks = _extract_single_page_blocks(doc[0], 1, {}, defaultdict(int))
+        texts = " || ".join(b["source_text"] for b in blks)
+        self.assertIn("A node in the LATS search tree.", texts)
+        self.assertIn("snapshot of the market after this action was applied", texts)
+        self.assertNotIn("class Node:", texts)
+        self.assertNotIn(">>> node.update", texts)
+        self.assertNotIn("def __init__", texts)
+        doc.close()
+
+    def test_residual_candidate_block_is_publisher_agnostic(self):
+        """_is_residual_candidate_block deve aceitar paletas de qualquer editora sem cores hardcoded e ignorar prosa preta proporcional."""
+        from src.residual_fixer import _is_residual_candidate_block
+
+        self.assertTrue(_is_residual_candidate_block({"font_category": "mono", "color": "#000000", "type": "PROSE"}))
+        self.assertTrue(_is_residual_candidate_block({"font_category": "serif", "color": "#2e7d32", "type": "PROSE"}))
+        self.assertTrue(_is_residual_candidate_block({"font_category": "sans", "color": "#0066cc", "type": "PROSE"}))
+        self.assertTrue(_is_residual_candidate_block({"font_category": "sans", "color": "#d4d4d4", "type": "PROSE"}))
+        self.assertTrue(_is_residual_candidate_block({"font_category": "sans", "color": "#333333", "type": "CODE_COMMENT"}))
+        self.assertFalse(_is_residual_candidate_block({"font_category": "serif", "color": "#1a1a1a", "type": "PROSE"}))
+        self.assertFalse(_is_residual_candidate_block({"font_category": "sans", "color": "#000000", "type": "PROSE"}))
+
+    def test_audit_defaults_to_blocking_mixed_boxes(self):
+        """audit_project_quality deve ter fail_on_mixed_boxes=True por padrão para bloquear caixas mistas EN+PT-BR."""
+        import inspect
+
+        sig = inspect.signature(audit_project_quality)
+        self.assertIs(sig.parameters["fail_on_mixed_boxes"].default, True)
+
 
 if __name__ == "__main__":
     unittest.main()

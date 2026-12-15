@@ -377,7 +377,9 @@ def _is_triple_quote_boundary_prompt_line(ln: Dict[str, Any]) -> bool:
             has_chromatic_prose = True
             break
     if not has_chromatic_prose:
-        return False
+        # Permite também abertura isolada de docstring monocromática (`"""A node in...`, sem atribuição `=`)
+        if not re.match(r"^\s*(?:r|f|rf|fr)?(?:\"\"\"|''')\s*\S", txt, re.IGNORECASE):
+            return False
     inner = txt
     m_open = _TRIPLE_QUOTE_OPEN_PROSE_RE.match(inner)
     if m_open:
@@ -755,27 +757,31 @@ def _split_dark_box_console_groups(
 def _match_triple_quote_boundary_prompt(
     all_spans: List[Dict[str, Any]],
     group_text: str,
+    *,
+    allow_monochrome: bool = False,
 ) -> Optional[Tuple[str, str]]:
     """
-    Se o bloco é uma linha/parágrafo de fronteira `\"\"\"` com prosa verde (ex.: `input_user_1 = \"\"\"Current Market Situation:`
-    ou `What rebalancing action should I take?\"\"\"`), retorna `(prefix_to_protect, suffix_to_protect)` para
-    proteger deterministicamente os delimitadores em `<c>` sem jamais quebrar sintaxe Python.
+    Se o bloco é uma linha/parágrafo de fronteira `\"\"\"` com prosa (ex.: `input_user_1 = \"\"\"Current Market Situation:`,
+    `\"\"\"A node in the LATS search tree.` ou `What rebalancing action should I take?\"\"\"`), retorna
+    `(prefix_to_protect, suffix_to_protect)` para proteger deterministicamente os delimitadores em `<c>`
+    sem jamais quebrar sintaxe Python.
     """
     raw = group_text
     if '"""' not in raw and "'''" not in raw:
         return None
-    has_chromatic_prose = False
-    for sp in all_spans:
-        st = (sp.get("text") or "").strip()
-        if not st:
-            continue
-        col_int = int(sp.get("color", 0) or 0)
-        r_c, g_c, b_c = (col_int >> 16) & 255, (col_int >> 8) & 255, col_int & 255
-        if (max(r_c, g_c, b_c) - min(r_c, g_c, b_c)) >= 40 and len(re.findall(r"[A-Za-z]{2,}", st)) >= 2:
-            has_chromatic_prose = True
-            break
-    if not has_chromatic_prose:
-        return None
+    if not allow_monochrome:
+        has_chromatic_prose = False
+        for sp in all_spans:
+            st = (sp.get("text") or "").strip()
+            if not st:
+                continue
+            col_int = int(sp.get("color", 0) or 0)
+            r_c, g_c, b_c = (col_int >> 16) & 255, (col_int >> 8) & 255, col_int & 255
+            if (max(r_c, g_c, b_c) - min(r_c, g_c, b_c)) >= 40 and len(re.findall(r"[A-Za-z]{2,}", st)) >= 2:
+                has_chromatic_prose = True
+                break
+        if not has_chromatic_prose:
+            return None
 
     prefix = ""
     suffix = ""
@@ -806,6 +812,61 @@ def _match_triple_quote_boundary_prompt(
         return (prefix, suffix)
     if len(plain_words) >= 2 and _PROMPT_SHORT_HEADER_RE.match(cleaned):
         return (prefix, suffix)
+    return None
+
+
+_DOCTEST_LINE_RE = re.compile(r"^\s*(?:>>>|\.\.\.)(?:\s|$)")
+_STANDALONE_DOCSTRING_OPEN_RE = re.compile(r"^\s*(?:r|f|rf|fr)?(?:\"\"\"|''')\s*\S", re.IGNORECASE)
+
+
+def _is_open_docstring_prose_block(
+    raw_group_text: str,
+    open_quote: str,
+) -> Optional[Tuple[str, str]]:
+    """
+    Quando um bloco está no interior de uma docstring multi-parágrafo aberta (`\"\"\"` ou `'''`)
+    dentro de uma caixa de código (colorida ou monocromática), valida se contém prosa natural
+    traduzível — rejeitando doctests (`>>>`), fechamento isolado (`\"\"\"`) e código executável —
+    e retorna `("", suffix_to_protect)` para manter qualquer fechamento `\"\"\"` travado em `<c>`.
+    """
+    raw = raw_group_text
+    if not raw or not raw.strip():
+        return None
+    suffix = ""
+    inner = raw
+    m_close = re.match(rf"^(.+?)(\s*{re.escape(open_quote)}\s*)$", raw, flags=re.DOTALL)
+    if m_close:
+        inner = m_close.group(1)
+        suffix = m_close.group(2)
+    inner_stripped = inner.strip()
+    if not inner_stripped or inner_stripped in ('"""', "'''"):
+        return None
+    lines = [ln for ln in inner_stripped.splitlines() if ln.strip()]
+    if any(_DOCTEST_LINE_RE.match(ln) for ln in lines):
+        return None
+    cleaned = _strip_prompt_fstring_and_urls(inner_stripped)
+    if (
+        _HARD_PROMPT_CODE_RE.search(cleaned)
+        or _PROMPT_PY_KEYWORD_LINE_RE.search(cleaned)
+        or _PROMPT_ASSIGNMENT_LINE_RE.search(cleaned)
+    ):
+        return None
+    if any(pat.search(ln) for ln in cleaned.splitlines() for pat in CODE_SYNTAX_PATTERNS):
+        return None
+    probe_no_calls = _PROMPT_INLINE_CALL_RE.sub("tool", cleaned)
+    probe_no_calls = re.sub(r"\[([^\[\]]{1,400})\]", r" \1 ", probe_no_calls)
+    plain_words = [w for w in re.findall(r"[A-Za-z]{2,}", probe_no_calls) if w != "tool"]
+    if len(plain_words) >= 3 and _is_natural_language_mono_prose(probe_no_calls):
+        return ("", suffix)
+    ws_alpha_words = [
+        t for t in probe_no_calls.split()
+        if re.search(r"[A-Za-z]{2,}", t) and "/" not in t and t.strip(".,;:!?()[]\"'") != "tool"
+    ]
+    if len(ws_alpha_words) >= 4:
+        from .lang_detector import detect_residual_english
+
+        if detect_residual_english(probe_no_calls, min_confidence=0.90, min_words=4) is not None:
+            return ("", suffix)
     return None
 
 
@@ -1365,6 +1426,7 @@ def _extract_single_page_blocks(
 
     page_blocks: List[Dict[str, Any]] = []
     seq = 1
+    _open_docstring_quote: Dict[int, Optional[str]] = {}
     for group, all_spans, group_text, group_rect, in_diagram, b_type in _pre_classified:
         x0, y0, x1, y1 = group_rect.x0, group_rect.y0, group_rect.x1, group_rect.y1
         _is_colored_prompt = False
@@ -1377,9 +1439,13 @@ def _extract_single_page_blocks(
         # - Linhas puramente em linguagem natural de prompts/instruções de agente em cor cromática uniforme
         #   de string literal (ex.: verde #50a14f dentro de `"""..."""`), incluindo f-strings `{var}`,
         #   URLs inline e linhas de fronteira `"""` com prosa, são promovidas a PROSE com proteção `<c>`.
+        # - Docstrings Python multi-parágrafo (`"""..."""` / `'''...'''`), mesmo em livros monocromáticos,
+        #   têm o estado de abertura/fechamento rastreado por caixa de código para traduzir todos os parágrafos internos.
         if b_type in ("PROSE", "DIAGRAM_LABEL", "CODE_BLOCK") and _code_bg_boxes:
-            _in_any_code_box = any(_cbox.intersects(group_rect) for _cbox in _code_bg_boxes)
-            if _in_any_code_box:
+            _matching_cboxes = [_bi for _bi, _cbox in enumerate(_code_bg_boxes) if _cbox.intersects(group_rect)]
+            if _matching_cboxes:
+                _cbox_idx = _matching_cboxes[0]
+                _active_doc_q = _open_docstring_quote.get(_cbox_idx)
                 _tot_c = sum(len((s.get("text") or "").strip()) for s in all_spans) or 1
                 _mon_c = sum(
                     len((s.get("text") or "").strip())
@@ -1393,15 +1459,46 @@ def _extract_single_page_blocks(
                         _is_colored_prompt = True
                         _protect_prompt_calls = _needs_call_prot
                     else:
-                        _tq_delims = _match_triple_quote_boundary_prompt(all_spans, raw_group_text)
+                        _allow_mono_doc = bool(_STANDALONE_DOCSTRING_OPEN_RE.match(raw_group_text))
+                        _tq_delims = _match_triple_quote_boundary_prompt(
+                            all_spans, raw_group_text, allow_monochrome=_allow_mono_doc
+                        )
                         if _tq_delims is not None:
                             b_type = "PROSE"
                             _is_colored_prompt = True
                             _protect_prompt_calls = True
                             _boundary_delims = _tq_delims
+                        elif _active_doc_q is not None:
+                            _doc_delims = _is_open_docstring_prose_block(raw_group_text, _active_doc_q)
+                            if _doc_delims is not None:
+                                b_type = "PROSE"
+                                _is_colored_prompt = True
+                                _protect_prompt_calls = True
+                                if _doc_delims[0] or _doc_delims[1]:
+                                    _boundary_delims = _doc_delims
+                            elif b_type in ("PROSE", "DIAGRAM_LABEL") and _boxes_with_code:
+                                if any(_bi in _boxes_with_code for _bi in _matching_cboxes):
+                                    b_type = "CODE_BLOCK"
                         elif b_type in ("PROSE", "DIAGRAM_LABEL") and _boxes_with_code:
-                            if any(_code_bg_boxes[_bi].intersects(group_rect) for _bi in _boxes_with_code):
+                            if any(_bi in _boxes_with_code for _bi in _matching_cboxes):
                                 b_type = "CODE_BLOCK"
+                # Atualiza estado de abertura/fechamento de docstring (`"""` / `'''`) para os blocos seguintes na mesma caixa
+                # (monocromático abre apenas em docstrings isoladas sem `=`, preservando `VAR = """` monocromático travado).
+                if _active_doc_q is None:
+                    _opens_standalone_doc = any(
+                        _STANDALONE_DOCSTRING_OPEN_RE.match(ln.get("text") or "")
+                        or (ln.get("text") or "").strip() in ('"""', "'''")
+                        for ln in group
+                    )
+                    _opens_colored_doc = _is_colored_prompt or _has_uniform_chromatic_string_color(all_spans)
+                    if _opens_standalone_doc or _opens_colored_doc:
+                        if raw_group_text.count('"""') % 2 == 1:
+                            _open_docstring_quote[_cbox_idx] = '"""'
+                        elif raw_group_text.count("'''") % 2 == 1:
+                            _open_docstring_quote[_cbox_idx] = "'''"
+                else:
+                    if raw_group_text.count(_active_doc_q) % 2 == 1:
+                        _open_docstring_quote[_cbox_idx] = None
 
         # Em caixas escuras de saída JSON/dict de LLM, extrai valores em prosa protegendo chaves/aspas em `<c>`
         # e trava campos JSON curtos/numéricos (`"company": "Apple",`) para jamais traduzir chaves ou literais de código.

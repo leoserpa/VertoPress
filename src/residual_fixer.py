@@ -20,9 +20,6 @@ from .proof_sheet import generate_editorial_proof_sheet
 from .verifier import verify_single_batch
 from .verifier_pdf_scans import scan_compiled_pdf_for_residual_english
 
-_RESIDUAL_CANDIDATE_COLORS = frozenset({"#50a14f", "#f8f8f2", "#a0a1a7"})
-
-
 def _resolve_project_pdfs(book_id: str, pdf_path: Optional[str] = None) -> Tuple[Path, Path, Path]:
     """Retorna `(project_dir, source_pdf, target_pdf)` validados para o livro informado."""
     project_dir = WORK_DIR / book_id
@@ -47,8 +44,34 @@ def _resolve_project_pdfs(book_id: str, pdf_path: Optional[str] = None) -> Tuple
     return project_dir, source_pdf, target_pdf
 
 
+def _parse_hex_rgb(color: str) -> Optional[Tuple[int, int, int]]:
+    """Converte `#rrggbb` ou `#rgb` em `(r, g, b)` (0..255), ou `None` se inválido."""
+    c = (color or "").strip().lstrip("#")
+    if len(c) == 3 and all(ch in "0123456789abcdefABCDEF" for ch in c):
+        c = "".join(ch * 2 for ch in c)
+    if len(c) != 6:
+        return None
+    try:
+        return (int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16))
+    except ValueError:
+        return None
+
+
 def _is_residual_candidate_block(blk: Dict[str, Any]) -> bool:
-    return blk.get("font_category") == "mono" or str(blk.get("color") or "").lower() in _RESIDUAL_CANDIDATE_COLORS
+    """
+    Identifica blocos candidatos à reinjeção de inglês residual de forma agnóstica a editora/tema:
+    - qualquer bloco monoespaçado (`font_category == "mono"`) ou comentário de código (`CODE_COMMENT`);
+    - qualquer cor cromática de syntax highlighting (`max(r,g,b) - min(r,g,b) >= 25`, independente do tema);
+    - qualquer texto claro sobre fundo escuro (`min(r,g,b) >= 150`, ex.: saídas de terminal/LLM).
+    """
+    if blk.get("font_category") == "mono" or blk.get("type") == "CODE_COMMENT":
+        return True
+    rgb = _parse_hex_rgb(str(blk.get("color") or ""))
+    if rgb is not None:
+        mn, mx = min(rgb), max(rgb)
+        if (mx - mn) >= 25 or mn >= 150:
+            return True
+    return False
 
 
 def scan_and_extract_residual_blocks(
