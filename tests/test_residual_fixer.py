@@ -638,6 +638,184 @@ class TestResidualFixer(unittest.TestCase):
         sig = inspect.signature(audit_project_quality)
         self.assertIs(sig.parameters["fail_on_mixed_boxes"].default, True)
 
+    def test_omission_truncation_bullets_and_acronym_guards(self):
+        """check_omission_and_truncation e check_acronym_invariance devem pegar truncamento, bullets perdidos e tickers ausentes sem falso positivo em equivalentes PT-BR."""
+        from src.verifier_linguistics import check_acronym_invariance, check_omission_and_truncation
+
+        src_long = (
+            "The portfolio manager reviews quarterly earnings across all holdings. "
+            "Each analyst submits an independent risk score with supporting evidence. "
+            "Finally, the compliance officer verifies position limits before any trade executes."
+        )
+        # Tradução truncada (perdeu 2 frases e > 60% do tamanho)
+        om_trunc = check_omission_and_truncation(
+            src_long,
+            "O gestor revisa os lucros trimestrais.",
+        )
+        kinds_trunc = {f["kind"] for f in om_trunc}
+        self.assertIn("severe_truncation", kinds_trunc)
+        self.assertIn("missing_sentences", kinds_trunc)
+
+        # Tradução completa fiel -> 0 alertas
+        om_ok = check_omission_and_truncation(
+            src_long,
+            "O gestor de carteira revisa os resultados trimestrais de todas as posições. "
+            "Cada analista envia uma nota de risco independente com evidências de apoio. "
+            "Por fim, o oficial de conformidade verifica os limites antes de executar qualquer ordem.",
+        )
+        self.assertEqual(om_ok, [])
+
+        # Bullets perdidos
+        om_bul = check_omission_and_truncation(
+            "• First item\n• Second item\n• Third item",
+            "Primeiro item, segundo item e terceiro item.",
+        )
+        self.assertTrue(any(f["kind"] == "missing_bullets" and f["severity"] == "high" for f in om_bul))
+
+        # Acrônimos/tickers ausentes vs. equivalentes PT-BR aceitos (AI->IA, GDP->PIB, US->EUA)
+        acr_miss = check_acronym_invariance(
+            "Compare EBITDA margins for AAPL and MSFT using SEC filings via REST API.",
+            "Compare as margens operacionais da Apple e da Microsoft usando registros oficiais.",
+        )
+        self.assertTrue(acr_miss)
+        self.assertIn("EBITDA", acr_miss[0]["acronyms"])
+        self.assertIn("AAPL", acr_miss[0]["acronyms"])
+
+        acr_ok = check_acronym_invariance(
+            "Modern AI systems track US GDP growth and ETF flows in real time.",
+            "Sistemas modernos de IA acompanham o crescimento do PIB dos EUA e fluxos de ETF em tempo real.",
+        )
+        self.assertEqual(acr_ok, [])
+        # Título todo em maiúsculas não deve disparar falso positivo de acrônimo
+        self.assertEqual(
+            check_acronym_invariance("EXECUTIVE SUMMARY OF RISK CONTROLS", "RESUMO EXECUTIVO DOS CONTROLES DE RISCO"),
+            [],
+        )
+
+    def test_tear_mqm_queue_and_strict_block_on_omission_and_severe_judge(self):
+        """check-batch (strict=True) deve bloquear truncamento severo e divergência severa do Cross-Encoder Juiz, gerando mqm_refine_queue ordenada."""
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_work = Path(tmp)
+            book_id = "tear_mqm_book"
+            bdir = tmp_work / book_id / "batches"
+            bdir.mkdir(parents=True)
+            bpath = bdir / "batch_001.json"
+            bpath.write_text(
+                json.dumps(
+                    {
+                        "batch_index": 1,
+                        "blocks": [
+                            {
+                                "id": "p001_b001",
+                                "page": 1,
+                                "type": "PROSE",
+                                "source_text": (
+                                    "The portfolio manager reviews quarterly earnings across all holdings. "
+                                    "Each analyst submits an independent risk score with supporting evidence. "
+                                    "Finally, the compliance officer verifies position limits before execution."
+                                ),
+                                "translated_text": "O gestor revisa os lucros.",
+                            },
+                            {
+                                "id": "p001_b002",
+                                "page": 1,
+                                "type": "PROSE",
+                                "source_text": "Inspect the EBITDA ratio for NVDA before rebalancing the portfolio.",
+                                "translated_text": "Inspecione a razão financeira antes de rebalancear a carteira.",
+                            },
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            fake_sem = [
+                {
+                    "block_id": "p001_b002",
+                    "page": 1,
+                    "score": 0.12,
+                    "bi_score": 0.45,
+                    "judge_score": 0.12,
+                    "threshold": 0.75,
+                    "severity": "high",
+                    "source_preview": "Inspect the EBITDA ratio for NVDA",
+                    "translated_preview": "Inspecione a razão financeira",
+                }
+            ]
+            with patch("src.verifier.WORK_DIR", tmp_work), patch("src.semantic_qa.audit_batch_semantics", return_value=fake_sem):
+                rep = verify_single_batch(book_id, "batch_001.json", auto_fix=False, strict=True)
+                self.assertEqual(rep["status"], "FAILED")
+                reasons = " ".join(rep["blocking_reasons"])
+                self.assertIn("omission_truncation", reasons)
+                self.assertIn("semantic_qa_severe", reasons)
+                self.assertGreaterEqual(rep["mqm_refine_queue_count"], 3)
+                cats = {item["mqm_category"] for item in rep["mqm_refine_queue"]}
+                self.assertIn("Accuracy/Omission", cats)
+                self.assertIn("Accuracy/Mistranslation", cats)
+                self.assertIn("Terminology/Acronym", cats)
+                # Itens críticos vêm primeiro na fila MQM
+                self.assertEqual(rep["mqm_refine_queue"][0]["severity"], "critical")
+
+    def test_multi_knowledge_fusion_injects_keep_in_english_and_chapter_context(self):
+        """inject_batch_glossary_hints deve injetar batch_keep_in_english e batch_chapter_context filtrados por lote."""
+        from src.glossary_enforcer import inject_batch_glossary_hints
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work_dir = Path(tmp)
+            book_dir = work_dir / "mkf_book"
+            (book_dir / "batches").mkdir(parents=True)
+            (book_dir / "toc.json").write_text(
+                json.dumps(
+                    [
+                        {"index": 0, "level": 1, "title_en": "Chapter 1: Foundations", "title_pt_br": "Capítulo 1: Fundamentos", "page": 1},
+                        {"index": 1, "level": 2, "title_en": "1.2 Agent Pipelines", "title_pt_br": "1.2 Pipelines de agentes", "page": 10},
+                        {"index": 2, "level": 1, "title_en": "Chapter 2: Backtesting", "title_pt_br": "Capítulo 2: Backtesting", "page": 30},
+                    ],
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            (book_dir / "glossary.json").write_text(
+                json.dumps(
+                    {
+                        "terms": {"Sharpe ratio": "índice de Sharpe"},
+                        "keep_in_english": ["pipeline", "framework", "Kubernetes"],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            bpath = book_dir / "batches" / "batch_001.json"
+            bpath.write_text(
+                json.dumps(
+                    {
+                        "batch_id": 1,
+                        "blocks": [
+                            {
+                                "id": "p012_b001",
+                                "page": 12,
+                                "type": "PROSE",
+                                "source_text": "This pipeline computes the Sharpe ratio inside our framework.",
+                                "translated_text": None,
+                            }
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            res = inject_batch_glossary_hints("mkf_book", work_dir=work_dir)
+            self.assertEqual(res["batches_updated"], 1)
+            saved = json.loads(bpath.read_text(encoding="utf-8"))
+            self.assertEqual(saved["batch_glossary_hints"].get("Sharpe ratio"), "índice de Sharpe")
+            self.assertIn("pipeline", saved["batch_keep_in_english"])
+            self.assertIn("framework", saved["batch_keep_in_english"])
+            self.assertNotIn("Kubernetes", saved["batch_keep_in_english"])
+            self.assertEqual(saved["batch_chapter_context"]["chapter_en"], "Chapter 1: Foundations")
+            self.assertEqual(saved["batch_chapter_context"]["section_pt_br"], "1.2 Pipelines de agentes")
+
 
 if __name__ == "__main__":
     unittest.main()

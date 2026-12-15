@@ -841,5 +841,201 @@ def check_style_fidelity(
     return findings
 
 
+_ABBREV_DOT_RE = re.compile(
+    r"\b(?:e\.g|i\.e|vs|dr|mr|mrs|ms|prof|fig|no|inc|ltd|corp|u\.s|u\.k|etc|al|vol|ch|sec|st|jr|sr)\.",
+    re.IGNORECASE,
+)
+_SENTENCE_SPLIT_QA_RE = re.compile(r"[.!?]+(?:\s+|$)")
+_BULLET_MARKER_RE = re.compile(r"[•■▪◦]")
+_UPPER_ACRONYM_RE = re.compile(r"\b[A-Z]{2,6}\b")
+
+_COMMON_NON_ACRONYM_CAPS = frozenset({
+    "OK", "OR", "AND", "NOT", "IN", "ON", "OF", "TO", "BY", "AT", "AS", "IS", "IT",
+    "IF", "NO", "SO", "DO", "UP", "VS", "AM", "PM", "AN", "BE", "WE", "HE", "ME",
+    "MY", "GO", "ALL", "THE", "FOR", "BUT", "ARE", "WAS", "HAS", "HAD", "CAN", "MAY",
+    "NEW", "OLD", "ONE", "TWO", "OUT", "NOW", "HOW", "WHO", "WHY", "USE", "END", "KEY",
+    "MAX", "MIN", "AVG", "SUM", "TOP", "LOW", "BUY", "SELL", "HOLD", "YES", "TRUE",
+    "FALSE", "NONE", "NULL", "NOTE", "TIP", "STEP", "PART", "AFTER", "BEFORE", "MUST",
+    "ONLY", "VERY", "WHEN", "WHAT", "WITH", "FROM", "THAT", "THIS", "HAVE", "WILL",
+    "YOUR", "EACH", "MORE", "MOST", "SOME", "SUCH", "THAN", "THEN", "THEY", "WERE",
+    "HERE", "ALSO", "BOTH", "INTO", "OVER", "SAME", "THEM", "WELL", "EVEN", "BACK",
+    "GOOD", "HIGH", "LAST", "LONG", "MAKE", "MUCH", "NEED", "NEXT", "TIME", "WORK",
+    "YEAR", "ZERO", "REAL", "RISK", "DATA", "CODE", "TEST", "TEXT", "USER", "FILE",
+    "LINE", "LIST", "NAME", "PAGE", "RULE", "TYPE", "CASE", "GOAL", "PLAN", "COST",
+    "RATE", "SIZE", "TERM", "VIEW", "WORD", "PASS", "FAIL", "WARN", "INFO", "TODO",
+    "II", "III", "IV", "VI", "VII", "VIII", "IX", "XI", "XII",
+})
+
+_PT_BR_ACRONYM_EQUIVALENTS: Dict[str, Tuple[str, ...]] = {
+    "AI": ("IA", "AI"),
+    "US": ("EUA", "US", "ESTADOS UNIDOS"),
+    "USA": ("EUA", "USA", "ESTADOS UNIDOS"),
+    "UK": ("RU", "UK", "REINO UNIDO"),
+    "EU": ("UE", "EU", "UNIÃO EUROPEIA"),
+    "UN": ("ONU", "UN"),
+    "WHO": ("OMS", "WHO"),
+    "GDP": ("PIB", "GDP"),
+    "DCF": ("FCD", "DCF"),
+    "NPV": ("VPL", "NPV"),
+    "IRR": ("TIR", "IRR"),
+    "IPO": ("OPI", "IPO"),
+    "PE": ("P/L", "PE", "P/E"),
+    "ML": ("AM", "ML", "APRENDIZADO DE MÁQUINA"),
+    "NLP": ("PLN", "NLP", "PROCESSAMENTO DE LINGUAGEM NATURAL"),
+    "FAQ": ("FAQ", "PERGUNTAS FREQUENTES"),
+    "PDF": ("PDF",),
+    "UTC": ("UTC",),
+    "GMT": ("GMT",),
+}
+
+
+def _clean_plain_for_alignment(text: str) -> str:
+    txt = _PROTECTED_INLINE_RE.sub(" ", text or "")
+    txt = re.sub(r"<br\s*/?>", "\n", txt, flags=re.IGNORECASE)
+    txt = re.sub(r"<[^>]+>", " ", txt)
+    txt = _URL_OR_PATH_RE.sub(" ", txt)
+    return re.sub(r"\s+", " ", txt).strip()
+
+
+def _count_sentences_for_qa(plain: str) -> int:
+    if not plain:
+        return 0
+    s = _ABBREV_DOT_RE.sub("abbr", plain)
+    s = re.sub(r"\d+[.,]\d+", "0", s)
+    parts = [p.strip() for p in _SENTENCE_SPLIT_QA_RE.split(s) if len(re.findall(r"[A-Za-zÀ-ÿ]{2,}", p)) >= 3]
+    return len(parts)
+
+
+def check_omission_and_truncation(
+    source_text: str,
+    translated_text: str,
+) -> List[Dict[str, Any]]:
+    """
+    Guarda determinística inspirada em métricas *Document-Level MT* (ACL/NAACL 2025):
+    - `severe_truncation` (`high`): parágrafo `>= 120` chars encolheu para `< 50%` do original;
+    - `severe_expansion` (`high`): parágrafo `>= 120` chars expandiu para `> 215%` (alucinação/duplicação);
+    - `missing_sentences` (`high`): original tinha `>= 3` sentenças (`>= 140` chars), perdeu `>= 2` sentenças e `ratio < 0.72`;
+    - `sentence_count_drop` (`medium`): original tinha `>= 4` sentenças e perdeu `>= 2` sentenças;
+    - `missing_bullets` (`high`): original tinha `>= 2` bullets (`•`/`■`) e a tradução perdeu `>= 2` (ou zerou os bullets).
+    """
+    if not source_text or not translated_text:
+        return []
+    if translated_text in ("[REMOVE_WATERMARK]", "[REDACT_ONLY]"):
+        return []
+
+    src_plain = _clean_plain_for_alignment(source_text)
+    trn_plain = _clean_plain_for_alignment(translated_text)
+    src_alpha = sum(1 for ch in src_plain if ch.isalnum())
+    trn_alpha = sum(1 for ch in trn_plain if ch.isalnum())
+
+    findings: List[Dict[str, Any]] = []
+
+    # 1) Invariância de bullets (fora de tags protegidas)
+    src_bullets = len(_BULLET_MARKER_RE.findall(_PROTECTED_INLINE_RE.sub(" ", source_text)))
+    trn_bullets = len(_BULLET_MARKER_RE.findall(_PROTECTED_INLINE_RE.sub(" ", translated_text)))
+    if src_bullets >= 2 and (trn_bullets == 0 or trn_bullets <= src_bullets - 2):
+        findings.append({
+            "kind": "missing_bullets",
+            "severity": "high",
+            "source_bullets": src_bullets,
+            "translated_bullets": trn_bullets,
+            "message": f"Marcadores de lista perdidos na tradução ({src_bullets} no original -> {trn_bullets} em PT-BR)",
+        })
+
+    if src_alpha < 120:
+        return findings
+
+    ratio = round(trn_alpha / max(1, src_alpha), 2)
+    if ratio < 0.50:
+        findings.append({
+            "kind": "severe_truncation",
+            "severity": "high",
+            "length_ratio": ratio,
+            "message": f"Possível truncamento/omissão severa: tradução tem apenas {int(ratio * 100)}% do tamanho do original ({trn_alpha}/{src_alpha} chars)",
+        })
+    elif ratio > 2.15:
+        findings.append({
+            "kind": "severe_expansion",
+            "severity": "high",
+            "length_ratio": ratio,
+            "message": f"Expansão anômala/possível duplicação: tradução tem {int(ratio * 100)}% do tamanho do original ({trn_alpha}/{src_alpha} chars)",
+        })
+
+    if src_alpha >= 140:
+        src_sents = _count_sentences_for_qa(src_plain)
+        trn_sents = _count_sentences_for_qa(trn_plain)
+        if src_sents >= 3 and trn_sents <= src_sents - 2 and ratio < 0.72:
+            findings.append({
+                "kind": "missing_sentences",
+                "severity": "high",
+                "source_sentences": src_sents,
+                "translated_sentences": trn_sents,
+                "length_ratio": ratio,
+                "message": f"Sentenças possivelmente omitidas ({src_sents} no original -> {trn_sents} em PT-BR, ratio={ratio})",
+            })
+        elif src_sents >= 4 and trn_sents <= src_sents - 2:
+            findings.append({
+                "kind": "sentence_count_drop",
+                "severity": "medium",
+                "source_sentences": src_sents,
+                "translated_sentences": trn_sents,
+                "length_ratio": ratio,
+                "message": f"Queda na contagem de sentenças ({src_sents} no original -> {trn_sents} em PT-BR)",
+            })
+
+    return findings
+
+
+def check_acronym_invariance(
+    source_text: str,
+    translated_text: str,
+) -> List[Dict[str, Any]]:
+    """
+    Verifica se acrônimos/tickers técnicos em caixa alta (`EBITDA`, `AAPL`, `API`, `SQL`, `LLM`, `RAG`, `ETF`, etc.)
+    presentes em prosa mista foram preservados (ou convertidos para equivalente PT-BR oficial como `AI -> IA`, `GDP -> PIB`).
+    Ignora blocos em CAIXA ALTA inteira (`>= 50%` maiúsculas) e palavras comuns em inglês.
+    """
+    if not source_text or not translated_text:
+        return []
+    if translated_text in ("[REMOVE_WATERMARK]", "[REDACT_ONLY]"):
+        return []
+
+    src_plain = _clean_plain_for_alignment(source_text)
+    trn_plain = _clean_plain_for_alignment(translated_text)
+    alpha_chars = [ch for ch in src_plain if ch.isalpha()]
+    if len(alpha_chars) < 20:
+        return []
+    upper_ratio = sum(1 for ch in alpha_chars if ch.isupper()) / len(alpha_chars)
+    if upper_ratio >= 0.50:
+        return []
+
+    trn_upper = trn_plain.upper()
+    trn_raw_upper = (translated_text or "").upper()
+    missing: List[str] = []
+    seen: set = set()
+    for acr in _UPPER_ACRONYM_RE.findall(src_plain):
+        if acr in seen or acr in _COMMON_NON_ACRONYM_CAPS:
+            continue
+        seen.add(acr)
+        equivalents = _PT_BR_ACRONYM_EQUIVALENTS.get(acr, (acr,))
+        found = any(
+            (re.search(rf"\b{re.escape(eq)}\b", trn_upper) is not None)
+            or (re.search(rf"\b{re.escape(eq)}\b", trn_raw_upper) is not None)
+            for eq in equivalents
+        )
+        if not found:
+            missing.append(acr)
+
+    if not missing:
+        return []
+    return [{
+        "kind": "missing_acronym",
+        "severity": "medium",
+        "acronyms": missing[:10],
+        "message": f"Acrônimo(s)/ticker(s) técnico(s) ausente(s) na tradução: {', '.join(missing[:10])}",
+    }]
+
+
+
 
 

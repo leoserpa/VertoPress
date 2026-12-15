@@ -347,11 +347,52 @@ def enforce_glossary_on_block(
     return (fixed, issues)
 
 
+def _resolve_chapter_context_for_pages(
+    toc_items: List[Dict[str, Any]],
+    batch_pages: List[int],
+) -> Optional[Dict[str, Any]]:
+    """Identifica o capítulo (nível 1) e a seção (nível >= 2) ativos para a página inicial do lote."""
+    if not toc_items or not batch_pages:
+        return None
+    first_page = min(batch_pages)
+    last_page = max(batch_pages)
+    active_chapter: Optional[Dict[str, Any]] = None
+    active_section: Optional[Dict[str, Any]] = None
+    for item in toc_items:
+        try:
+            p = int(item.get("page") or 0)
+            lvl = int(item.get("level") or 1)
+        except (TypeError, ValueError):
+            continue
+        if p <= 0 or p > first_page:
+            continue
+        if lvl == 1:
+            active_chapter = item
+            active_section = None
+        elif lvl >= 2:
+            active_section = item
+    if active_chapter is None and active_section is None:
+        return None
+    ctx: Dict[str, Any] = {"page_range": [first_page, last_page]}
+    if active_chapter is not None:
+        ctx["chapter_en"] = str(active_chapter.get("title_en") or "").strip()
+        if active_chapter.get("title_pt_br"):
+            ctx["chapter_pt_br"] = str(active_chapter["title_pt_br"]).strip()
+    if active_section is not None:
+        ctx["section_en"] = str(active_section.get("title_en") or "").strip()
+        if active_section.get("title_pt_br"):
+            ctx["section_pt_br"] = str(active_section["title_pt_br"]).strip()
+    return ctx
+
+
 def inject_batch_glossary_hints(book_id: str, work_dir: Optional[Path] = None) -> Dict[str, Any]:
     """
-    Filtra `glossary.json` por lote e grava `batch_glossary_hints` em cada `batches/batch_*.json`
-    contendo apenas os termos em inglês que realmente ocorrem nos `source_text` daquele lote.
-    Reduz ruído de contexto e garante consistência terminológica entre subagentes paralelos.
+    Fusão Multi-Conhecimento (*Multi-Knowledge Fusion*, arXiv 2025) por lote:
+    filtra `glossary.json` e `toc.json` gravando em cada `batches/batch_*.json`:
+    - `batch_glossary_hints`: apenas os termos EN -> PT-BR canônicos que realmente ocorrem no lote;
+    - `batch_keep_in_english`: apenas os termos de `keep_in_english` que realmente ocorrem no lote;
+    - `batch_chapter_context`: capítulo e seção do `toc.json` correspondentes às páginas do lote.
+    Reduz ruído de contexto e garante consistência terminológica e discursiva entre subagentes paralelos.
     """
     from .config import WORK_DIR
 
@@ -372,27 +413,59 @@ def inject_batch_glossary_hints(book_id: str, work_dir: Optional[Path] = None) -
         if isinstance(canon, str) and canon.strip():
             term_map[str(term_en)] = canon.strip()
 
+    keep_en_list = [str(t).strip() for t in (glossary.get("keep_in_english") or []) if str(t).strip()]
+    toc_items: List[Dict[str, Any]] = []
+    toc_path = project_dir / "toc.json"
+    if toc_path.exists():
+        try:
+            toc_items = json.loads(toc_path.read_text(encoding="utf-8")) or []
+        except Exception:
+            toc_items = []
+
     batches_updated = 0
     total_hints = 0
+    total_keep_en = 0
     for bf in sorted(batches_dir.glob("batch_*.json")):
         bdata = json.loads(bf.read_text(encoding="utf-8"))
-        combined_src = "\n".join(str(blk.get("source_text") or "") for blk in bdata.get("blocks", []))
+        blks = bdata.get("blocks", [])
+        combined_src = "\n".join(str(blk.get("source_text") or "") for blk in blks)
         hints: Dict[str, str] = {}
         for term_en, canon in sorted(term_map.items()):
             if _source_mentions_term(combined_src, term_en):
                 hints[term_en] = canon
+        keep_hits = [
+            term for term in sorted(set(keep_en_list))
+            if _source_mentions_term(combined_src, term)
+        ]
+        batch_pages = sorted({int(blk["page"]) for blk in blks if blk.get("page") is not None})
+        chap_ctx = _resolve_chapter_context_for_pages(toc_items, batch_pages)
+
+        changed = False
         if bdata.get("batch_glossary_hints") != hints:
             bdata["batch_glossary_hints"] = hints
+            changed = True
+        if keep_hits and bdata.get("batch_keep_in_english") != keep_hits:
+            bdata["batch_keep_in_english"] = keep_hits
+            changed = True
+        elif not keep_hits and "batch_keep_in_english" in bdata:
+            bdata.pop("batch_keep_in_english", None)
+            changed = True
+        if chap_ctx is not None and bdata.get("batch_chapter_context") != chap_ctx:
+            bdata["batch_chapter_context"] = chap_ctx
+            changed = True
+        if changed:
             from .tm_store import _atomic_write_json
 
             _atomic_write_json(bf, bdata)
             batches_updated += 1
         total_hints += len(hints)
+        total_keep_en += len(keep_hits)
 
     return {
         "book_id": book_id,
         "batches_updated": batches_updated,
         "total_hints": total_hints,
+        "total_keep_in_english_hints": total_keep_en,
         "glossary_terms_available": len(term_map),
     }
 

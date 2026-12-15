@@ -10,6 +10,7 @@ from .config import OUTPUT_DIR, PDF_EXTRACT_TEXT_FLAGS, WORK_DIR
 from .glossary_enforcer import build_or_load_glossary, enforce_glossary_on_block
 from .verifier_linguistics import (
     auto_tighten_over_compressed_text,
+    check_acronym_invariance,
     check_and_fix_html_tag_balance,
     check_and_fix_pt_br_text,
     check_cross_page_stitch_continuity,
@@ -18,6 +19,7 @@ from .verifier_linguistics import (
     check_inline_math_invariance,
     check_negation_invariance,
     check_numeric_invariance,
+    check_omission_and_truncation,
     check_prose_figure_ui_coherence,
     check_pt_br_editorial_format,
     check_style_fidelity,
@@ -302,6 +304,8 @@ def verify_single_batch(
     english_step_heading_warnings: List[Dict[str, Any]] = []
     residual_english_warnings: List[Dict[str, Any]] = []
     phantom_style_warnings: List[Dict[str, Any]] = []
+    omission_warnings: List[Dict[str, Any]] = []
+    acronym_warnings: List[Dict[str, Any]] = []
     toc_corrupted_warnings: List[Dict[str, Any]] = []
     typography_fixes: List[Dict[str, Any]] = []
     over_budget_blocks: List[Dict[str, Any]] = []
@@ -501,6 +505,12 @@ def verify_single_batch(
             )
             if style_w:
                 phantom_style_warnings.append({"id": bid, "issues": style_w})
+            om_w = check_omission_and_truncation(src, cur)
+            if om_w:
+                omission_warnings.append({"id": bid, "issues": om_w})
+            acr_w = check_acronym_invariance(src, cur)
+            if acr_w:
+                acronym_warnings.append({"id": bid, "issues": acr_w})
 
         num_w = check_numeric_invariance(src, cur)
         if num_w:
@@ -573,6 +583,85 @@ def verify_single_batch(
 
     semantic_qa_warnings = audit_batch_semantics(blocks)
 
+    high_omissions = [
+        w for w in omission_warnings
+        if any(iss.get("severity") == "high" for iss in w.get("issues", []))
+    ]
+    severe_judge_semantic = [
+        w for w in semantic_qa_warnings
+        if w.get("judge_score") is not None and w.get("severity") == "high"
+    ]
+    high_phantom_bold = [
+        w for w in phantom_style_warnings
+        if any(iss.get("kind") == "phantom_bold_added" and iss.get("severity") == "high" for iss in w.get("issues", []))
+    ]
+
+    # Fila cirúrgica de refinamento em taxonomia MQM (TEaR NAACL 2024 / GEMBA-MQM):
+    # aponta somente os blocos que precisam de correção e a categoria exata do defeito.
+    mqm_refine_queue: List[Dict[str, Any]] = []
+    for w in untranslated_echo_warnings:
+        mqm_refine_queue.append({
+            "block_id": w["id"],
+            "severity": "critical",
+            "mqm_category": "Accuracy/Untranslated",
+            "detail": w["warning"],
+        })
+    for w in residual_english_warnings:
+        mqm_refine_queue.append({
+            "block_id": w["id"],
+            "severity": "critical",
+            "mqm_category": "Accuracy/Untranslated",
+            "detail": f"Inglês residual detectado (conf={w['en_confidence']}): {w['excerpt']}",
+        })
+    for w in english_step_heading_warnings:
+        mqm_refine_queue.append({
+            "block_id": w["id"],
+            "severity": "major",
+            "mqm_category": "Accuracy/Untranslated",
+            "detail": f"Título de passo em inglês antes de ':': {w['heading']}",
+        })
+    for w in math_invariance_warnings:
+        mqm_refine_queue.append({
+            "block_id": w["id"],
+            "severity": "critical",
+            "mqm_category": "Accuracy/Math",
+            "detail": "; ".join(w.get("warnings", [])),
+        })
+    for w in omission_warnings:
+        for iss in w.get("issues", []):
+            mqm_refine_queue.append({
+                "block_id": w["id"],
+                "severity": "critical" if iss.get("severity") == "high" else "major",
+                "mqm_category": "Accuracy/Omission",
+                "detail": iss.get("message", ""),
+            })
+    for w in semantic_qa_warnings:
+        is_crit = w.get("judge_score") is not None and w.get("severity") == "high"
+        mqm_refine_queue.append({
+            "block_id": w.get("block_id"),
+            "severity": "critical" if is_crit else "major",
+            "mqm_category": "Accuracy/Mistranslation",
+            "detail": f"Divergência semântica ONNX (score={w.get('score')}, judge={w.get('judge_score')}): {w.get('source_preview', '')[:80]}",
+        })
+    for w in phantom_style_warnings:
+        for iss in w.get("issues", []):
+            mqm_refine_queue.append({
+                "block_id": w["id"],
+                "severity": "major" if iss.get("severity") == "high" else "minor",
+                "mqm_category": "Style/Formatting",
+                "detail": iss.get("message", ""),
+            })
+    for w in acronym_warnings:
+        for iss in w.get("issues", []):
+            mqm_refine_queue.append({
+                "block_id": w["id"],
+                "severity": "minor",
+                "mqm_category": "Terminology/Acronym",
+                "detail": iss.get("message", ""),
+            })
+    _sev_order = {"critical": 0, "major": 1, "minor": 2}
+    mqm_refine_queue.sort(key=lambda item: (_sev_order.get(item["severity"], 9), str(item.get("block_id") or "")))
+
     blocking_reasons: List[str] = []
     if missing_translations:
         blocking_reasons.append(f"missing_translations={len(missing_translations)}")
@@ -587,12 +676,12 @@ def verify_single_batch(
             blocking_reasons.append(f"english_step_headings={len(english_step_heading_warnings)}")
         if math_invariance_warnings:
             blocking_reasons.append(f"math_invariance={len(math_invariance_warnings)}")
-        high_phantom_bold = [
-            w for w in phantom_style_warnings
-            if any(iss.get("kind") == "phantom_bold_added" and iss.get("severity") == "high" for iss in w.get("issues", []))
-        ]
         if high_phantom_bold:
             blocking_reasons.append(f"phantom_bold_high={len(high_phantom_bold)}")
+        if high_omissions:
+            blocking_reasons.append(f"omission_truncation={len(high_omissions)}")
+        if severe_judge_semantic:
+            blocking_reasons.append(f"semantic_qa_severe={len(severe_judge_semantic)}")
 
     status = "PASSED" if not blocking_reasons else "FAILED"
     return {
@@ -627,8 +716,14 @@ def verify_single_batch(
         "residual_english_warnings": residual_english_warnings[:15],
         "phantom_style_warnings_count": len(phantom_style_warnings),
         "phantom_style_warnings": phantom_style_warnings[:15],
+        "omission_warnings_count": len(omission_warnings),
+        "omission_warnings": omission_warnings[:15],
+        "acronym_warnings_count": len(acronym_warnings),
+        "acronym_warnings": acronym_warnings[:15],
         "semantic_qa_warnings_count": len(semantic_qa_warnings),
         "semantic_qa_warnings": semantic_qa_warnings[:15],
+        "mqm_refine_queue_count": len(mqm_refine_queue),
+        "mqm_refine_queue": mqm_refine_queue[:25],
         "toc_corrupted_warnings_count": len(toc_corrupted_warnings),
         "toc_corrupted_warnings": toc_corrupted_warnings[:15],
         "over_budget_blocks_count": len(over_budget_blocks),
