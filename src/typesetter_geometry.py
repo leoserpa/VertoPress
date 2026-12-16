@@ -722,6 +722,8 @@ def compute_smart_target_rect(
             block["align"] = "center"
         elif col_x1 > target_x0 + 12.0:
             target_x1 = min(target_x1, max(x1 + 1.0, col_x1 - 2.5))
+    elif b_type == "TABLE_CELL" and not has_right_peer and not has_vec_right_wall:
+        target_x1 = min(target_x1, x1 + 12.0)
 
     return pymupdf.Rect(target_x0, target_y0, target_x1, target_y1)
 

@@ -30,7 +30,11 @@ from .verifier_linguistics import (
     check_untranslated_echo,
     sanitize_pt_br_typography,
 )
-from .math_protector import scan_compiled_pdf_for_lost_math_symbols
+from .math_protector import (
+    scan_compiled_pdf_for_lost_math_symbols,
+    scan_compiled_pdf_for_math_zone_pixel_damage,
+)
+from .tm_store import record_approved_batch_to_book_tm
 from .verifier_pdf_scans import (
     _save_page_comparison,
     _scan_compiled_pdf_for_english_leaks,
@@ -41,6 +45,7 @@ from .verifier_pdf_scans import (
     scan_compiled_pdf_for_margin_overflows,
     scan_compiled_pdf_for_missing_rendered_blocks,
     scan_compiled_pdf_for_residual_english,
+    scan_compiled_pdf_for_stroke_and_box_crossings,
     scan_compiled_pdf_for_vector_text_overlaps,
     verify_internal_pdf_links,
 )
@@ -418,6 +423,14 @@ def verify_single_batch(
                 if auto_fix:
                     cur = fixed_bul
 
+        budget_tight = b.get("target_char_budget")
+        if auto_fix and budget_tight and b.get("type") != "CODE_COMMENT":
+            if len(re.sub(r"<[^>]+>", "", cur).strip()) > int(budget_tight):
+                tight_cur, t_applied = auto_tighten_over_compressed_text(cur, max_chars=int(budget_tight))
+                if t_applied and tight_cur != cur:
+                    typography_fixes.append({"id": bid, "issues": t_applied})
+                    cur = tight_cur
+
         if auto_fix and cur != trn:
             b["translated_text"] = cur
             modified = True
@@ -691,6 +704,18 @@ def verify_single_batch(
                 "mqm_category": "Terminology/Inconsistency",
                 "detail": iss.get("message", ""),
             })
+    for oc in sim.get("over_compressed_blocks", []):
+        oc_sc = float(oc.get("scale", 1.0))
+        if oc_sc < 0.78:
+            mqm_refine_queue.append({
+                "block_id": oc["id"],
+                "severity": "major" if oc_sc < 0.68 else "minor",
+                "mqm_category": "Style/OverCompressed",
+                "detail": (
+                    f"Fonte comprimida para {int(round(oc_sc * 100))}% "
+                    f"({oc.get('current_chars')} chars; enxugue para <= {oc.get('recommended_max_chars')} chars)"
+                ),
+            })
     _sev_order = {"critical": 0, "major": 1, "minor": 2}
     mqm_refine_queue.sort(key=lambda item: (_sev_order.get(item["severity"], 9), str(item.get("block_id") or "")))
 
@@ -721,11 +746,15 @@ def verify_single_batch(
             blocking_reasons.append(f"semantic_qa_severe={len(severe_judge_semantic)}")
 
     status = "PASSED" if not blocking_reasons else "FAILED"
+    book_tm_entries = 0
+    if status == "PASSED" and auto_fix:
+        book_tm_entries = record_approved_batch_to_book_tm(book_id, blocks)
     return {
         "book_id": book_id,
         "batch_file": b_path.name,
         "status": status,
         "blocking_reasons": blocking_reasons,
+        "book_tm_entries": book_tm_entries,
         "total_blocks": len(blocks),
         "translated_blocks": len(blocks) - len(missing_translations),
         "missing_translations": missing_translations,
@@ -837,34 +866,56 @@ def audit_project_quality(
         "pdf_path": str(compiled_pdf) if compiled_pdf else None,
         "glyph_overlaps_count": 0,
         "vector_text_overlaps_count": 0,
+        "stroke_crossings_count": 0,
         "margin_overflows_count": 0,
         "broken_running_headers_count": 0,
         "untranslated_headings_count": 0,
         "lost_math_symbols_count": 0,
+        "math_zone_pixel_damages_count": 0,
         "mixed_box_pages_count": 0,
         "residual_english_pages_count": 0,
         "residual_english_alert": False,
         "recommended_action": None,
         "glyph_overlaps_sample": [],
         "vector_text_overlaps_sample": [],
+        "stroke_crossings_sample": [],
         "margin_overflows_sample": [],
         "broken_running_headers_sample": [],
         "untranslated_headings_sample": [],
         "lost_math_symbols_sample": [],
+        "math_zone_pixel_damages_sample": [],
     }
     if strict_compiled_pdf and compiled_pdf is not None and compiled_pdf.exists():
         start_p = int(manifest.get("extracted_page_range", [1, 1])[0])
         end_p = int(manifest.get("extracted_page_range", [1, 0])[1]) or None
         gov = scan_compiled_pdf_for_glyph_overlaps(compiled_pdf)
         vov = scan_compiled_pdf_for_vector_text_overlaps(compiled_pdf, start_page=start_p)
+        sbc = scan_compiled_pdf_for_stroke_and_box_crossings(
+            compiled_pdf,
+            source_pdf=source_pdf if source_pdf.is_file() else None,
+            start_page=start_p,
+            end_page=end_p,
+        )
         mov = scan_compiled_pdf_for_margin_overflows(compiled_pdf)
-        hh = scan_compiled_pdf_for_heading_and_header_defects(source_pdf, compiled_pdf, start_page=start_p) if source_pdf.exists() else {
+        hh = scan_compiled_pdf_for_heading_and_header_defects(source_pdf, compiled_pdf, start_page=start_p) if source_pdf.is_file() else {
             "broken_running_headers_count": 0,
             "broken_running_headers": [],
             "untranslated_headings_count": 0,
             "untranslated_headings": [],
         }
-        lm = scan_compiled_pdf_for_lost_math_symbols(source_pdf, compiled_pdf, start_page=start_p, end_page=end_p) if source_pdf.exists() else []
+        lm = scan_compiled_pdf_for_lost_math_symbols(source_pdf, compiled_pdf, start_page=start_p, end_page=end_p) if source_pdf.is_file() else []
+        mpd = (
+            scan_compiled_pdf_for_math_zone_pixel_damage(
+                source_pdf,
+                compiled_pdf,
+                locked_math_zones=manifest.get("locked_math_zones"),
+                all_blocks=all_blocks,
+                start_page=start_p,
+                end_page=end_p,
+            )
+            if source_pdf.is_file()
+            else []
+        )
         ecb = scan_compiled_pdf_for_emptied_colored_boxes(source_pdf, compiled_pdf, start_page=start_p, end_page=end_p) if source_pdf.exists() else []
         res_en = scan_compiled_pdf_for_residual_english(compiled_pdf, start_page=start_p, end_page=end_p)
         from .visual_qa_onnx import audit_pdf_visual_anomalies
@@ -883,10 +934,12 @@ def audit_project_quality(
             "pdf_path": str(compiled_pdf),
             "glyph_overlaps_count": len(gov),
             "vector_text_overlaps_count": len(vov),
+            "stroke_crossings_count": len(sbc),
             "margin_overflows_count": len(mov),
             "broken_running_headers_count": hh["broken_running_headers_count"],
             "untranslated_headings_count": hh["untranslated_headings_count"],
             "lost_math_symbols_count": len(lm),
+            "math_zone_pixel_damages_count": len(mpd),
             "emptied_colored_boxes_count": len(ecb),
             "mixed_box_pages_count": mixed_cnt,
             "residual_english_pages_count": res_pages_cnt,
@@ -898,10 +951,12 @@ def audit_project_quality(
             "visual_qa_onnx": visual_qa_onnx,
             "glyph_overlaps_sample": gov[:15],
             "vector_text_overlaps_sample": vov[:15],
+            "stroke_crossings_sample": sbc[:15],
             "margin_overflows_sample": mov[:15],
             "broken_running_headers_sample": hh["broken_running_headers"][:15],
             "untranslated_headings_sample": hh["untranslated_headings"][:15],
             "lost_math_symbols_sample": lm[:15],
+            "math_zone_pixel_damages_sample": mpd[:15],
             "emptied_colored_boxes_sample": ecb[:15],
         }
 
@@ -921,13 +976,17 @@ def audit_project_quality(
     score -= min(15.0, bbox_overlaps * 1.5)
     score -= min(20.0, missing_rendered_cnt * 2.5)
     score -= min(10.0, untranslated_cnt * 2.0)
+    severe_compressed_cnt = sum(1 for oc in sim.get("over_compressed_blocks", []) if float(oc.get("scale", 1.0)) < 0.65)
     score -= min(25.0, compiled_qa["glyph_overlaps_count"] * 5.0)
     score -= min(25.0, compiled_qa["vector_text_overlaps_count"] * 5.0)
+    score -= min(20.0, compiled_qa.get("stroke_crossings_count", 0) * 4.0)
     score -= min(15.0, compiled_qa["margin_overflows_count"] * 3.0)
     score -= min(25.0, compiled_qa["broken_running_headers_count"] * 5.0)
     score -= min(20.0, compiled_qa["untranslated_headings_count"] * 4.0)
     score -= min(25.0, compiled_qa["lost_math_symbols_count"] * 5.0)
+    score -= min(25.0, compiled_qa.get("math_zone_pixel_damages_count", 0) * 5.0)
     score -= min(25.0, compiled_qa.get("emptied_colored_boxes_count", 0) * 10.0)
+    score -= min(15.0, severe_compressed_cnt * 2.5)
     if img_hard_errors > 0 or img_status != "PASSED":
         score -= min(25.0, max(5.0, img_hard_errors * 4.0))
     score = round(max(0.0, min(100.0, score)), 1)
@@ -935,10 +994,12 @@ def audit_project_quality(
     compiled_hard_fail = (
         compiled_qa["glyph_overlaps_count"] > 0
         or compiled_qa["vector_text_overlaps_count"] > 0
+        or compiled_qa.get("stroke_crossings_count", 0) > 0
         or compiled_qa["margin_overflows_count"] > 0
         or compiled_qa["broken_running_headers_count"] > 0
         or compiled_qa["untranslated_headings_count"] > 0
         or compiled_qa["lost_math_symbols_count"] > 0
+        or compiled_qa.get("math_zone_pixel_damages_count", 0) > 0
         or compiled_qa.get("emptied_colored_boxes_count", 0) > 0
         or (fail_on_mixed_boxes and compiled_qa.get("mixed_box_pages_count", 0) > 0)
     )

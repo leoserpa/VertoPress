@@ -371,28 +371,40 @@ def equalize_sibling_box_scales(
     vector_obstacles: Optional[List[pymupdf.Rect]] = None,
 ) -> int:
     """
-    Equaliza a escala tipográfica entre caixas irmãs alinhadas horizontalmente na mesma linha de um diagrama
-    ou cabeçalho de tabela (`DIAGRAM_LABEL` / `TABLE_CELL` com mesmo `font_size` e mesma faixa Y).
-    Se uma caixa do grupo precisa reduzir a fonte para caber em PT-BR (ex: 84%) enquanto as irmãs ficam em 100%,
-    harmoniza o grupo no piso tipográfico comum para manter simetria visual de gráfica.
+    Equaliza a escala tipográfica:
+    1. Entre caixas irmãs alinhadas horizontalmente na mesma linha de um diagrama (`DIAGRAM_LABEL` <= 2 linhas).
+    2. Em tabelas inteiras contíguas (`TABLE_CELL`, inclusive células multi-linha 1..12 linhas alinhadas pelo topo `y0`),
+       separando cabeçalhos (`bold=True`) de células de corpo (`bold=False`) e aplicando guarda contra outliers (`>= 78%`)
+       para que uma única célula verbosa nunca arraste a tabela inteira para micro-fonte.
     """
-    eligible = [
+    def _is_valid_box(b: Dict[str, Any]) -> bool:
+        return (
+            not b.get("skip_redact")
+            and not b.get("circular_arc")
+            and not b.get("vector_fraction")
+            and not b.get("rotation")
+            and (b.get("translated_text") or "").strip() not in ("", "[REMOVE_WATERMARK]", "[REDACT_ONLY]")
+        )
+
+    diag_eligible = [
         b for b in page_blocks
-        if b.get("type") in ("DIAGRAM_LABEL", "TABLE_CELL")
+        if b.get("type") == "DIAGRAM_LABEL"
         and int(b.get("orig_line_count", 1)) <= 2
-        and not b.get("skip_redact")
-        and not b.get("circular_arc")
-        and not b.get("vector_fraction")
-        and not b.get("rotation")
-        and (b.get("translated_text") or "").strip() not in ("", "[REMOVE_WATERMARK]", "[REDACT_ONLY]")
+        and _is_valid_box(b)
     ]
-    if len(eligible) < 2:
+    table_eligible = [
+        b for b in page_blocks
+        if (b.get("type") == "TABLE_CELL" or bool(b.get("table_col_bounds")))
+        and int(b.get("orig_line_count", 1)) <= 12
+        and _is_valid_box(b)
+    ]
+    if len(diag_eligible) < 2 and len(table_eligible) < 2:
         return 0
 
-    # Agrupa irmãos por mesma faixa Y central (±6pt), mesma altura (±6pt), mesma categoria e mesmo font_size (±0.4pt)
+    # 1. Agrupa `DIAGRAM_LABEL` irmãos por mesma faixa Y central (±6pt), mesma altura (±6pt), categoria e font_size (±0.4pt)
     used_ids = set()
-    sibling_groups: List[List[Dict[str, Any]]] = []
-    for i, b1 in enumerate(eligible):
+    sibling_groups: List[Tuple[str, List[Dict[str, Any]]]] = []
+    for i, b1 in enumerate(diag_eligible):
         if id(b1) in used_ids:
             continue
         x0_1, y0_1, x1_1, y1_1 = b1["bbox"]
@@ -402,7 +414,7 @@ def equalize_sibling_box_scales(
         cat1 = b1.get("font_category", "sans")
         group = [b1]
         used_ids.add(id(b1))
-        for b2 in eligible[i + 1:]:
+        for b2 in diag_eligible[i + 1:]:
             if id(b2) in used_ids:
                 continue
             x0_2, y0_2, x1_2, y1_2 = b2["bbox"]
@@ -420,7 +432,38 @@ def equalize_sibling_box_scales(
                 group.append(b2)
                 used_ids.add(id(b2))
         if len(group) >= 2:
-            sibling_groups.append(group)
+            sibling_groups.append(("diagram", group))
+
+    # 2. Agrupa `TABLE_CELL` contíguas (inclusive multi-linha com mesmo topo `y0` e diferentes alturas) por estilo (fonte/bold/tamanho)
+    table_buckets: Dict[Tuple[str, bool, float], List[Dict[str, Any]]] = {}
+    for tb in table_eligible:
+        key = (
+            str(tb.get("font_category", "sans")),
+            bool(tb.get("bold", False)),
+            round(float(tb.get("font_size", 10.0)) * 2.0) / 2.0,
+        )
+        table_buckets.setdefault(key, []).append(tb)
+
+    for _key, bucket in table_buckets.items():
+        if len(bucket) < 2:
+            continue
+        ordered = sorted(bucket, key=lambda b: (float(b["bbox"][1]), float(b["bbox"][0])))
+        cur_cluster: List[Dict[str, Any]] = [ordered[0]]
+        cur_max_y1 = float(ordered[0]["bbox"][3])
+        for nxt in ordered[1:]:
+            ny0, ny1 = float(nxt["bbox"][1]), float(nxt["bbox"][3])
+            if ny0 <= cur_max_y1 + 32.0:
+                cur_cluster.append(nxt)
+                cur_max_y1 = max(cur_max_y1, ny1)
+            else:
+                xs = [float(c["bbox"][0]) for c in cur_cluster]
+                if len(cur_cluster) >= 2 and (max(xs) - min(xs)) >= 15.0:
+                    sibling_groups.append(("table", cur_cluster))
+                cur_cluster = [nxt]
+                cur_max_y1 = ny1
+        xs = [float(c["bbox"][0]) for c in cur_cluster]
+        if len(cur_cluster) >= 2 and (max(xs) - min(xs)) >= 15.0:
+            sibling_groups.append(("table", cur_cluster))
 
     if not sibling_groups:
         return 0
@@ -429,7 +472,7 @@ def equalize_sibling_box_scales(
     scratch_doc = pymupdf.open()
     try:
         scratch_page = scratch_doc.new_page(width=page_rect.width, height=page_rect.height)
-        for grp in sibling_groups:
+        for g_kind, grp in sibling_groups:
             orig_fs = min(float(b.get("font_size", 10.0)) for b in grp)
             measured_eff: List[float] = []
             for b in grp:
@@ -441,12 +484,22 @@ def equalize_sibling_box_scales(
 
             max_eff = max(measured_eff)
             min_eff = min(measured_eff)
-            if (max_eff - min_eff) >= 0.45 and min_eff >= orig_fs * 0.72:
-                common_fs = round(min_eff, 2)
-                for b in grp:
-                    b["font_size"] = common_fs
-                    b["_sibling_scale_equalized"] = True
-                equalized_groups += 1
+            if g_kind == "table":
+                # Guarda contra outlier: nivela a tabela no piso comum limitado a >= 78% do tamanho original
+                floor_eff = max(min_eff, orig_fs * 0.78)
+                if (max_eff - floor_eff) >= 0.35:
+                    common_fs = round(floor_eff, 2)
+                    for b in grp:
+                        b["font_size"] = common_fs
+                        b["_sibling_scale_equalized"] = True
+                    equalized_groups += 1
+            else:
+                if (max_eff - min_eff) >= 0.45 and min_eff >= orig_fs * 0.72:
+                    common_fs = round(min_eff, 2)
+                    for b in grp:
+                        b["font_size"] = common_fs
+                        b["_sibling_scale_equalized"] = True
+                    equalized_groups += 1
     finally:
         scratch_doc.close()
 

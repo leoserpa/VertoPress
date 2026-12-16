@@ -222,10 +222,12 @@ def certify_project(
             "compiled_pdf_defects": {
                 "glyph_overlaps_count": cqa.get("glyph_overlaps_count", 0),
                 "vector_text_overlaps_count": cqa.get("vector_text_overlaps_count", 0),
+                "stroke_crossings_count": cqa.get("stroke_crossings_count", 0),
                 "margin_overflows_count": cqa.get("margin_overflows_count", 0),
                 "broken_running_headers_count": cqa.get("broken_running_headers_count", 0),
                 "untranslated_headings_count": cqa.get("untranslated_headings_count", 0),
                 "lost_math_symbols_count": cqa.get("lost_math_symbols_count", 0),
+                "math_zone_pixel_damages_count": cqa.get("math_zone_pixel_damages_count", 0),
                 "emptied_colored_boxes_count": cqa.get("emptied_colored_boxes_count", 0),
                 "mixed_box_pages_count": cqa.get("mixed_box_pages_count", 0),
             },

@@ -294,3 +294,242 @@ def update_tm_cache(blocks: List[Dict[str, Any]], pdf_stem: str = "", update_glo
         _atomic_write_json(global_path, g_tm)
 
     return len(tm)
+
+
+from contextlib import contextmanager
+
+_PROTECTED_ID_TAG_RE = re.compile(r'<(?:c|m)\s+id=["\']([^"\']+)["\']')
+
+
+@contextmanager
+def _acquire_book_tm_lock(lock_path: Path):
+    """Adquire lock exclusivo de arquivo (`fcntl.flock`) em `.book_tm.lock` quando suportado pelo SO."""
+    lock_fh = None
+    try:
+        if lock_path.parent.is_dir():
+            try:
+                import fcntl
+
+                lock_fh = lock_path.open("a+", encoding="utf-8")
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            except (ImportError, OSError):
+                pass
+        yield
+    finally:
+        if lock_fh is not None:
+            try:
+                import fcntl
+
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            except (ImportError, OSError):
+                pass
+            lock_fh.close()
+
+
+def _harvest_block_into_book_tm_maps(
+    blk: Dict[str, Any],
+    exact_map: Dict[str, str],
+    plain_map: Dict[str, str],
+) -> bool:
+    if blk.get("skip_redact"):
+        return False
+    src = (blk.get("source_text") or "").strip()
+    trn = (blk.get("translated_text") or "").strip()
+    if not src or not trn or trn in ("[REMOVE_WATERMARK]", "[REDACT_ONLY]"):
+        return False
+    exact_map[src] = trn
+    if "<c " not in src and "<m " not in src:
+        p_src = " ".join(_HTML_TAG_RE.sub(" ", src).split()).strip()
+        p_trn = " ".join(_HTML_TAG_RE.sub(" ", trn).split()).strip()
+        # Nunca propaga traduções genéricas de 1 palavra curta (< 4 letras) globalmente para imagens
+        if 2 <= len(p_src) <= 140 and p_trn and (len(p_src.split()) >= 2 or len(p_src) >= 4):
+            plain_map[p_src] = p_trn
+    return True
+
+
+def record_approved_batch_to_book_tm(book_id: str, blocks: List[Dict[str, Any]]) -> int:
+    """
+    Registra atomicamente (sob lock de arquivo `work/<book_id>/.book_tm.lock`, seguro para
+    subagentes paralelos) os pares aprovados de um lote validado no `work/<book_id>/book_tm.json`,
+    sem modificar outros lotes `batch_*.json` em edição paralela.
+    """
+    project_dir = WORK_DIR / book_id
+    if not project_dir.is_dir():
+        return 0
+
+    book_tm_path = project_dir / "book_tm.json"
+    with _acquire_book_tm_lock(project_dir / ".book_tm.lock"):
+        exact_map: Dict[str, str] = {}
+        plain_map: Dict[str, str] = {}
+        if book_tm_path.is_file():
+            try:
+                existing = json.loads(book_tm_path.read_text(encoding="utf-8"))
+                if isinstance(existing.get("exact_map"), dict):
+                    exact_map.update(existing["exact_map"])
+                if isinstance(existing.get("plain_map"), dict):
+                    plain_map.update(existing["plain_map"])
+            except (OSError, json.JSONDecodeError):
+                pass
+
+        added = 0
+        for blk in blocks:
+            if _harvest_block_into_book_tm_maps(blk, exact_map, plain_map):
+                added += 1
+
+        if added > 0 or not book_tm_path.is_file():
+            _atomic_write_json(
+                book_tm_path,
+                {
+                    "book_id": book_id,
+                    "entries_count": len(exact_map),
+                    "exact_map": exact_map,
+                    "plain_map": plain_map,
+                },
+            )
+        return len(exact_map)
+
+
+def propagate_book_tm_hints(
+    book_id: str,
+    *,
+    include_images: bool = True,
+    autofill_exact: bool = False,
+    min_fuzzy_score: float = 88.0,
+) -> Dict[str, Any]:
+    """
+    Memória de Tradução Viva Intra-Livro:
+    Consolida 100% dos blocos já traduzidos de `work/<book_id>` em `book_tm.json` e injeta
+    `tm_hint` exato/fuzzy nos lotes ainda pendentes e em `images_manifest.json` (com opção
+    `autofill_exact=True` para pré-preencher cabeçalhos de tabela, rótulos e prompts idênticos
+    cujos tokens `<c>`/`<m>` coincidam exatamente).
+    """
+    project_dir = WORK_DIR / book_id
+    batches_dir = project_dir / "batches"
+    book_tm_path = project_dir / "book_tm.json"
+
+    batch_files = sorted(batches_dir.glob("batch_*.json")) if batches_dir.is_dir() else []
+    loaded_batches: List[Tuple[Path, Dict[str, Any]]] = []
+    for bp in batch_files:
+        try:
+            bdata = json.loads(bp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        loaded_batches.append((bp, bdata))
+
+    exact_map: Dict[str, str] = {}
+    plain_map: Dict[str, str] = {}
+    with _acquire_book_tm_lock(project_dir / ".book_tm.lock"):
+        if book_tm_path.is_file():
+            try:
+                saved_tm = json.loads(book_tm_path.read_text(encoding="utf-8"))
+                if isinstance(saved_tm.get("exact_map"), dict):
+                    exact_map.update(saved_tm["exact_map"])
+                if isinstance(saved_tm.get("plain_map"), dict):
+                    plain_map.update(saved_tm["plain_map"])
+            except (OSError, json.JSONDecodeError):
+                pass
+
+        for _bp, bdata in loaded_batches:
+            for blk in bdata.get("blocks", []):
+                _harvest_block_into_book_tm_maps(blk, exact_map, plain_map)
+
+        if project_dir.is_dir():
+            _atomic_write_json(
+                book_tm_path,
+                {
+                    "book_id": book_id,
+                    "entries_count": len(exact_map),
+                    "exact_map": exact_map,
+                    "plain_map": plain_map,
+                },
+            )
+
+    fuzzy_idx = FuzzyTMIndex(exact_map)
+    exact_hints_injected = 0
+    exact_autofilled_blocks = 0
+    fuzzy_hints_injected = 0
+    batches_updated = 0
+
+    for bp, bdata in loaded_batches:
+        dirty = False
+        for blk in bdata.get("blocks", []):
+            if (blk.get("translated_text") or "").strip():
+                continue
+            src = (blk.get("source_text") or "").strip()
+            if not src:
+                continue
+
+            if src in exact_map:
+                cand_trn = exact_map[src]
+                cand_ids = set(_PROTECTED_ID_TAG_RE.findall(cand_trn))
+                blk_ids = set((blk.get("protected_tokens") or {}).keys())
+                if cand_ids == blk_ids:
+                    blk["tm_hint"] = {
+                        "matched_source": src,
+                        "suggested_translation": cand_trn,
+                        "score": 100.0,
+                        "origin": "book_tm_exact",
+                    }
+                    if autofill_exact:
+                        blk["translated_text"] = cand_trn
+                        exact_autofilled_blocks += 1
+                    else:
+                        exact_hints_injected += 1
+                    dirty = True
+                    continue
+
+            if 14 <= len(src) <= 340:
+                f_hit = fuzzy_idx.lookup(src, min_score=min_fuzzy_score)
+                if f_hit is not None:
+                    prev_sc = float((blk.get("tm_hint") or {}).get("score", 0.0) or 0.0)
+                    if float(f_hit["score"]) >= prev_sc:
+                        blk["tm_hint"] = {**f_hit, "origin": "book_tm_fuzzy"}
+                        fuzzy_hints_injected += 1
+                        dirty = True
+
+        if dirty:
+            _atomic_write_json(bp, bdata)
+            batches_updated += 1
+
+    image_hints_injected = 0
+    image_regions_autofilled = 0
+    im_path = project_dir / "images" / "images_manifest.json"
+    if include_images and im_path.is_file() and plain_map:
+        try:
+            im_data = json.loads(im_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            im_data = {}
+        im_dirty = False
+        for img in im_data.get("images", []):
+            for reg in img.get("regions", []):
+                if reg.get("skip_region") or reg.get("erase_only") or (reg.get("translated_text") or "").strip():
+                    continue
+                raw_r_src = str(reg.get("source_text") or "")
+                r_src = " ".join(_HTML_TAG_RE.sub(" ", raw_r_src).split()).strip()
+                if r_src in plain_map:
+                    cand_r = plain_map[r_src]
+                    reg["tm_hint"] = {
+                        "matched_source": r_src,
+                        "suggested_translation": cand_r,
+                        "score": 100.0,
+                        "origin": "book_tm_exact",
+                    }
+                    if autofill_exact and "<span" not in raw_r_src.lower():
+                        reg["translated_text"] = cand_r
+                        image_regions_autofilled += 1
+                    else:
+                        image_hints_injected += 1
+                    im_dirty = True
+        if im_dirty:
+            _atomic_write_json(im_path, im_data)
+
+    return {
+        "book_id": book_id,
+        "book_tm_entries": len(exact_map),
+        "batches_updated": batches_updated,
+        "exact_hints_injected": exact_hints_injected,
+        "exact_autofilled_blocks": exact_autofilled_blocks,
+        "fuzzy_hints_injected": fuzzy_hints_injected,
+        "image_hints_injected": image_hints_injected,
+        "image_regions_autofilled": image_regions_autofilled,
+    }

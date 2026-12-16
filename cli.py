@@ -225,7 +225,10 @@ def cmd_build(args: argparse.Namespace) -> None:
         scan_compiled_pdf_for_glyph_overlaps,
         scan_compiled_pdf_for_margin_overflows,
     )
-    from src.verifier_pdf_scans import scan_compiled_pdf_for_residual_english
+    from src.verifier_pdf_scans import (
+        scan_compiled_pdf_for_residual_english,
+        scan_compiled_pdf_for_stroke_and_box_crossings,
+    )
 
     only_pages = _parse_page_list(getattr(args, "pages", None))
     bilingual = bool(getattr(args, "bilingual", False))
@@ -336,6 +339,7 @@ def cmd_build(args: argparse.Namespace) -> None:
         "status": "PASSED",
         "scoped_pages": only_pages,
         "glyph_overlaps_count": 0,
+        "stroke_crossings_count": 0,
         "margin_overflows_count": 0,
         "mixed_box_pages_count": 0,
         "residual_english_pages_count": 0,
@@ -343,6 +347,7 @@ def cmd_build(args: argparse.Namespace) -> None:
     }
     if compiled_pdf.is_file():
         manifest_data = json.loads((WORK_DIR / args.book_id / "manifest.json").read_text(encoding="utf-8"))
+        src_pdf_cand = Path(str(manifest_data.get("source_pdf") or ""))
         total_src_pages = int(manifest_data.get("total_pages", 1))
         ext_range = manifest_data.get("extracted_page_range", [1, total_src_pages])
         ext_start, ext_end = int(ext_range[0]), int(ext_range[1])
@@ -355,6 +360,13 @@ def cmd_build(args: argparse.Namespace) -> None:
             else only_pages
         )
         gov = scan_compiled_pdf_for_glyph_overlaps(compiled_pdf, pages=local_only_pages)
+        sbc = scan_compiled_pdf_for_stroke_and_box_crossings(
+            compiled_pdf,
+            source_pdf=src_pdf_cand if src_pdf_cand.is_file() else None,
+            start_page=ext_start,
+            end_page=ext_end,
+            pages=only_pages,
+        )
         mov = scan_compiled_pdf_for_margin_overflows(compiled_pdf, pages=local_only_pages)
         res_en = scan_compiled_pdf_for_residual_english(
             compiled_pdf,
@@ -363,11 +375,12 @@ def cmd_build(args: argparse.Namespace) -> None:
             pages=only_pages,
         )
         mixed_pages = list(res_en.get("mixed_box_pages", []))
-        qa_defects = len(gov) + len(mov) + len(mixed_pages)
+        qa_defects = len(gov) + len(sbc) + len(mov) + len(mixed_pages)
         post_build_qa = {
             "status": "PASSED" if qa_defects == 0 else "WARNING",
             "scoped_pages": only_pages,
             "glyph_overlaps_count": len(gov),
+            "stroke_crossings_count": len(sbc),
             "margin_overflows_count": len(mov),
             "mixed_box_pages_count": len(mixed_pages),
             "residual_english_pages_count": int(res_en.get("pages_count", 0)),
@@ -689,9 +702,19 @@ def cmd_sort_index(args: argparse.Namespace) -> None:
     print(json.dumps({"action": "sort-index", **res}, indent=2, ensure_ascii=False))
 
 
-def cmd_sync_tm(_args: argparse.Namespace) -> None:
+def cmd_sync_tm(args: argparse.Namespace) -> None:
     total = sync_global_tm_cache()
-    print(json.dumps({"action": "sync-tm", "global_tm_entries": total}, indent=2, ensure_ascii=False))
+    payload: Dict[str, Any] = {"action": "sync-tm", "global_tm_entries": total}
+    target_book = getattr(args, "book_id", None)
+    if target_book:
+        from src.tm_store import propagate_book_tm_hints
+
+        payload["book_tm_sync"] = propagate_book_tm_hints(
+            str(target_book),
+            include_images=not bool(getattr(args, "no_images", False)),
+            autofill_exact=bool(getattr(args, "autofill_exact", False)),
+        )
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
 
 
 def cmd_proof_sheet(args: argparse.Namespace) -> None:
@@ -913,7 +936,13 @@ def main() -> None:
     p_idx.add_argument("--pages", default=None, help="Faixa opcional das páginas de índice (ex: '249-256')")
     p_idx.set_defaults(func=cmd_sort_index)
 
-    p_tm = sub.add_parser("sync-tm", help="Consolida todas as Memórias de Tradução de livros reais em work/global_tm_cache.json")
+    p_tm = sub.add_parser(
+        "sync-tm",
+        help="Consolida work/global_tm_cache.json e, com --book-id, propaga a Memória Viva do livro para lotes pendentes e imagens",
+    )
+    p_tm.add_argument("--book-id", default=None, help="Propaga book_tm.json do livro informado para lotes ainda pendentes e images_manifest.json")
+    p_tm.add_argument("--autofill-exact", action="store_true", help="Com --book-id, pré-preenche cabeçalhos, rótulos e blocos 100%% idênticos já aprovados")
+    p_tm.add_argument("--no-images", action="store_true", help="Com --book-id, não propaga sugestões para images_manifest.json")
     p_tm.set_defaults(func=cmd_sync_tm)
 
     p_prf = sub.add_parser("proof-sheet", help="Gera a Folha de Contato Editorial Estratificada (HTML e Markdown) com as páginas mais críticas do livro")

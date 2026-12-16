@@ -392,6 +392,215 @@ def scan_compiled_pdf_for_glyph_overlaps(
     return overlaps
 
 
+def _collect_single_page_stroke_and_box_crossings(
+    page: pymupdf.Page,
+    pnum: int,
+) -> List[Dict[str, Any]]:
+    """Extrai escapes de caixas com borda e cortes de linhas de grade verticais/horizontais em uma página."""
+    hits: List[Dict[str, Any]] = []
+    pw, ph = float(page.rect.width), float(page.rect.height)
+    v_rules: List[Tuple[float, float, float]] = []
+    h_rules: List[Tuple[float, float, float]] = []
+    stroked_boxes: List[pymupdf.Rect] = []
+
+    for d in page.get_drawings() or []:
+        stroke = d.get("color")
+        s_width = float(d.get("width") or 0.0)
+        if not isinstance(stroke, (tuple, list)) or len(stroke) < 3 or s_width < 0.20:
+            continue
+        if min(float(stroke[0]), float(stroke[1]), float(stroke[2])) >= 0.94:
+            continue
+        raw_r = d.get("rect")
+        if raw_r is None:
+            continue
+        rx0, ry0, rx1, ry1 = float(raw_r[0]), float(raw_r[1]), float(raw_r[2]), float(raw_r[3])
+        rw, rh = rx1 - rx0, ry1 - ry0
+        if rw > pw * 0.90 and rh > ph * 0.85:
+            continue
+        if ph > 0 and (ry1 < ph * 0.075 or ry0 > ph * 0.925):
+            continue
+
+        items = d.get("items") or []
+        if rw <= 2.5 and rh >= 18.0:
+            v_rules.append(((rx0 + rx1) * 0.5, ry0, ry1))
+            continue
+        if rh <= 2.5 and 75.0 <= rw <= pw * 0.92:
+            h_rules.append((rx0, rx1, (ry0 + ry1) * 0.5))
+            continue
+        if 24.0 <= rw <= pw * 0.88 and 14.0 <= rh <= ph * 0.80:
+            has_rect = any(it and it[0] == "re" for it in items)
+            line_cnt = sum(1 for it in items if it and it[0] == "l")
+            if has_rect or (bool(d.get("closePath")) and line_cnt >= 3):
+                stroked_boxes.append(pymupdf.Rect(rx0, ry0, rx1, ry1))
+
+    if not v_rules and not h_rules and not stroked_boxes:
+        return hits
+
+    # Ordena caixas da menor área para a maior para associar o texto sempre ao contêiner folha mais interno
+    stroked_boxes.sort(key=lambda r: r.width * r.height)
+
+    pd = page.get_text("dict", flags=PDF_EXTRACT_TEXT_FLAGS)
+    horiz_lines: List[Tuple[float, float, float, float, str]] = []
+    for rb in pd.get("blocks", []):
+        if rb.get("type") != 0:
+            continue
+        for rl in rb.get("lines", []):
+            ldir = rl.get("dir", (1.0, 0.0))
+            if abs(float(ldir[0]) - 1.0) > 0.05 or abs(float(ldir[1])) > 0.05:
+                continue
+            ltxt = "".join(s.get("text", "") for s in rl.get("spans", [])).strip()
+            if not ltxt or not any(ch.isalnum() for ch in ltxt):
+                continue
+            lx0, ly0, lx1, ly1 = (float(v) for v in rl["bbox"])
+            if (lx1 - lx0) >= 6.0 and 4.0 <= (ly1 - ly0) <= 24.0:
+                horiz_lines.append((lx0, ly0, lx1, ly1, ltxt))
+
+    # A) Escape pela borda direita de caixas fechadas (`box_border_escape`) + C) Corte de linha horizontal de tabela
+    for lx0, ly0, lx1, ly1, ltxt in horiz_lines:
+        l_cy = (ly0 + ly1) * 0.5
+        lh = ly1 - ly0
+        lw = lx1 - lx0
+        for box in stroked_boxes:
+            if (
+                box.x0 + 1.5 <= lx0 <= box.x1 - 10.0
+                and box.y0 + 1.5 <= l_cy <= box.y1 - 1.5
+                and (min(lx1, box.x1) - lx0) >= 12.0
+            ):
+                if lx1 > box.x1 + 2.5:
+                    hits.append({
+                        "page": pnum,
+                        "kind": "box_border_escape",
+                        "text": ltxt[:70],
+                        "text_bbox": [round(lx0, 1), round(ly0, 1), round(lx1, 1), round(ly1, 1)],
+                        "box_rect": [round(box.x0, 1), round(box.y0, 1), round(box.x1, 1), round(box.y1, 1)],
+                    })
+                break
+
+        for hx0, hx1, hy in h_rules:
+            rule_w = hx1 - hx0
+            # Garante que a linha horizontal é uma grade/divisória larga (>= 75pt e >= largura da linha + 25pt),
+            # jamais um sublinhado `<u>` ou tachado `<s>` inline desenhado sobre o próprio span!
+            if rule_w < max(75.0, lw + 25.0):
+                continue
+            if lx0 >= hx0 - 4.0 and lx1 <= hx1 + 4.0 and (ly0 + lh * 0.28) <= hy <= (ly1 - lh * 0.28):
+                hits.append({
+                    "page": pnum,
+                    "kind": "horizontal_rule_crossing",
+                    "text": ltxt[:70],
+                    "text_bbox": [round(lx0, 1), round(ly0, 1), round(lx1, 1), round(ly1, 1)],
+                    "rule_y": round(hy, 1),
+                })
+                break
+
+    # B) Palavra individual atravessando divisória vertical de coluna de tabela (`vertical_rule_crossing`)
+    if v_rules:
+        for w in page.get_text("words") or []:
+            wx0, wy0, wx1, wy1, wtxt = float(w[0]), float(w[1]), float(w[2]), float(w[3]), str(w[4] or "").strip()
+            if (wx1 - wx0) < 8.0 or (wy1 - wy0) > 22.0 or not any(ch.isalnum() for ch in wtxt):
+                continue
+            # Ignora palavras pertencentes a linhas rotacionadas: exige que caiba em alguma horiz_line
+            if not any(
+                wx0 >= hlx0 - 2.0 and wx1 <= hlx1 + 2.0 and wy0 >= hly0 - 2.0 and wy1 <= hly1 + 2.0
+                for hlx0, hly0, hlx1, hly1, _ in horiz_lines
+            ):
+                continue
+            for vx, vy0, vy1 in v_rules:
+                if (wy0 + 1.5) >= (vy0 - 1.0) and (wy1 - 1.5) <= (vy1 + 1.0) and wx0 <= (vx - 2.2) and wx1 >= (vx + 2.2):
+                    hits.append({
+                        "page": pnum,
+                        "kind": "vertical_rule_crossing",
+                        "text": wtxt[:50],
+                        "text_bbox": [round(wx0, 1), round(wy0, 1), round(wx1, 1), round(wy1, 1)],
+                        "rule_x": round(vx, 1),
+                    })
+                    break
+
+    return hits
+
+
+def scan_compiled_pdf_for_stroke_and_box_crossings(
+    compiled_pdf: Path,
+    source_pdf: Optional[Path] = None,
+    start_page: int = 1,
+    end_page: Optional[int] = None,
+    pages: Optional[List[int]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Detector pós-build de invasão de bordas de caixas vetoriais e grades de tabelas:
+    - `box_border_escape`: texto traduzido que começa dentro de uma caixa com borda e vaza pela parede direita.
+    - `vertical_rule_crossing`: palavra cortada ao meio por uma linha vertical de coluna de tabela.
+    - `horizontal_rule_crossing`: linha de texto cortada ao meio por uma divisória horizontal de tabela
+      (excluindo sublinhados `<u>` e tachados `<s>` inline).
+    Quando `source_pdf` é informado, descarta cruzamentos que já existiam identicamente no PDF original.
+    """
+    if not _is_nonempty_pdf(compiled_pdf):
+        return []
+
+    crossings: List[Dict[str, Any]] = []
+    comp_doc = pymupdf.open(str(compiled_pdf))
+    orig_doc = pymupdf.open(str(source_pdf)) if (source_pdf is not None and _is_nonempty_pdf(source_pdf)) else None
+    try:
+        total = len(comp_doc)
+        is_sliced_partial = bool(end_page is not None and start_page > 1 and total == (end_page - start_page + 1))
+        page_offset = (start_page - 1) if is_sliced_partial else 0
+        if pages is not None:
+            page_indices = [
+                (int(p) - page_offset) - 1
+                for p in sorted(set(pages))
+                if 1 <= (int(p) - page_offset) <= total
+            ]
+        elif is_sliced_partial:
+            page_indices = list(range(total))
+        else:
+            p_end = min(total, end_page) if end_page is not None else total
+            page_indices = list(range(max(0, start_page - 1), p_end))
+
+        for p_idx in page_indices:
+            pnum = p_idx + 1 + page_offset
+            # Pula capa inicial em livros completos (> 2 páginas) onde artes sobrepostas são intencionais
+            if total > 2 and pnum == 1:
+                continue
+            page_hits = _collect_single_page_stroke_and_box_crossings(comp_doc[p_idx], pnum)
+            if not page_hits:
+                continue
+            if orig_doc is not None and 1 <= pnum <= len(orig_doc):
+                orig_hits = _collect_single_page_stroke_and_box_crossings(orig_doc[pnum - 1], pnum)
+                if orig_hits:
+                    def _geom_sig_and_overhang(h: Dict[str, Any]) -> Tuple[Tuple[Any, ...], float]:
+                        tb = h["text_bbox"]
+                        k = h["kind"]
+                        if k == "box_border_escape":
+                            br = h.get("box_rect") or [0.0, 0.0, 0.0, 0.0]
+                            anchor = round(float(br[2]) / 4.0)
+                            overhang = max(0.0, float(tb[2]) - float(br[2]))
+                        elif k == "vertical_rule_crossing":
+                            anchor = round(float(h.get("rule_x") or 0.0) / 4.0)
+                            overhang = float(tb[2]) - float(tb[0])
+                        else:
+                            anchor = round(float(h.get("rule_y") or 0.0) / 4.0)
+                            overhang = 0.0
+                        return (k, round(float(tb[0]) / 6.0), round(float(tb[1]) / 6.0), anchor), overhang
+
+                    orig_overhang_by_geom: Dict[Tuple[Any, ...], float] = {}
+                    for oh in orig_hits:
+                        sig, ov = _geom_sig_and_overhang(oh)
+                        orig_overhang_by_geom[sig] = max(orig_overhang_by_geom.get(sig, 0.0), ov)
+
+                    filtered_hits: List[Dict[str, Any]] = []
+                    for ch in page_hits:
+                        sig, ov = _geom_sig_and_overhang(ch)
+                        if sig in orig_overhang_by_geom and ov <= orig_overhang_by_geom[sig] + 4.0:
+                            continue
+                        filtered_hits.append(ch)
+                    page_hits = filtered_hits
+            crossings.extend(page_hits)
+    finally:
+        comp_doc.close()
+        if orig_doc is not None:
+            orig_doc.close()
+    return crossings
+
+
 def scan_compiled_pdf_for_margin_overflows(
     pdf_path: Path,
     min_margin_pt: float = 8.0,

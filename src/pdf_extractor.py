@@ -74,7 +74,12 @@ from .font_manager import (
     strip_subset_prefix,
 )
 from .publisher_profiles import detect_publisher_profile
-from .math_protector import decode_math_font_text, repair_unpaired_surrogate_math_spans
+from .math_protector import (
+    collect_protected_inline_math_clusters,
+    decode_math_font_text,
+    repair_unpaired_surrogate_math_spans,
+    subtract_protected_rects,
+)
 from .tm_store import FuzzyTMIndex, is_synthetic_test_stem as _is_synthetic_test_stem, load_tm_cache
 from .vector_math_detector import (
     annotate_inline_vector_underlines_and_strikethroughs,
@@ -1421,6 +1426,7 @@ def _extract_single_page_blocks(
     tm_cache: Dict[str, str],
     skipped_stats: Dict[str, int],
     vision_model_path: Optional[Path] = None,
+    locked_math_zones_out: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """Extrai, classifica e normaliza todos os blocos traduzíveis de uma única página do PDF."""
     vector_regions = _get_vector_diagram_regions(page)
@@ -1766,6 +1772,19 @@ def _extract_single_page_blocks(
             skipped_stats[b_type] += 1
             math_labels, seq = _extract_math_block_prose_labels(group, page_num, seq, tm_cache)
             page_blocks.extend(math_labels)
+            if locked_math_zones_out is not None:
+                label_holes = [
+                    pymupdf.Rect(ml.get("redact_bbox") or ml["bbox"])
+                    for ml in math_labels
+                    if (ml.get("redact_bbox") or ml.get("bbox"))
+                ]
+                for mr in subtract_protected_rects(group_rect, label_holes):
+                    if mr.width >= 6.0 and mr.height >= 5.0:
+                        locked_math_zones_out.append({
+                            "page": page_num,
+                            "bbox": [round(mr.x0, 2), round(mr.y0, 2), round(mr.x1, 2), round(mr.y1, 2)],
+                            "kind": "math_block",
+                        })
             continue
 
         if b_type == "CODE_BLOCK":
@@ -1930,6 +1949,24 @@ def _extract_single_page_blocks(
     )
     if vec_eq_blocks:
         page_blocks.extend(vec_eq_blocks)
+
+    if locked_math_zones_out is not None:
+        existing_page_mrects = [
+            pymupdf.Rect(z["bbox"])
+            for z in locked_math_zones_out
+            if int(z.get("page", 0)) == page_num
+        ]
+        for cr, markers in collect_protected_inline_math_clusters(page, text_dict):
+            if cr.width < 5.0 or cr.height < 4.0:
+                continue
+            if any(emr.contains(cr) for emr in existing_page_mrects):
+                continue
+            locked_math_zones_out.append({
+                "page": page_num,
+                "bbox": [round(cr.x0, 2), round(cr.y0, 2), round(cr.x1, 2), round(cr.y1, 2)],
+                "kind": "inline_cluster",
+                "markers": markers,
+            })
 
     return page_blocks
 
@@ -2189,6 +2226,7 @@ def extract_pdf_project(
         vision_model_path = ensure_doclayout_model(download=False)
 
     all_blocks: List[Dict[str, Any]] = []
+    locked_math_zones: List[Dict[str, Any]] = []
     skipped_stats = {"MATH_BLOCK": 0, "CODE_BLOCK_LOCKED": 0, "SKIP": 0}
     tm_cache = load_tm_cache(pdf_path.stem)
 
@@ -2204,6 +2242,7 @@ def extract_pdf_project(
                 tm_cache,
                 skipped_stats,
                 vision_model_path=vision_model_path,
+                locked_math_zones_out=locked_math_zones,
             )
             all_blocks.extend(page_blocks)
 
@@ -2260,6 +2299,8 @@ def extract_pdf_project(
         "total_batches": len(batches_meta),
         "toc_entries": len(toc_items),
         "protected_elements_preserved": skipped_stats,
+        "locked_math_zones_count": len(locked_math_zones),
+        "locked_math_zones": locked_math_zones,
         "extraction_health": extraction_health,
         "batches": batches_meta,
     }

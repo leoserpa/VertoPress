@@ -352,7 +352,7 @@ def scan_compiled_pdf_for_lost_math_symbols(
     (`∑`, `∫`, `∏`, `√`, `∮`, `∂`, `∇`, `∞`) presente no PDF original desapareceu
     no PDF traduzido.
     """
-    if not orig_pdf.exists() or not trans_pdf.exists():
+    if not orig_pdf.is_file() or not trans_pdf.is_file():
         return []
     losses: List[Dict[str, Any]] = []
     with pymupdf.open(orig_pdf) as orig_doc, pymupdf.open(trans_pdf) as trans_doc:
@@ -389,6 +389,163 @@ def scan_compiled_pdf_for_lost_math_symbols(
                         "trans_count": ct[sym],
                     })
     return losses
+
+
+def _dilate_bool_3x3(mask: "Any") -> "Any":
+    """Dilatação morfológica 3x3 pura em NumPy (tolerância de 1px de rasterização subpixel MuPDF)."""
+    import numpy as np
+
+    h, w = mask.shape
+    padded = np.pad(mask, 1, mode="constant", constant_values=False)
+    out = np.zeros_like(mask, dtype=bool)
+    for dy in range(3):
+        for dx in range(3):
+            out |= padded[dy : dy + h, dx : dx + w]
+    return out
+
+
+def scan_compiled_pdf_for_math_zone_pixel_damage(
+    orig_pdf: Path,
+    trans_pdf: Path,
+    locked_math_zones: Optional[List[Dict[str, Any]]] = None,
+    all_blocks: Optional[List[Dict[str, Any]]] = None,
+    start_page: int = 1,
+    end_page: Optional[int] = None,
+    pages: Optional[List[int]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Guardião visual pixel-a-pixel (150 DPI, invariante a temas de leitura como sépia)
+    para todas as zonas `MATH_BLOCK` travadas e clusters matemáticos vetoriais preservados:
+    detecta expoentes, índices, sinais ou barras de fração mordidos por redactions vizinhas
+    (`math_ink_erased`) ou invadidos por texto traduzido (`math_ink_intrusion`), mesmo em
+    equações puramente algébricas/latinas sem `∑` ou `∫`.
+    """
+    import numpy as np
+
+    if not orig_pdf.is_file() or not trans_pdf.is_file():
+        return []
+
+    damages: List[Dict[str, Any]] = []
+    zones_by_page: Dict[int, List[Dict[str, Any]]] = {}
+    if locked_math_zones:
+        for z in locked_math_zones:
+            zb = z.get("bbox")
+            if zb and len(zb) == 4:
+                zones_by_page.setdefault(int(z.get("page", 0) or 0), []).append(z)
+
+    blocks_by_page: Dict[int, List[Dict[str, Any]]] = {}
+    if all_blocks:
+        for b in all_blocks:
+            if b.get("bbox") or b.get("redact_bbox"):
+                blocks_by_page.setdefault(int(b.get("page", 0) or 0), []).append(b)
+
+    mat = pymupdf.Matrix(150.0 / 72.0, 150.0 / 72.0)
+    pages_filter = {int(p) for p in pages} if pages else None
+
+    with pymupdf.open(orig_pdf) as orig_doc, pymupdf.open(trans_pdf) as trans_doc:
+        p_start = max(1, int(start_page))
+        is_partial_trans = len(trans_doc) < len(orig_doc) and p_start > 1
+        max_orig = len(orig_doc)
+        if is_partial_trans:
+            max_by_trans = p_start + len(trans_doc) - 1
+            p_end = min(max_orig, max_by_trans, int(end_page)) if end_page else min(max_orig, max_by_trans)
+        else:
+            total = min(max_orig, len(trans_doc))
+            p_end = min(total, int(end_page)) if end_page else total
+
+        for pno in range(p_start, p_end + 1):
+            if pages_filter is not None and pno not in pages_filter:
+                continue
+            trans_idx = (pno - p_start) if is_partial_trans else (pno - 1)
+            if trans_idx < 0 or trans_idx >= len(trans_doc):
+                continue
+
+            orig_page = orig_doc[pno - 1]
+            trans_page = trans_doc[trans_idx]
+            page_zones = list(zones_by_page.get(pno, []))
+            if locked_math_zones is None:
+                raw_dict = orig_page.get_text("dict", flags=PDF_EXTRACT_TEXT_FLAGS)
+                for cr, markers in collect_protected_inline_math_clusters(orig_page, raw_dict):
+                    page_zones.append({
+                        "page": pno,
+                        "bbox": [cr.x0, cr.y0, cr.x1, cr.y1],
+                        "kind": "inline_cluster",
+                        "markers": markers,
+                    })
+            if not page_zones:
+                continue
+
+            p_blocks = blocks_by_page.get(pno, [])
+            for z in page_zones:
+                mx0, my0, mx1, my1 = (float(v) for v in z["bbox"])
+                if (mx1 - mx0) < 5.0 or (my1 - my0) < 4.0:
+                    continue
+                z_rect = pymupdf.Rect(mx0, my0, mx1, my1)
+                z_kind = str(z.get("kind") or "math_block")
+                markers = str(z.get("markers") or "")
+
+                # Se um cluster inline (`__FRAC__` / operador) foi reescrito intencionalmente no texto traduzido,
+                # o texto refluiu por design e não é zona estática travada.
+                if z_kind == "inline_cluster" and markers and p_blocks:
+                    rewritten = False
+                    for b in p_blocks:
+                        trn = str(b.get("translated_text") or "").strip()
+                        if not trn or trn in ("[REDACT_ONLY]", "[REMOVE_WATERMARK]") or b.get("skip_redact"):
+                            continue
+                        rb = pymupdf.Rect(b.get("redact_bbox") or b["bbox"])
+                        if rb.intersects(z_rect) and not should_preserve_math_cluster(markers, trn):
+                            rewritten = True
+                            break
+                    if rewritten:
+                        continue
+
+                clip_r = pymupdf.Rect(mx0 + 0.3, my0 + 0.3, mx1 - 0.3, my1 - 0.3) & orig_page.rect
+                if clip_r.is_empty or clip_r.width < 4.0 or clip_r.height < 4.0:
+                    continue
+
+                pix_o = orig_page.get_pixmap(matrix=mat, clip=clip_r, colorspace=pymupdf.csGRAY, alpha=False)
+                pix_t = trans_page.get_pixmap(matrix=mat, clip=clip_r, colorspace=pymupdf.csGRAY, alpha=False)
+                if pix_o.width != pix_t.width or pix_o.height != pix_t.height or pix_o.width < 3 or pix_o.height < 3:
+                    continue
+
+                arr_o = np.frombuffer(pix_o.samples, dtype=np.uint8).reshape(pix_o.height, pix_o.width).astype(np.float32)
+                arr_t = np.frombuffer(pix_t.samples, dtype=np.uint8).reshape(pix_t.height, pix_t.width).astype(np.float32)
+                bg_o = float(np.median(arr_o))
+                bg_t = float(np.median(arr_t))
+                ink_o = np.abs(arr_o - bg_o) > 28.0
+                ink_t = np.abs(arr_t - bg_t) > 28.0
+
+                orig_ink_px = int(ink_o.sum())
+                if orig_ink_px < 12:
+                    continue
+
+                ink_t_dil = _dilate_bool_3x3(ink_t)
+                ink_o_dil = _dilate_bool_3x3(ink_o)
+                lost_ink_px = int((ink_o & (~ink_t_dil)).sum())
+                added_ink_px = int((ink_t & (~ink_o_dil)).sum())
+                lost_ratio = lost_ink_px / float(orig_ink_px)
+                added_ratio = added_ink_px / float(orig_ink_px)
+
+                if lost_ink_px >= 10 and lost_ratio >= 0.06:
+                    damages.append({
+                        "page": pno,
+                        "kind": "math_ink_erased",
+                        "zone_kind": z_kind,
+                        "bbox": [round(mx0, 1), round(my0, 1), round(mx1, 1), round(my1, 1)],
+                        "lost_ink_px": lost_ink_px,
+                        "lost_ratio": round(lost_ratio, 3),
+                    })
+                elif added_ink_px >= 16 and added_ratio >= 0.10:
+                    damages.append({
+                        "page": pno,
+                        "kind": "math_ink_intrusion",
+                        "zone_kind": z_kind,
+                        "bbox": [round(mx0, 1), round(my0, 1), round(mx1, 1), round(my1, 1)],
+                        "added_ink_px": added_ink_px,
+                        "added_ratio": round(added_ratio, 3),
+                    })
+
+    return damages
 
 
 _POST_GLYPH_TO_UNICODE: Dict[str, str] = {
