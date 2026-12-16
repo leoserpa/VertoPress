@@ -81,6 +81,57 @@ _INLINE_TECH_TOKEN_RE = re.compile(
 _PLURAL_PAREN_RE = re.compile(r"^[A-Za-z]+\(s\)$", re.IGNORECASE)
 _FOOTNOTE_START_RE = re.compile(r"^(?:<sup>\d{1,3}</sup>|[¹²³⁴⁵⁶⁷⁸⁹⁰]+|\d{1,2}\s+[A-Z]|[*†‡]\s+)")
 
+# Expressões matemáticas e assintóticas inequívocas impressas em fonte proporcional comum:
+# `Var(X)`, `Cov(R_i, R_j)`, `Corr(X, Y)`, `E[R_t]`, `E[X^2]`, `P(A|B)`, `P(y = 1 | x)`, `O(n log n)`, `O(n^2)`.
+_INLINE_MATH_PROTECT_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:Var|Cov|Corr)\(\s*[A-Za-zα-ωΑ-Ω][A-Za-zα-ωΑ-Ω0-9_,\s|+\-*/^]{0,24}\)"
+    r"|(?<![A-Za-z0-9_])E\[\s*[A-Za-zα-ωΑ-Ω][A-Za-zα-ωΑ-Ω0-9_,\s|+\-*/^]{0,24}\]"
+    r"|(?<![A-Za-z0-9_])P\(\s*[A-Za-zα-ωΑ-Ω][A-Za-zα-ωΑ-Ω0-9_=\s]{0,16}\|\s*[A-Za-zα-ωΑ-Ω0-9_=\s,]{1,18}\)"
+    r"|(?<![A-Za-z0-9_])O\(\s*(?:1|n|m|k|V|E|d)(?:\s*(?:log\s*[nmkVEd2]?|\^[0-9]+|[+*]\s*[nmkVEd]))*\s*\)"
+)
+
+
+def auto_protect_inline_math_tokens(
+    rich_text: str,
+    protected: Dict[str, str],
+    next_m_idx: int = 1,
+) -> Tuple[str, Dict[str, str]]:
+    """
+    Envolve preventivamente expressões matemáticas e assintóticas inequívocas (`Var(X)`, `Cov(X, Y)`,
+    `E[R_t]`, `P(A|B)`, `O(n log n)`) em `<m id="mN">...</m>` mesmo quando diagramadas na fonte normal do corpo.
+    Executa antes de `auto_protect_inline_technical_tokens` para evitar que `Var(X)` ou `E[R_t]` virem código `<c>`.
+    """
+    if not rich_text:
+        return (rich_text, protected)
+
+    m_idx = max(next_m_idx, 1)
+    while f"m{m_idx}" in protected:
+        m_idx += 1
+
+    parts = _PROTECTED_OR_HTML_SPLIT_RE.split(rich_text)
+    out: List[str] = []
+    for part in parts:
+        if not part:
+            continue
+        if part.startswith("<"):
+            out.append(part)
+            continue
+
+        def _wrap_math(m: re.Match) -> str:
+            nonlocal m_idx
+            raw_tok = m.group(0)
+            unesc = html.unescape(raw_tok)
+            while f"m{m_idx}" in protected:
+                m_idx += 1
+            mid = f"m{m_idx}"
+            m_idx += 1
+            protected[mid] = unesc
+            return f'<m id="{mid}">{html.escape(unesc)}</m>'
+
+        out.append(_INLINE_MATH_PROTECT_RE.sub(_wrap_math, part))
+
+    return ("".join(out), protected)
+
 
 def normalize_extracted_pdf_ligatures(text: str) -> str:
     """
@@ -389,6 +440,7 @@ def _build_rich_prose_payload(
     joined = " ".join(p for p in parts if p)
     merged = _merge_adjacent_tags(joined)
     if not base_mono:
+        merged, protected = auto_protect_inline_math_tokens(merged, protected, next_m_idx=m_counter)
         merged, protected = auto_protect_inline_technical_tokens(merged, protected, next_c_idx=c_counter)
     return (merged, protected)
 

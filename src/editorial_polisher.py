@@ -254,6 +254,18 @@ def polish_editorial_pt_br(
                 flags=re.IGNORECASE,
             )
             notes.append("Falso cognato 'assumindo que' ('assuming that') corrigido para 'supondo que'")
+        elif (
+            re.search(r"\bassum(?:e|es|ing|ed)\b", src_low)
+            and not re.search(r"\b(?:take\s+(?:on|over)|assume\s+(?:control|responsibility|role|office))\b", src_low)
+            and re.search(r"\bassumindo\b", seg, re.IGNORECASE)
+        ):
+            seg = re.sub(
+                r"\bassumindo\b",
+                lambda m: _preserve_initial_case(m.group(0), "supondo"),
+                seg,
+                flags=re.IGNORECASE,
+            )
+            notes.append("Falso cognato 'assumindo' ('assuming') corrigido para 'supondo'")
 
         if "deprecated" in src_low and re.search(r"\bdepreciad(o|a|os|as)\b", seg, re.IGNORECASE):
             seg = re.sub(
@@ -302,6 +314,140 @@ def polish_editorial_pt_br(
                 flags=re.IGNORECASE,
             )
             notes.append("Falso cognato 'livraria(s)' ('library/libraries') corrigido para 'biblioteca(s)'")
+
+        if (
+            re.search(r"\blarge(?:r|st)?\b", src_low)
+            and not re.search(r"\b(?:wide|wider|widest|broad|width)\b", src_low)
+            and re.search(r"\blarg(o|a|os|as)\b", seg, re.IGNORECASE)
+        ):
+            seg = re.sub(
+                r"\blarg(o|a|os|as)\b",
+                lambda m: _preserve_initial_case(
+                    m.group(0),
+                    "grandes" if m.group(1).lower().endswith("s") else "grande",
+                ),
+                seg,
+                flags=re.IGNORECASE,
+            )
+            notes.append("Falso cognato 'largo(a)' ('large') corrigido para 'grande'")
+
+        if (
+            re.search(r"\bsensible\b", src_low)
+            and not re.search(r"\bsensitiv(?:e|ity|ely)\b", src_low)
+            and re.search(r"\bsensíve(l|is)\b", seg, re.IGNORECASE)
+        ):
+            seg = re.sub(
+                r"\bsensíve(l|is)\b",
+                lambda m: _preserve_initial_case(
+                    m.group(0),
+                    "razoáveis" if m.group(1).lower() == "is" else "razoável",
+                ),
+                seg,
+                flags=re.IGNORECASE,
+            )
+            notes.append("Falso cognato 'sensível' ('sensible') corrigido para 'razoável'")
+
+        if (
+            re.search(r"\bsilicon\b", src_low)
+            and not re.search(r"\bsilicone\b", src_low)
+            and re.search(r"\bsilicone\b", seg, re.IGNORECASE)
+        ):
+            seg = re.sub(
+                r"\bsilicone\b",
+                lambda m: _preserve_initial_case(m.group(0), "silício"),
+                seg,
+                flags=re.IGNORECASE,
+            )
+            notes.append("Falso cognato 'silicone' ('silicon') corrigido para 'silício'")
+
+        if (
+            re.search(r"\bdata\s+fabrics?\b", src_low)
+            and not re.search(r"\bfactor(?:y|ies)\b", src_low)
+            and re.search(r"\bfábrica(s)?\s+de\s+dados\b", seg, re.IGNORECASE)
+        ):
+            seg = re.sub(
+                r"\bfábrica(s)?\s+de\s+dados\b",
+                lambda m: _preserve_initial_case(
+                    m.group(0),
+                    "malhas de dados" if m.group(1) else "malha de dados",
+                ),
+                seg,
+                flags=re.IGNORECASE,
+            )
+            notes.append("Falso cognato 'fábrica de dados' ('data fabric') corrigido para 'malha de dados'")
+
+        if (
+            re.search(r"\bpretend(?:s|ing|ed)?\b", src_low)
+            and not re.search(r"\bintend(?:s|ing|ed)?\b", src_low)
+            and re.search(r"\bpretend(er|e|em|endo|ia)\b", seg, re.IGNORECASE)
+        ):
+            _pretend_map = {
+                "er": "fingir",
+                "e": "finge",
+                "em": "fingem",
+                "endo": "fingindo",
+                "ia": "fingia",
+            }
+            seg = re.sub(
+                r"\bpretend(er|e|em|endo|ia)\b",
+                lambda m: _preserve_initial_case(m.group(0), _pretend_map[m.group(1).lower()]),
+                seg,
+                flags=re.IGNORECASE,
+            )
+            notes.append("Falso cognato 'pretender' ('pretend') corrigido para 'fingir'")
+
+        if (
+            re.search(r"\bnotice(?:s|d)?\b", src_low)
+            and not re.search(r"\b(?:news|press|journal|media|headline)\b", src_low)
+            and re.search(r"\bnotici(ar|amos|ou|ando)\b", seg, re.IGNORECASE)
+        ):
+            _notice_map = {
+                "ar": "notar",
+                "amos": "notamos",
+                "ou": "notou",
+                "ando": "notando",
+            }
+            seg = re.sub(
+                r"\bnotici(ar|amos|ou|ando)\b",
+                lambda m: _preserve_initial_case(m.group(0), _notice_map[m.group(1).lower()]),
+                seg,
+                flags=re.IGNORECASE,
+            )
+            notes.append("Falso cognato 'noticiar' ('notice') corrigido para 'notar'")
+
+        if (
+            re.search(r"\bequit(?:y|ies)\b", src_low)
+            and re.search(
+                r"\b(?:portfolio|stock|stocks|share|shares|market|markets|return|returns|debt|bond|bonds|asset|assets|fund|trading|valuation|balance\s+sheet|invest\w*|ticker|sector|capital)\b",
+                src_low,
+            )
+            and not re.search(r"\b(?:fairness|diversity|inclusion|gender|social|health)\b", src_low)
+            and re.search(r"\bequidade(s)?\b", seg, re.IGNORECASE)
+        ):
+            _eq_use_shares = bool(re.search(r"\b(?:equities|equity\s+(?:portfolio|market|markets|allocation|exposure|holdings|fund))\b", src_low))
+            seg = re.sub(
+                r"\bequidade(s)?\b",
+                lambda m: _preserve_initial_case(
+                    m.group(0),
+                    "ações" if (m.group(1) or _eq_use_shares) else "patrimônio líquido",
+                ),
+                seg,
+                flags=re.IGNORECASE,
+            )
+            notes.append("Falso cognato financeiro 'equidade(s)' ('equity/equities') corrigido")
+
+        if (
+            re.search(r"\bsecurities\b", src_low)
+            and not re.search(r"\bsecurity\s+controls?\b", src_low)
+            and re.search(r"\bseguranças\b", seg, re.IGNORECASE)
+        ):
+            seg = re.sub(
+                r"\bseguranças\b",
+                lambda m: _preserve_initial_case(m.group(0), "valores mobiliários"),
+                seg,
+                flags=re.IGNORECASE,
+            )
+            notes.append("Falso cognato financeiro 'seguranças' ('securities') corrigido para 'valores mobiliários'")
 
         # 2. Calques sintáticos independentes (preservando inicial maiúscula em início de frase)
         for rx, repl_pattern, msg in _CALQUE_PATTERNS:

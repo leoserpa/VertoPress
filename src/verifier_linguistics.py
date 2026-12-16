@@ -167,77 +167,163 @@ def _normalize_numeric_token(tok: str) -> str:
     return t
 
 
+_SIGNED_NEG_NUM_RE = re.compile(
+    r"(?:^|(?<=[\s(\[=:<>]))[-−](?:(?:US\$|\$|€|£)\s*)?(\d+(?:[.,]\d+)?)(?=%|\b)"
+)
+_TRN_SIGNED_NEG_NUM_RE = re.compile(
+    r"(?:^|(?<=[\s(\[=:<>]))[-−–](?:(?:US\$|R\$|\$|€|£)\s*)?(\d+(?:[.,]\d+)?)(?=%|\b)"
+)
+_VERBAL_NEG_NUM_CONTEXT_RE = re.compile(r"\b(?:menos|negativ[oa]s?)\b", re.IGNORECASE)
+
+
 def check_numeric_invariance(source_text: str, translated_text: str) -> List[str]:
     """
-    Verifica se todos os números relevantes do texto original em inglês (anos, porcentagens, métricas, contagens)
+    Verifica se todos os números relevantes do texto original em inglês (anos, porcentagens, métricas, contagens),
+    seus sinais negativos (`-2.9%`), ordens de grandeza (`million`/`billion`/`trillion`) e moedas (`$` vs `R$`)
     estão preservados no texto traduzido em PT-BR (aceitando localização '1,250,307' -> '1.250.307'
     e numerais por extenso de 1 a 10).
     """
     if not source_text or not translated_text:
         return []
 
-    # Remove tags HTML (<span style="color:#123456">, <c id="c1">...</c>, <m id="m1">...</m>) antes de extrair números
-    clean_src = re.sub(r"<[cm]\s+id=[^>]*>.*?</[cm]>", " ", source_text, flags=re.DOTALL)
+    # Remove tags protegidas (<c>, <m>, <code>) e tags HTML antes de extrair números
+    clean_src = _PROTECTED_INLINE_RE.sub(" ", source_text)
     clean_src = re.sub(r"<[^>]+>", " ", clean_src)
-    clean_trn = re.sub(r"<[cm]\s+id=[^>]*>.*?</[cm]>", " ", translated_text, flags=re.DOTALL)
+    clean_trn = _PROTECTED_INLINE_RE.sub(" ", translated_text)
     clean_trn = re.sub(r"<[^>]+>", " ", clean_trn)
 
+    warnings: List[str] = []
     src_nums = _NUM_TOKEN_RE.findall(clean_src)
-    if not src_nums:
-        return []
+    if src_nums:
+        trn_nums_norm = {_normalize_numeric_token(x) for x in _NUM_TOKEN_RE.findall(clean_trn)}
+        trn_lower = clean_trn.lower()
+        missing: List[str] = []
 
-    trn_nums_norm = {_normalize_numeric_token(x) for x in _NUM_TOKEN_RE.findall(clean_trn)}
-    trn_lower = clean_trn.lower()
-    missing: List[str] = []
+        for s_num in src_nums:
+            norm = _normalize_numeric_token(s_num)
+            if not norm:
+                continue
+            if norm in trn_nums_norm or s_num in clean_trn:
+                continue
+            # Verifica se número de 1 a 10 foi escrito por extenso
+            if norm in _NUMBER_WORDS_PT and any(re.search(rf"\b{w}\b", trn_lower) for w in _NUMBER_WORDS_PT[norm]):
+                continue
+            missing.append(s_num)
 
-    for s_num in src_nums:
-        norm = _normalize_numeric_token(s_num)
-        if not norm:
-            continue
-        if norm in trn_nums_norm or s_num in clean_trn:
-            continue
-        # Verifica se número de 1 a 10 foi escrito por extenso
-        if norm in _NUMBER_WORDS_PT and any(re.search(rf"\b{w}\b", trn_lower) for w in _NUMBER_WORDS_PT[norm]):
-            continue
-        missing.append(s_num)
+        if missing:
+            warnings.append(f"Números do original ausentes na tradução: {missing}")
 
-    if missing:
-        return [f"Números do original ausentes na tradução: {missing}"]
-    return []
+        # 2. Preservação de sinal negativo explícito (ex.: '-2.9%' -> '2,9%' sem sinal negativo)
+        src_neg_mags = _SIGNED_NEG_NUM_RE.findall(clean_src)
+        if src_neg_mags:
+            trn_neg_norms = {_normalize_numeric_token(x) for x in _TRN_SIGNED_NEG_NUM_RE.findall(clean_trn)}
+            has_verbal_neg = bool(_VERBAL_NEG_NUM_CONTEXT_RE.search(clean_trn))
+            lost_signs: List[str] = []
+            for raw_mag in src_neg_mags:
+                norm_mag = _normalize_numeric_token(raw_mag)
+                if not norm_mag or norm_mag in ("0", "0.0", "0.00"):
+                    continue
+                if norm_mag not in trn_neg_norms and not has_verbal_neg:
+                    lost_signs.append(f"-{raw_mag}")
+            if lost_signs:
+                warnings.append(f"Sinal negativo do original perdido na tradução: {lost_signs}")
+
+    # 3. Inversão de escala ('billion' <-> 'milhão', 'trillion' <-> 'bilhão')
+    src_has_b = bool(re.search(r"\bbillions?\b|\$\s*\d+(?:[.,]\d+)?\s*B\b", clean_src, re.IGNORECASE))
+    src_has_m = bool(re.search(r"\bmillions?\b|\$\s*\d+(?:[.,]\d+)?\s*M\b", clean_src, re.IGNORECASE))
+    src_has_t = bool(re.search(r"\btrillions?\b|\$\s*\d+(?:[.,]\d+)?\s*T\b", clean_src, re.IGNORECASE))
+    trn_has_b = bool(re.search(r"\bbilh(?:ão|ões)\b|\b\d+(?:[.,]\d+)?\s*bi\b|\$\s*\d+(?:[.,]\d+)?\s*B\b", clean_trn, re.IGNORECASE))
+    trn_has_m = bool(re.search(r"\bmilh(?:ão|ões)\b|\b\d+(?:[.,]\d+)?\s*mi\b|\$\s*\d+(?:[.,]\d+)?\s*M\b", clean_trn, re.IGNORECASE))
+    trn_has_t = bool(re.search(r"\btrilh(?:ão|ões)\b|\$\s*\d+(?:[.,]\d+)?\s*T\b", clean_trn, re.IGNORECASE))
+
+    if src_has_b and not src_has_m and trn_has_m and not trn_has_b:
+        warnings.append("Escala numérica invertida: original usa 'billion/B', mas a tradução usou 'milhão/milhões'")
+    elif src_has_m and not src_has_b and trn_has_b and not trn_has_m:
+        warnings.append("Escala numérica invertida: original usa 'million/M', mas a tradução usou 'bilhão/bilhões'")
+    elif src_has_t and not src_has_b and trn_has_b and not trn_has_t:
+        warnings.append("Escala numérica invertida: original usa 'trillion/T', mas a tradução usou 'bilhão/bilhões'")
+
+    # 4. Conversão indevida de dólar ($ / USD) para Real (R$)
+    if (
+        (re.search(r"\$\s*\d", clean_src) or re.search(r"\bUSD\b", clean_src))
+        and not re.search(r"\b(?:R\$|BRL|reais|real\s+brasileiro)\b", clean_src, re.IGNORECASE)
+        and re.search(r"\bR\$\s*\d", clean_trn)
+    ):
+        warnings.append("Moeda original ('$/USD') convertida indevidamente para 'R$'")
+
+    return warnings
 
 
 _EN_NEGATION_RE = re.compile(r"\b(?:not|never|cannot|can't|don't|doesn't|didn't|won't|shouldn't|mustn't|without|no|none|neither)\b", re.IGNORECASE)
+_EN_BENIGN_NEGATION_IDIOM_RE = re.compile(
+    r"\b(?:not\s+only|whether\s+or\s+not|or\s+not\b|no\s+matter|no\s+(?:more|less|fewer|later)\s+than)\b",
+    re.IGNORECASE,
+)
 _PT_NEGATION_RE = re.compile(
-    r"\b(?:não|nunca|jamais|sem|nenhum|nenhuma|nem|nada|ninguém|inexistente|ausente|ausentes|livre\s+de|impossível|incapaz|evitar|evite|impede|impedir|proibido|falta|faltar)\b",
+    r"\b(?:não|nunca|jamais|tampouco|sequer|sem|nenhum|nenhuma|nem|nada|ninguém|inexistente|ausente|ausentes|"
+    r"livre\s+de|impossível|incapaz|incapazes|evitar|evite|evita|evitam|evitando|impede|impedem|impedir|"
+    r"proibido|proibida|proibidos|proibidas|falta|faltar|deix(?:a|am|ou|aram|ar)\s+de|"
+    r"dispens(?:a|am|ando|ar)|isent[oa]s?|inválid[oa]s?|incorret[oa]s?|indisponíve(?:l|is)|inviáve(?:l|is)|"
+    r"desnecessári[oa]s?)\b",
+    re.IGNORECASE,
+)
+_NEG_SENT_ABBREV_RE = re.compile(
+    r"\b(?:e\.g|i\.e|vs|dr|mr|mrs|ms|prof|fig|no|inc|ltd|corp|u\.s|u\.k|etc|al|vol|ch|sec|st|jr|sr)\.",
     re.IGNORECASE,
 )
 
 
+def _split_sentences_preserving_words(text: str) -> List[str]:
+    masked = _NEG_SENT_ABBREV_RE.sub(lambda m: m.group(0)[:-1] + "\x00", text)
+    masked = re.sub(r"(\d)\.(\d)", lambda m: f"{m.group(1)}\x00{m.group(2)}", masked)
+    raw_parts = re.split(r"[.!?]+(?:\s+|$)", masked)
+    return [p.replace("\x00", ".").strip() for p in raw_parts if len(p.split()) >= 3]
+
+
+def _check_single_pair_negation(src_seg: str, trn_seg: str) -> Optional[str]:
+    scrubbed_src = _EN_BENIGN_NEGATION_IDIOM_RE.sub(" ", src_seg)
+    en_negs = _EN_NEGATION_RE.findall(scrubbed_src)
+    if not en_negs:
+        return None
+    if not _PT_NEGATION_RE.search(trn_seg):
+        return (
+            f"Possível perda de negação: original contém {sorted(set(w.lower() for w in en_negs))}, "
+            "mas a tradução não contém marcador de negação em PT-BR."
+        )
+    return None
+
+
 def check_negation_invariance(source_text: str, translated_text: str) -> List[str]:
     """
-    Para blocos curtos e críticos (<= 35 palavras, como regras de diagrama, avisos WARNING e células de tabela),
-    alerta se o original possui negação explícita ('not', 'never', 'without', 'cannot') e a tradução perdeu a negação.
+    Detecta perda de negação explícita ('not', 'never', 'without', 'cannot') tanto em blocos curtos (<= 35 palavras)
+    quanto **sentença por sentença** em parágrafos longos (> 35 palavras) quando o número de sentenças é preservado,
+    com fallback em nível de parágrafo caso todas as negações desapareçam.
     """
     if not source_text or not translated_text:
         return []
-    clean_src = re.sub(r"<[^>]+>", " ", source_text).strip()
-    clean_trn = re.sub(r"<[^>]+>", " ", translated_text).strip()
+    clean_src = re.sub(r"<[^>]+>", " ", _PROTECTED_INLINE_RE.sub(" ", source_text)).strip()
+    clean_trn = re.sub(r"<[^>]+>", " ", _PROTECTED_INLINE_RE.sub(" ", translated_text)).strip()
     src_words = clean_src.split()
-    if len(src_words) < 3 or len(src_words) > 35:
+    if len(src_words) < 3:
         return []
 
-    en_negs = _EN_NEGATION_RE.findall(clean_src)
-    if not en_negs:
-        return []
-    # Ignora casos como "not only ... but also" ("não apenas" ou "além de")
-    if re.search(r"\bnot\s+only\b", clean_src, re.IGNORECASE):
-        return []
+    if len(src_words) <= 35:
+        hit = _check_single_pair_negation(clean_src, clean_trn)
+        return [hit] if hit else []
 
-    if not _PT_NEGATION_RE.search(clean_trn):
-        return [
-            f"Possível perda de negação: original contém {sorted(set(w.lower() for w in en_negs))}, mas a tradução não contém marcador de negação em PT-BR."
-        ]
-    return []
+    src_sents = _split_sentences_preserving_words(clean_src)
+    trn_sents = _split_sentences_preserving_words(clean_trn)
+    if len(src_sents) >= 2 and len(src_sents) == len(trn_sents):
+        issues: List[str] = []
+        for s_en, s_pt in zip(src_sents, trn_sents):
+            hit = _check_single_pair_negation(s_en, s_pt)
+            if hit:
+                issues.append(hit)
+        return issues
+
+    # Fallback conservador quando sentenças foram fundidas/divididas: alerta só se o parágrafo inteiro perdeu toda negação
+    hit = _check_single_pair_negation(clean_src, clean_trn)
+    return [hit] if hit else []
 
 
 _INLINE_MATH_SYMBOLS = frozenset("∑∏∫√∞≈≠≤≥±∂∇∈∉∀∃αβγδεθλμρστφωΔΣΩ")

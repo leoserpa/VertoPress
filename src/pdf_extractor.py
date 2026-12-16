@@ -64,6 +64,7 @@ from .extractor_text_norm import (
     _is_neutral_body_color,
     _merge_adjacent_tags,
     _select_block_base_color,
+    auto_protect_inline_math_tokens,
     auto_protect_inline_technical_tokens,
     normalize_extracted_pdf_ligatures,
 )
@@ -1896,6 +1897,7 @@ __all__ = [
     "BULLET_START_RE",
     "extract_pdf_project",
     "normalize_extracted_pdf_ligatures",
+    "auto_protect_inline_math_tokens",
     "auto_protect_inline_technical_tokens",
     "sort_page_blocks_column_aware",
     "load_tm_cache",

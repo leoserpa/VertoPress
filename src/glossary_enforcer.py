@@ -1,4 +1,5 @@
 """Impositor de Glossário Técnico Editorial PT-BR e Sincronizador de Títulos Canônicos (TOC ↔ Corpo)."""
+import html
 import json
 import re
 from pathlib import Path
@@ -345,6 +346,115 @@ def enforce_glossary_on_block(
         fixed = fixed.replace(f"\x00GPROT{idx}\x00", orig)
 
     return (fixed, issues)
+
+
+def _pt_flexible_word_pattern(word: str) -> str:
+    w = word.strip().lower()
+    if not w:
+        return ""
+    if w in ("de", "do", "da", "dos", "das"):
+        return r"(?:de|do|da|dos|das)"
+    if len(w) <= 2:
+        return re.escape(w)
+    if w.endswith("ão") and len(w) >= 4:
+        return re.escape(w[:-2]) + r"(?:ão|ões|ãos)"
+    if w.endswith(("al", "ol", "ul")) and len(w) >= 4:
+        return re.escape(w[:-1]) + r"(?:l|is)"
+    if w.endswith("el") and len(w) >= 4:
+        return re.escape(w[:-2]) + r"(?:el|éis|eis)"
+    if w.endswith("il") and len(w) >= 4:
+        return re.escape(w[:-2]) + r"(?:il|is|eis)"
+    if (w.endswith("ês") or w.endswith("és")) and len(w) >= 4:
+        return re.escape(w[:-2]) + r"(?:[êé]s|eses)"
+    if w.endswith("m") and len(w) >= 4:
+        return re.escape(w[:-1]) + r"(?:m|ns)"
+    if w.endswith(("r", "z")) and len(w) >= 4:
+        return re.escape(w) + r"(?:es)?"
+    if w.endswith(("o", "a")) and len(w) >= 4:
+        return re.escape(w[:-1]) + r"[oa]s?"
+    return re.escape(w) + r"s?"
+
+
+def _pt_phrase_matches(clean_trn: str, phrase_pt: str) -> bool:
+    tokens = [t for t in phrase_pt.strip().split() if t]
+    if not tokens:
+        return False
+    pat_str = r"(?<![A-Za-zÀ-ÿ0-9_])" + r"\s+".join(_pt_flexible_word_pattern(t) for t in tokens) + r"(?![A-Za-zÀ-ÿ0-9_])"
+    return re.search(pat_str, clean_trn, re.IGNORECASE) is not None
+
+
+def check_active_glossary_compliance(
+    source_text: str,
+    translated_text: str,
+    glossary: Optional[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """
+    Audita a aderência ativa ao glossário do projeto dentro da prosa traduzida:
+    quando `source_text` menciona um termo curado em `glossary["terms"]` (ou `enforced_translations`),
+    verifica se `translated_text` contém a tradução canônica ou uma das variantes `allowed_pt_br`
+    (aceitando flexões de gênero e plural em PT-BR).
+    """
+    if not source_text or not translated_text or not glossary:
+        return []
+    if translated_text in ("[REMOVE_WATERMARK]", "[REDACT_ONLY]"):
+        return []
+
+    clean_trn = html.unescape(re.sub(r"<[^>]+>", " ", translated_text))
+    clean_trn = re.sub(r"\s+", " ", clean_trn).strip()
+    if not clean_trn:
+        return []
+
+    keep_en_low = {str(t).strip().lower() for t in (glossary.get("keep_in_english") or []) if str(t).strip()}
+    rules_to_check: List[Tuple[str, str, List[str]]] = []
+
+    for term_en, val in (glossary.get("terms") or {}).items():
+        t_en = str(term_en or "").strip()
+        if len(t_en) < 4:
+            continue
+        if isinstance(val, str) and val.strip():
+            allowed = [p.strip() for p in val.split("/") if p.strip()]
+            rules_to_check.append((t_en, allowed[0], allowed))
+        elif isinstance(val, dict) and val.get("canonical_pt_br"):
+            canon = str(val["canonical_pt_br"]).strip()
+            allowed = [str(x).strip() for x in (val.get("allowed_pt_br") or [canon]) if str(x).strip()]
+            if canon not in allowed:
+                allowed.insert(0, canon)
+            rules_to_check.append((t_en, canon, allowed))
+
+    for term_en, rule in (glossary.get("enforced_translations") or {}).items():
+        t_en = str(term_en or "").strip()
+        if len(t_en) < 4 or not isinstance(rule, dict):
+            continue
+        canon = str(rule.get("canonical_pt_br") or "").strip()
+        if not canon:
+            continue
+        allowed = [str(x).strip() for x in (rule.get("allowed_pt_br") or [canon]) if str(x).strip()]
+        if canon not in allowed:
+            allowed.insert(0, canon)
+        rules_to_check.append((t_en, canon, allowed))
+
+    seen_en: set = set()
+    violations: List[Dict[str, Any]] = []
+    for term_en, canon, allowed in rules_to_check:
+        key_low = term_en.lower()
+        if key_low in seen_en:
+            continue
+        seen_en.add(key_low)
+        if not _source_mentions_term(source_text, term_en):
+            continue
+        candidates = list(allowed)
+        if key_low in keep_en_low and term_en not in candidates:
+            candidates.append(term_en)
+        if any(_pt_phrase_matches(clean_trn, cand) for cand in candidates):
+            continue
+        violations.append({
+            "term_en": term_en,
+            "expected_pt_br": canon,
+            "allowed_pt_br": candidates[:5],
+            "message": f"Termo do glossário '{term_en}' presente no original, mas forma canônica '{canon}' ausente na tradução",
+        })
+
+    return violations
 
 
 def _resolve_chapter_context_for_pages(

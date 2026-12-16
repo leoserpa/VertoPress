@@ -13,7 +13,10 @@ import pytesseract
 from PIL import Image
 
 from .config import WORK_DIR
-from .verifier_linguistics import check_pt_br_editorial_format
+from .editorial_polisher import polish_editorial_pt_br
+from .glossary_enforcer import check_active_glossary_compliance, enforce_glossary_on_block
+from .lang_detector import _EN_SEGMENT_FUNCTION_WORDS, detect_residual_english_segments
+from .verifier_linguistics import check_numeric_invariance, check_pt_br_editorial_format
 
 _RAPIDOCR_SCAN_LOCK = threading.Lock()
 
@@ -137,6 +140,7 @@ def _check_manifest_region_issues(
     xref: int,
     pages: List[int],
     reg: Dict[str, Any],
+    glossary: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, List[Dict[str, Any]]]:
     issues: Dict[str, List[Dict[str, Any]]] = {
         "mixed_english": [],
@@ -208,13 +212,34 @@ def _check_manifest_region_issues(
             "source_text": src[:70],
             "translated_text": tr[:70],
         })
+    else:
+        # Detector estatístico agnóstico de domínio (`lingua`) para frases em inglês em diagramas de qualquer área
+        alpha_tokens_low = [w.lower() for w in re.findall(r"[A-Za-zÀ-ÿ]+", tr_no_placeholders)]
+        en_func_hits = sorted({w for w in alpha_tokens_low if w in _EN_SEGMENT_FUNCTION_WORDS})
+        if len(alpha_tokens_low) >= 4 and en_func_hits:
+            lingua_hit = detect_residual_english_segments(
+                tr_no_placeholders,
+                min_confidence=0.93,
+                min_words=4,
+                segment_min_confidence=0.94,
+            )
+            if lingua_hit is not None:
+                issues["mixed_english"].append({
+                    "xref": xref,
+                    "pages": pages,
+                    "region_id": rid,
+                    "words": en_func_hits[:6],
+                    "en_confidence": lingua_hit["en_confidence"],
+                    "source_text": src[:70],
+                    "translated_text": tr[:70],
+                })
 
-    # 4. Invariância numérica com normalização de separadores de milhar nos dois lados (`1,000` <-> `1000` / `1.000`)
+    # 4. Invariância numérica com normalização de separadores de milhar, sinais negativos, escalas e moedas
     src_nums = _extract_normalized_integers(src)
+    missing_nums: List[str] = []
     if src_nums:
         tr_nums = _extract_normalized_integers(tr)
         tr_nums_stripped = tr_nums | {t.lstrip("0") for t in tr_nums if t.lstrip("0")}
-        missing_nums = []
         for n in sorted(src_nums):
             n_strip = n.lstrip("0")
             if n in tr_nums or n_strip in tr_nums_stripped:
@@ -227,15 +252,19 @@ def _check_manifest_region_issues(
             ):
                 continue
             missing_nums.append(n)
-        if missing_nums:
-            issues["number_mismatches"].append({
-                "xref": xref,
-                "pages": pages,
-                "region_id": rid,
-                "missing_numbers": missing_nums,
-                "source_text": src[:70],
-                "translated_text": tr[:70],
-            })
+    sign_scale_warns = [
+        w for w in check_numeric_invariance(src_raw, tr_raw)
+        if w.startswith(("Sinal negativo", "Escala numérica invertida", "Moeda original"))
+    ]
+    if missing_nums or sign_scale_warns:
+        issues["number_mismatches"].append({
+            "xref": xref,
+            "pages": pages,
+            "region_id": rid,
+            "missing_numbers": missing_nums + sign_scale_warns,
+            "source_text": src[:70],
+            "translated_text": tr[:70],
+        })
 
     # 5. Marcadores '•' injetados artificialmente na tradução (ex.: legendas ou slopegraphs achatados em 1 linha)
     if "•" in tr and "•" not in src and "·" not in src:
@@ -248,8 +277,15 @@ def _check_manifest_region_issues(
             "translated_text": tr[:70],
         })
 
-    # 6. Padrão editorial PT-BR em gráficos (horários am/pm ou percentuais com ponto decimal EN)
-    ebr_w = check_pt_br_editorial_format(tr_raw)
+    # 6. Padrão editorial PT-BR, falsos cognatos e glossário do projeto em gráficos/diagramas
+    ebr_w = list(check_pt_br_editorial_format(tr_raw))
+    _, pol_notes = polish_editorial_pt_br(tr_raw, source_text=src_raw, apply_curly_quotes=False)
+    ebr_w.extend(n for n in pol_notes if n.startswith(("Falso cognato", "Calque")))
+    _, gl_forb_w = enforce_glossary_on_block(src_raw, tr_raw, glossary or {}, auto_fix=False)
+    ebr_w.extend(gl_forb_w)
+    if glossary:
+        gl_comp = check_active_glossary_compliance(src_raw, tr_raw, glossary)
+        ebr_w.extend(item["message"] for item in gl_comp)
     if ebr_w:
         issues.setdefault("editorial_br_warnings", []).append({
             "xref": xref,
@@ -659,7 +695,7 @@ def audit_project_images(
     if gl_path.exists():
         try:
             gl_data = json.loads(gl_path.read_text(encoding="utf-8"))
-        except Exception:
+        except (OSError, json.JSONDecodeError):
             gl_data = None
     spell_wl = extract_glossary_whitelist(gl_data)
 
@@ -691,7 +727,7 @@ def audit_project_images(
                 })
 
         for reg in regs:
-            res = _check_manifest_region_issues(xref, pages, reg)
+            res = _check_manifest_region_issues(xref, pages, reg, glossary=gl_data)
             mixed_english.extend(res["mixed_english"])
             duplicate_words.extend(res["duplicate_words"])
             number_mismatches.extend(res["number_mismatches"])

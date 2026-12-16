@@ -7,7 +7,11 @@ from PIL import Image
 import pymupdf
 
 from .config import OUTPUT_DIR, PDF_EXTRACT_TEXT_FLAGS, WORK_DIR
-from .glossary_enforcer import build_or_load_glossary, enforce_glossary_on_block
+from .glossary_enforcer import (
+    build_or_load_glossary,
+    check_active_glossary_compliance,
+    enforce_glossary_on_block,
+)
 from .verifier_linguistics import (
     auto_tighten_over_compressed_text,
     check_acronym_invariance,
@@ -306,6 +310,7 @@ def verify_single_batch(
     phantom_style_warnings: List[Dict[str, Any]] = []
     omission_warnings: List[Dict[str, Any]] = []
     acronym_warnings: List[Dict[str, Any]] = []
+    glossary_compliance_warnings: List[Dict[str, Any]] = []
     toc_corrupted_warnings: List[Dict[str, Any]] = []
     typography_fixes: List[Dict[str, Any]] = []
     over_budget_blocks: List[Dict[str, Any]] = []
@@ -511,6 +516,9 @@ def verify_single_batch(
             acr_w = check_acronym_invariance(src, cur)
             if acr_w:
                 acronym_warnings.append({"id": bid, "issues": acr_w})
+            gl_comp_w = check_active_glossary_compliance(src, cur, glossary)
+            if gl_comp_w:
+                glossary_compliance_warnings.append({"id": bid, "issues": gl_comp_w})
 
         num_w = check_numeric_invariance(src, cur)
         if num_w:
@@ -627,6 +635,20 @@ def verify_single_batch(
             "mqm_category": "Accuracy/Math",
             "detail": "; ".join(w.get("warnings", [])),
         })
+    for w in numeric_warnings:
+        mqm_refine_queue.append({
+            "block_id": w["id"],
+            "severity": "critical",
+            "mqm_category": "Accuracy/Mistranslation",
+            "detail": "; ".join(w.get("warnings", [])),
+        })
+    for w in negation_warnings:
+        mqm_refine_queue.append({
+            "block_id": w["id"],
+            "severity": "critical",
+            "mqm_category": "Accuracy/Mistranslation",
+            "detail": "; ".join(w.get("warnings", [])),
+        })
     for w in omission_warnings:
         for iss in w.get("issues", []):
             mqm_refine_queue.append({
@@ -659,6 +681,14 @@ def verify_single_batch(
                 "mqm_category": "Terminology/Acronym",
                 "detail": iss.get("message", ""),
             })
+    for w in glossary_compliance_warnings:
+        for iss in w.get("issues", []):
+            mqm_refine_queue.append({
+                "block_id": w["id"],
+                "severity": "major",
+                "mqm_category": "Terminology/Inconsistency",
+                "detail": iss.get("message", ""),
+            })
     _sev_order = {"critical": 0, "major": 1, "minor": 2}
     mqm_refine_queue.sort(key=lambda item: (_sev_order.get(item["severity"], 9), str(item.get("block_id") or "")))
 
@@ -676,6 +706,10 @@ def verify_single_batch(
             blocking_reasons.append(f"english_step_headings={len(english_step_heading_warnings)}")
         if math_invariance_warnings:
             blocking_reasons.append(f"math_invariance={len(math_invariance_warnings)}")
+        if numeric_warnings:
+            blocking_reasons.append(f"numeric_invariance={len(numeric_warnings)}")
+        if negation_warnings:
+            blocking_reasons.append(f"negation_invariance={len(negation_warnings)}")
         if high_phantom_bold:
             blocking_reasons.append(f"phantom_bold_high={len(high_phantom_bold)}")
         if high_omissions:
@@ -697,7 +731,9 @@ def verify_single_batch(
         "editorial_polish_count": len(editorial_polish_notes),
         "html_tag_fixes_count": len(html_tag_fixes),
         "numeric_warnings_count": len(numeric_warnings),
+        "numeric_warnings": numeric_warnings[:15],
         "negation_warnings_count": len(negation_warnings),
+        "negation_warnings": negation_warnings[:15],
         "math_invariance_warnings_count": len(math_invariance_warnings),
         "math_invariance_warnings": math_invariance_warnings[:15],
         "xref_warnings_count": len(xref_warnings),
@@ -720,6 +756,8 @@ def verify_single_batch(
         "omission_warnings": omission_warnings[:15],
         "acronym_warnings_count": len(acronym_warnings),
         "acronym_warnings": acronym_warnings[:15],
+        "glossary_compliance_warnings_count": len(glossary_compliance_warnings),
+        "glossary_compliance_warnings": glossary_compliance_warnings[:15],
         "semantic_qa_warnings_count": len(semantic_qa_warnings),
         "semantic_qa_warnings": semantic_qa_warnings[:15],
         "mqm_refine_queue_count": len(mqm_refine_queue),

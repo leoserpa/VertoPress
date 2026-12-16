@@ -862,6 +862,222 @@ class TestResidualFixer(unittest.TestCase):
             [],
         )
 
+    def test_numeric_sign_scale_currency_and_long_paragraph_negation_invariance(self):
+        """check_numeric_invariance e check_negation_invariance devem pegar perda de sinal '-', troca milhão/bilhão, conversão para R$ e perda de negação em parágrafos >35 palavras."""
+        from src.verifier_linguistics import check_negation_invariance, check_numeric_invariance
+
+        # Sinal negativo perdido vs preservado / intervalo legítimo 2021-2024
+        self.assertTrue(
+            any("Sinal negativo" in w for w in check_numeric_invariance("Max drawdown was -2.9%.", "O drawdown máximo foi de 2,9%."))
+        )
+        self.assertEqual(
+            check_numeric_invariance("Max drawdown was -2.9% in 2021-2024.", "O drawdown máximo foi de -2,9% em 2021–2024."),
+            [],
+        )
+        self.assertEqual(
+            check_numeric_invariance("Net return was -2.9%.", "O retorno líquido ficou 2,9% negativo."),
+            [],
+        )
+        # Hífen de marcador de lista ('- 3 key lessons') jamais deve ser confundido com número negativo '-3'
+        self.assertEqual(
+            check_numeric_invariance("- 3 key lessons emerge from this lab.", "• 3 lições principais emergem deste laboratório."),
+            [],
+        )
+
+        # Inversão de escala (billion -> milhão) e conversão indevida de moeda ($ -> R$)
+        self.assertTrue(
+            any("Escala numérica invertida" in w for w in check_numeric_invariance("Position size is $5 billion.", "O tamanho da posição é US$ 5 milhões."))
+        )
+        self.assertTrue(
+            any("Moeda original" in w for w in check_numeric_invariance("Limit is $50,000 per trade.", "O limite é de R$ 50.000 por operação."))
+        )
+        self.assertEqual(
+            check_numeric_invariance("Limit is $50,000 per trade.", "O limite é de US$ 50.000 por operação."),
+            [],
+        )
+
+        # Negação sentença-a-sentença em parágrafo longo (> 40 palavras)
+        long_en = (
+            "The execution engine validates portfolio constraints across every market regime during live trading sessions. "
+            "Analysts must never bypass the risk limit check without written compliance approval from the committee. "
+            "All audit events are persisted to durable storage for regulatory inspection at the end of each quarter."
+        )
+        long_pt_bad = (
+            "O motor de execução valida as restrições da carteira em todos os regimes de mercado durante o pregão ao vivo. "
+            "Os analistas devem contornar a verificação de limite de risco com aprovação escrita de conformidade do comitê. "
+            "Todos os eventos de auditoria são gravados em armazenamento durável para inspeção regulatória ao fim de cada trimestre."
+        )
+        long_pt_ok = (
+            "O motor de execução valida as restrições da carteira em todos os regimes de mercado durante o pregão ao vivo. "
+            "Os analistas jamais devem contornar a verificação de limite de risco sem aprovação escrita de conformidade do comitê. "
+            "Todos os eventos de auditoria são gravados em armazenamento durável para inspeção regulatória ao fim de cada trimestre."
+        )
+        self.assertTrue(check_negation_invariance(long_en, long_pt_bad))
+        self.assertEqual(check_negation_invariance(long_en, long_pt_ok), [])
+        # Código protegido <c>is not None</c> nunca dispara falso positivo
+        self.assertEqual(
+            check_negation_invariance(
+                'Check whether <c id="c1">result is not None</c> after execution.',
+                'Verifique se <c id="c1">result is not None</c> após a execução.',
+            ),
+            [],
+        )
+
+    def test_active_glossary_compliance_and_strict_numeric_negation_blocking(self):
+        """check_active_glossary_compliance aceita flexões PT-BR e sinaliza desvios; check-batch strict reprova erros numéricos e de negação."""
+        from unittest.mock import patch
+        from src.glossary_enforcer import check_active_glossary_compliance
+
+        glossary = {
+            "terms": {
+                "Sharpe ratio": "índice de Sharpe",
+                "look-ahead bias": "viés de antecipação",
+                "Large Language Model": "modelo de linguagem (LLM)",
+            },
+            "enforced_translations": {
+                "vector database": {
+                    "canonical_pt_br": "banco de dados vetorial",
+                    "allowed_pt_br": ["banco de dados vetorial", "banco vetorial"],
+                }
+            },
+        }
+        # Flexões plurais legítimas e termos com parênteses '(LLM)' em PT-BR devem passar sem falso positivo
+        self.assertEqual(
+            check_active_glossary_compliance(
+                "Compare Sharpe ratios, look-ahead biases, Large Language Models, and vector databases.",
+                "Compare os índices de Sharpe, os vieses de antecipação, o modelo de linguagem (LLM) e os bancos de dados vetoriais.",
+                glossary,
+            ),
+            [],
+        )
+        # Desvio terminológico na prosa deve ser sinalizado
+        viol = check_active_glossary_compliance(
+            "Eliminate look-ahead bias in the backtest.",
+            "Elimine o erro de olhar para o futuro no backtest.",
+            glossary,
+        )
+        self.assertEqual(len(viol), 1)
+        self.assertEqual(viol[0]["term_en"], "look-ahead bias")
+
+        # verify_single_batch strict=True deve bloquear erro numérico e perda de negação + incluir Glossary na fila MQM
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_work = Path(tmp)
+            book_id = "strict_num_neg_book"
+            bdir = tmp_work / book_id / "batches"
+            bdir.mkdir(parents=True)
+            (tmp_work / book_id / "glossary.json").write_text(json.dumps(glossary, ensure_ascii=False), encoding="utf-8")
+            (bdir / "batch_001.json").write_text(
+                json.dumps(
+                    {
+                        "batch_index": 1,
+                        "blocks": [
+                            {
+                                "id": "p001_b001",
+                                "page": 1,
+                                "type": "PROSE",
+                                "source_text": "Never execute trades without risk approval when return is -2.9% and look-ahead bias exists.",
+                                "translated_text": "Execute ordens com aprovação de risco quando o retorno for 2,9% e o erro futuro existir.",
+                            }
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            with patch("src.verifier.WORK_DIR", tmp_work):
+                rep = verify_single_batch(book_id, "batch_001.json", auto_fix=False, strict=True)
+                self.assertEqual(rep["status"], "FAILED")
+                reasons = " ".join(rep["blocking_reasons"])
+                self.assertIn("numeric_invariance", reasons)
+                self.assertIn("negation_invariance", reasons)
+                self.assertEqual(rep["glossary_compliance_warnings_count"], 1)
+                cats = {item["mqm_category"] for item in rep["mqm_refine_queue"]}
+                self.assertIn("Terminology/Inconsistency", cats)
+                self.assertIn("Accuracy/Mistranslation", cats)
+
+    def test_image_auditor_catches_domain_agnostic_english_sign_loss_and_glossary_drift(self):
+        """_check_manifest_region_issues deve detectar inglês via lingua fora da lista NLP, perda de sinal '-' e desvios de glossário/falsos cognatos."""
+        from src.image_auditor import _check_manifest_region_issues
+
+        # Frase inglesa sem nenhuma palavra da lista fixa antiga de NLP
+        r_en = _check_manifest_region_issues(
+            10,
+            [5],
+            {
+                "region_id": "r1",
+                "source_text": "What rebalancing action should I take?",
+                "translated_text": "What rebalancing action should I take?",
+            },
+        )
+        self.assertEqual(len(r_en["mixed_english"]), 1)
+
+        # Perda de sinal negativo e falso cognato em rótulo de gráfico
+        r_num = _check_manifest_region_issues(
+            11,
+            [6],
+            {
+                "region_id": "r2",
+                "source_text": "Large portfolio drawdown: -4.5%",
+                "translated_text": "Largo drawdown da carteira: 4,5%",
+            },
+            glossary={"terms": {"portfolio drawdown": "queda máxima da carteira"}},
+        )
+        self.assertEqual(len(r_num["number_mismatches"]), 1)
+        ebr_flat = " ".join(w for item in r_num.get("editorial_br_warnings", []) for w in item.get("warnings", []))
+        self.assertIn("Falso cognato", ebr_flat)
+        self.assertIn("portfolio drawdown", ebr_flat)
+
+    def test_preventive_inline_math_token_protection_in_extraction(self):
+        """auto_protect_inline_math_tokens deve envolver Var(X), Cov(R_i, R_j), E[R_t], P(A|B) e O(n log n) em <m id='mN'> antes da proteção <c>."""
+        from src.extractor_text_norm import auto_protect_inline_math_tokens, auto_protect_inline_technical_tokens
+
+        raw = "Compute Var(X), Cov(R_i, R_j), E[R_t], P(A|B), and O(n log n) via get_metrics() for chunk(s)."
+        step1, prot = auto_protect_inline_math_tokens(raw, {})
+        step2, prot = auto_protect_inline_technical_tokens(step1, prot)
+
+        m_vals = {v for k, v in prot.items() if k.startswith("m")}
+        c_vals = {v for k, v in prot.items() if k.startswith("c")}
+        self.assertIn("Var(X)", m_vals)
+        self.assertIn("Cov(R_i, R_j)", m_vals)
+        self.assertIn("E[R_t]", m_vals)
+        self.assertIn("P(A|B)", m_vals)
+        self.assertIn("O(n log n)", m_vals)
+        self.assertIn("get_metrics()", c_vals)
+        self.assertNotIn("Var(X)", c_vals)
+        self.assertNotIn("R_t", c_vals)
+        self.assertIn("chunk(s)", step2)
+
+    def test_expanded_context_guarded_false_cognates_without_false_positives(self):
+        """polish_editorial_pt_br deve corrigir os 9 novos falsos cognatos quando presentes no inglês e jamais alterar amigos verdadeiros."""
+        from src.editorial_polisher import polish_editorial_pt_br
+
+        cases_fix = [
+            ("Assuming normal market liquidity, proceed.", "Assumindo liquidez normal de mercado, prossiga.", "Supondo"),
+            ("Train on a large dataset.", "Treine em um largo conjunto de dados.", "grande"),
+            ("Choose a sensible default.", "Escolha um padrão sensível.", "razoável"),
+            ("Custom silicon accelerates inference.", "O silicone dedicado acelera a inferência.", "silício"),
+            ("Enterprise data fabric architecture.", "Arquitetura corporativa de fábrica de dados.", "malha de dados"),
+            ("Let us pretend the server failed.", "Vamos pretender que o servidor falhou.", "fingir"),
+            ("Did you notice the latency spike?", "Você chegou a noticiar o pico de latência?", "notar"),
+            ("Debt and equity on the balance sheet.", "Dívida e equidade no balanço patrimonial.", "patrimônio líquido"),
+            ("US equities outperformed bonds.", "As equidades dos EUA superaram os títulos.", "ações"),
+            ("Marketable securities regulated by the SEC.", "Seguranças negociáveis reguladas pela SEC.", "Valores mobiliários"),
+        ]
+        for src_en, bad_pt, expected_sub in cases_fix:
+            fixed, _ = polish_editorial_pt_br(bad_pt, source_text=src_en, apply_curly_quotes=False)
+            self.assertIn(expected_sub, fixed, f"Falhou para: {src_en} -> {fixed}")
+
+        # Amigos verdadeiros no source_text NÃO devem ser alterados
+        true_friends = [
+            ("A wide corridor of prices.", "Um largo corredor de preços.", "largo"),
+            ("Highly sensitive credentials.", "Credenciais altamente sensíveis.", "sensíveis"),
+            ("Gender equity and social inclusion.", "Equidade de gênero e inclusão social.", "Equidade"),
+            ("We intend to release tomorrow.", "Vamos pretender lançar amanhã.", "pretender"),
+        ]
+        for src_en, ok_pt, keep_word in true_friends:
+            fixed, _ = polish_editorial_pt_br(ok_pt, source_text=src_en, apply_curly_quotes=False)
+            self.assertIn(keep_word, fixed)
+
 
 if __name__ == "__main__":
     unittest.main()
