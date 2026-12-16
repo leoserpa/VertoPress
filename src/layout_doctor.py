@@ -97,6 +97,8 @@ def diagnose_and_heal_project_layout(
     preflight_merged_splits: List[Dict[str, Any]] = []
     cross_page_stitch_fixes: List[Dict[str, Any]] = []
     glued_words_fixes: List[Dict[str, Any]] = []
+    phantom_bold_fixes: List[Dict[str, Any]] = []
+    image_center_align_fixes: List[Dict[str, Any]] = []
     hybrid_screenshot_callouts: List[Dict[str, Any]] = []
     affected_pages: Set[int] = set()
 
@@ -232,6 +234,42 @@ def diagnose_and_heal_project_layout(
                             trn = spaced_trn
                             modified = True
                             affected_pages.add(pno)
+
+                # 0c. Autocura de negrito fantasma severo (`<b>...</b>`) quando o original tinha zero negrito (HTML ou Markdown)
+                if trn and ("<b" in trn.lower() or "<strong" in trn.lower()) and not bool(b.get("bold", False)):
+                    from .verifier_linguistics import check_style_fidelity
+
+                    st_findings = check_style_fidelity(
+                        src,
+                        trn,
+                        block_bold=False,
+                        block_italic=bool(b.get("italic", False)),
+                    )
+                    pb_high = next(
+                        (f for f in st_findings if f.get("kind") == "phantom_bold_added" and f.get("severity") == "high"),
+                        None,
+                    )
+                    if pb_high is not None:
+                        _b_parts = re.split(
+                            r"(<(?:c|m|code)\b[^>]*>.*?</(?:c|m|code)>)",
+                            trn,
+                            flags=re.IGNORECASE | re.DOTALL,
+                        )
+                        for _pi in range(0, len(_b_parts), 2):
+                            _b_parts[_pi] = re.sub(r"</?(?:b|strong)\b[^>]*>", "", _b_parts[_pi], flags=re.IGNORECASE)
+                        cleaned_bold_trn = "".join(_b_parts)
+                        if cleaned_bold_trn != trn:
+                            phantom_bold_fixes.append({
+                                "id": bid,
+                                "page": pno,
+                                "bold_words": pb_high.get("bold_words", 0),
+                                "bold_ratio": pb_high.get("bold_ratio", 0.0),
+                            })
+                            if auto_fix:
+                                b["translated_text"] = cleaned_bold_trn
+                                trn = cleaned_bold_trn
+                                modified = True
+                                affected_pages.add(pno)
 
                 bbox = b.get("bbox", [0.0, 0.0, 0.0, 0.0])
                 x0, y0, x1, y1 = float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
@@ -506,11 +544,27 @@ def diagnose_and_heal_project_layout(
     im_manifest_path = images_dir / "images_manifest.json"
     if im_manifest_path.exists():
         try:
+            from .image_auditor import is_suspicious_center_align
+
             im_data = json.loads(im_manifest_path.read_text(encoding="utf-8"))
+            im_modified = False
             for img_entry in im_data.get("images", []):
                 if not img_entry.get("has_translatable_text"):
                     continue
                 img_pages = [int(p) for p in (img_entry.get("pages") or [])]
+                img_w = int(img_entry.get("width", 0) or 0)
+                for reg in img_entry.get("regions", []):
+                    if not reg.get("container_box") and is_suspicious_center_align(reg, img_w):
+                        image_center_align_fixes.append({
+                            "xref": img_entry.get("xref"),
+                            "region_id": reg.get("region_id"),
+                            "pages": img_pages[:5],
+                        })
+                        if auto_fix:
+                            reg["align"] = "left"
+                            im_modified = True
+                            if len(img_pages) <= 5:
+                                affected_pages.update(img_pages)
                 t_file = img_entry.get("translated_file")
                 missing_rendered = not t_file or not (images_dir / str(t_file)).exists()
                 pending_regs = [
@@ -526,6 +580,8 @@ def diagnose_and_heal_project_layout(
                         "pending_regions": len(pending_regs),
                         "missing_rendered_file": missing_rendered,
                     })
+            if auto_fix and im_modified:
+                im_manifest_path.write_text(json.dumps(im_data, ensure_ascii=False, indent=2), encoding="utf-8")
             # Capas fatiadas em múltiplos tiles (ex: Manning 2x3) podem não ser lidas pelo OCR por tile:
             # se a página 1 tem >=2 imagens, nenhum tile traduzido e nenhum título >=18pt em texto, sinaliza capa pendente.
             p1_imgs = [im for im in im_data.get("images", []) if 1 in [int(p) for p in (im.get("pages") or [])]]
@@ -552,6 +608,8 @@ def diagnose_and_heal_project_layout(
         + len(preflight_merged_splits)
         + len(cross_page_stitch_fixes)
         + len(glued_words_fixes)
+        + len(phantom_bold_fixes)
+        + len(image_center_align_fixes)
         + len(hybrid_screenshot_callouts)
         + (1 if untranslated_cover else 0)
         + len(untranslated_img_regs)
@@ -577,6 +635,8 @@ def diagnose_and_heal_project_layout(
         "preflight_merged_splits": preflight_merged_splits,
         "cross_page_stitch_fixes": cross_page_stitch_fixes,
         "glued_words_fixes": glued_words_fixes,
+        "phantom_bold_fixes": phantom_bold_fixes,
+        "image_center_align_fixes": image_center_align_fixes,
         "hybrid_screenshot_callouts_over_budget": hybrid_screenshot_callouts,
         "vector_outline_frontmatter_pages": vector_outline_frontmatter_pages,
         "stratified_qa_categories": {

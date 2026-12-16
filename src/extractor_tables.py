@@ -174,7 +174,7 @@ def _line_metrics(line: Dict[str, Any]) -> Dict[str, Any]:
     prop_spans = [
         s for s in spans
         if detect_font_category(s.get("font", ""), s.get("flags", 0)) != "mono"
-        and not (s.get("text", "").strip() in ("■", "▪", "•", "◆", "¡", "\uf0a1", "\uf0b7") and float(s.get("size", 10.0)) <= 7.0)
+        and any(ch.isalnum() for ch in (s.get("text") or ""))
     ]
     dom = max(prop_spans or spans, key=lambda s: len(s.get("text", "").strip()))
     cat = detect_font_category(dom.get("font", ""), dom.get("flags", 0))

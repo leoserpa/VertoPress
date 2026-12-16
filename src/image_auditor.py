@@ -553,7 +553,8 @@ def check_rendered_image_visual_integrity(
         fg_bgr = _hex_to_bgr_arr(str(reg.get("fg_color") or ""))
         if bg_bgr is not None and fg_bgr is not None and float(np.linalg.norm(fg_bgr - bg_bgr)) >= 60.0:
             rx1, ry1, rx2, ry2 = [int(v) for v in reg["bbox"]]
-            replaced_regions.append((rx1, ry1, rx2, ry2, bg_bgr, fg_bgr))
+            rlines = max(1, int(reg.get("line_count", 1) or 1))
+            replaced_regions.append((rx1, ry1, rx2, ry2, bg_bgr, fg_bgr, rlines))
 
     if int(widget_mask.sum()) >= 240:
         ring_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
@@ -579,7 +580,7 @@ def check_rendered_image_visual_integrity(
                 mean_bgr = orig_bgr[cm].mean(axis=0).astype(np.float32)
                 cand_regs = [
                     fg_bgr
-                    for rx1, ry1, rx2, ry2, bg_bgr, fg_bgr in replaced_regions
+                    for rx1, ry1, rx2, ry2, bg_bgr, fg_bgr, _rl in replaced_regions
                     if cx >= rx1 - 2 and cy >= ry1 - 2 and (cx + cw) <= rx2 + 2 and (cy + ch) <= ry2 + 2
                     and float(np.linalg.norm(mean_bgr - bg_bgr)) <= 38.0
                 ]
@@ -608,12 +609,13 @@ def check_rendered_image_visual_integrity(
     if replaced_regions:
         orig_gray = cv2.cvtColor(orig_bgr, cv2.COLOR_BGR2GRAY)
         rend_gray = cv2.cvtColor(rend_bgr, cv2.COLOR_BGR2GRAY)
-        for rx1, ry1, rx2, ry2, bg_bgr, _ in replaced_regions:
+        for rx1, ry1, rx2, ry2, bg_bgr, _, rlines in replaced_regions:
             rw, rh = rx2 - rx1, ry2 - ry1
             if rh < 55 or rw < 120 or rh > orig_gray.shape[0] * 0.45:
                 continue
             if float(np.mean(bg_bgr)) < 180.0:
                 continue
+            est_lh = max(12.0, float(rh) / float(max(1, rlines)))
             crop_o = orig_gray[max(0, ry1) : min(orig_gray.shape[0], ry2), max(0, rx1) : min(orig_gray.shape[1], rx2)]
             crop_r = rend_gray[max(0, ry1) : min(rend_gray.shape[0], ry2), max(0, rx1) : min(rend_gray.shape[1], rx2)]
             if crop_o.size == 0 or crop_o.shape != crop_r.shape:
@@ -624,7 +626,7 @@ def check_rendered_image_visual_integrity(
             n_ic, ic_lbls, ic_stats, _ = cv2.connectedComponentsWithStats(ink_o, connectivity=8)
             for ci in range(1, n_ic):
                 ix, iy, iw, ih, iarea = [int(v) for v in ic_stats[ci]]
-                if iw < 16 or ih < 16 or iarea < 70 or iarea > crop_o.size * 0.45:
+                if iw < 28 or ih < 28 or iarea < 320 or max(iw, ih) < est_lh * 1.30 or iarea > crop_o.size * 0.45:
                     continue
                 imask = (ic_lbls == ci)
                 # Verifica sobrevivência na vizinhança de 2px
@@ -831,7 +833,19 @@ def audit_project_images(
                     _collect_scan_item(item)
         rendered_english.sort(key=lambda d: -d["english_word_count"])
 
-    hard_errors_count = len(mixed_english) + len(duplicate_words) + len(number_mismatches) + len(span_markup) + len(ocr_errors)
+    severe_widget_losses = sum(
+        1
+        for item in ui_widget_loss
+        if any(w.get("kind") == "colored_widget_loss" for w in item.get("widgets", []))
+    )
+    hard_errors_count = (
+        len(mixed_english)
+        + len(duplicate_words)
+        + len(number_mismatches)
+        + len(span_markup)
+        + len(ocr_errors)
+        + severe_widget_losses
+    )
     warnings_count = (
         len(suspicious_skips)
         + len(injected_bullets)

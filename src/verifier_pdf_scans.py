@@ -828,16 +828,25 @@ _RESIDUAL_PT_FUNC_WORD_RE = re.compile(
     r"\b(?:e|ou|em|de|do|da|dos|das|no|na|nos|nas|ao|aos|para|por|com|sem|que|como|um|uma|seu|sua)\b",
     re.IGNORECASE,
 )
-_RESIDUAL_FSTRING_URL_RE = re.compile(r"\{[A-Za-z_][A-Za-z0-9_.\-]{0,40}\}|https?://[^\s\"'<>)\]]+")
+_RESIDUAL_FSTRING_URL_RE = re.compile(
+    r"\{(?![^{}\n]*['\"][A-Za-z0-9_\-]+['\"]\s*:)[^{}\n]{0,45}[A-Za-z_][A-Za-z0-9_]*[^{}\n]{0,55}\}|https?://[^\s\"'<>)\]]+"
+)
 _RESIDUAL_CODE_LINE_RE = re.compile(
     r'^\s*(?:def|class|import|from\s+\S+\s+import|return|SELECT|INSERT|UPDATE)\b|[;]|\\"'
+)
+_RESIDUAL_PURE_TQ_DELIM_RE = re.compile(
+    r'^\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*\s*=\s*(?:[A-Za-z_][A-Za-z0-9_.]*\s*\+\s*)?)|(?:\+\s*))?[frbuFRBU]{0,2}(?:"""|\'\'\')\s*,?\s*\)?\s*$'
+)
+_RESIDUAL_TELEMETRY_RE = re.compile(
+    r"^\s*\[\s*\]\s+(?:agent|tool|llm|span|step)\b|^\s*(?:ticker|symbol)\s+verdict\b.*\b(?:tools|errs|cost\$?|ms)\b",
+    re.IGNORECASE,
 )
 _RESIDUAL_SHELL_CMD_RE = re.compile(
     r"^\s*(?:\$\s*)?(?:pip3?|uv|poetry|conda|python3?|node|npm|npx|yarn|pnpm|git|docker|kubectl|curl|wget|brew|apt(?:-get)?|chmod|mkdir|cd|ls|export|uvicorn|streamlit|pytest)\s+",
     re.IGNORECASE,
 )
 _RESIDUAL_CODE_LITERAL_RE = re.compile(
-    r"""Literal\[|['"]\s*,\s*['"]|"[A-Za-z0-9_ ]+"\s*:\s*(?:\d|true\b|false\b|null\b|[A-Za-z_][A-Za-z0-9_]*\[)"""
+    r"""Literal\[|['"]\s*,\s*['"]|"[A-Za-z0-9_ ]+"\s*:\s*(?:\d|true\b|false\b|null\b|[A-Za-z_][A-Za-z0-9_]*\[|"[A-Z0-9_]+(?:\s*\|\s*[A-Z0-9_]+)+"|\[(?:string|number|integer|boolean|object|float|int)(?:\s*,\s*(?:string|number|integer|boolean|object|float|int))*\])"""
 )
 
 
@@ -905,6 +914,8 @@ def scan_compiled_pdf_for_residual_english(
                     spans = ln.get("spans", [])
                     txt = "".join(s.get("text", "") for s in spans).strip()
                     if not txt or _RESIDUAL_CODE_LINE_RE.search(txt) or _RESIDUAL_SHELL_CMD_RE.match(txt):
+                        continue
+                    if _RESIDUAL_PURE_TQ_DELIM_RE.match(txt) or _RESIDUAL_TELEMETRY_RE.search(txt):
                         continue
                     probe_txt = _RESIDUAL_FSTRING_URL_RE.sub(" ", txt)
                     # Ignora atribuições Python puras sem prosa em string tripla (ex.: `model = "gpt-4o-mini"`)

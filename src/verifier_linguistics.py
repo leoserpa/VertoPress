@@ -853,6 +853,7 @@ def sanitize_pt_br_typography(text: str, auto_fix: bool = True) -> Tuple[str, Li
 
 
 _BOLD_SPAN_RE = re.compile(r"<(?:b|strong)\b[^>]*>(.*?)</(?:b|strong)>", re.IGNORECASE | re.DOTALL)
+_MD_BOLD_SPAN_RE = re.compile(r"\*\*([^*\n]{2,140})\*\*")
 _ITALIC_SPAN_RE = re.compile(r"<(?:i|em)\b[^>]*>(.*?)</(?:i|em)>", re.IGNORECASE | re.DOTALL)
 _PROTECTED_INLINE_RE = re.compile(r"<(?:c|m|code)\b[^>]*>.*?</(?:c|m|code)>", re.IGNORECASE | re.DOTALL)
 
@@ -892,6 +893,10 @@ def check_style_fidelity(
     trn_total_chars = max(1, sum(1 for ch in plain_trn if ch.isalnum()))
 
     src_b_chars, src_b_words = _measure_styled_spans(source_text, _BOLD_SPAN_RE)
+    if src_b_chars == 0 and "**" in source_text:
+        md_b_chars, md_b_words = _measure_styled_spans(source_text, _MD_BOLD_SPAN_RE)
+        src_b_chars += md_b_chars
+        src_b_words += md_b_words
     trn_b_chars, trn_b_words = _measure_styled_spans(translated_text, _BOLD_SPAN_RE)
     src_i_chars, _src_i_words = _measure_styled_spans(source_text, _ITALIC_SPAN_RE)
     trn_i_chars, trn_i_words = _measure_styled_spans(translated_text, _ITALIC_SPAN_RE)

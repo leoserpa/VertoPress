@@ -258,6 +258,13 @@ def _compute_region_font_fit(
     bg_std = float(region.get("bg_std", 0.0))
 
     container_box = region.get("container_box") if (rotation == 0 and not region.get("ignore_structural_mask")) else None
+    # Rótulos horizontais >= 5 palavras ancorados à margem esquerda (< 15%) sem caixa fechada (`container_box`)
+    # e com grande sobra assimétrica à direita são notas/legendas alinhadas à esquerda, não títulos centralizados.
+    if explicit_align == "center" and not container_box and rotation == 0 and w_img > 0:
+        left_m = float(x1) / float(w_img)
+        right_m = float(w_img - x2) / float(w_img)
+        if left_m < 0.15 and (right_m - left_m) > 0.10 and len(_strip_span_tags(text).split()) >= 5:
+            explicit_align = "left"
 
     if rotation == 90:
         # Para texto vertical (lido de baixo para cima), a largura disponível para o texto é a altura da bbox!

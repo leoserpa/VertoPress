@@ -394,6 +394,47 @@ def compute_smart_target_rect(
         else:
             target_y1 = min(target_y1, max(target_y0 + font_size * 1.15, bottom_limit))
 
+    # 1c. Respiro vertical automático antes da borda superior de caixas escuras/coloridas/código logo abaixo:
+    # `extract_page_vector_obstacles` emite paredes verticais gêmeas (width <= 2pt, mesmo y0..y1) para caixas retangulares.
+    if vector_obstacles and b_type != "DIAGRAM_LABEL":
+        cand_walls = [
+            obs for obs in vector_obstacles
+            if obs.width <= 2.5 and obs.height >= 16.0 and (y1 - 1.0) <= obs.y0 <= (y1 + 9.0)
+        ]
+        box_tops: List[float] = []
+        for wi in range(len(cand_walls)):
+            wl = cand_walls[wi]
+            for wj in range(wi + 1, len(cand_walls)):
+                wr = cand_walls[wj]
+                if abs(wl.y0 - wr.y0) <= 1.0 and abs(wl.y1 - wr.y1) <= 1.0:
+                    bx0, bx1 = min(wl.x0, wr.x0), max(wl.x1, wr.x1)
+                    if (bx1 - bx0) >= 120.0 and (min(x1, bx1) - max(x0, bx0)) >= 16.0:
+                        box_tops.append(min(wl.y0, wr.y0))
+        if box_tops:
+            box_top_y = min(box_tops)
+            is_heading_like = b_type == "HEADING" or (bool(block.get("bold")) and font_size >= 11.0)
+            desired_gap = 3.5 if is_heading_like else 2.0
+            box_limit = box_top_y - desired_gap
+            if target_y1 > box_limit:
+                if is_heading_like:
+                    nearest_above_y1 = max(
+                        (
+                            o[3]
+                            for o in all_page_bboxes
+                            if o != block["bbox"]
+                            and o[3] <= y0 + 1.0
+                            and (min(x1, o[2]) - max(x0, o[0])) > 4.0
+                        ),
+                        default=page_rect.y0 + 4.0,
+                    )
+                    avail_lift = max(0.0, target_y0 - (nearest_above_y1 + 6.0))
+                    needed_h = max(orig_h + 1.5, font_size * 1.30)
+                    deficit = max(0.0, needed_h - (box_limit - target_y0))
+                    lift = min(3.5, avail_lift, deficit)
+                    if lift > 0.0:
+                        target_y0 -= lift
+                target_y1 = min(target_y1, max(target_y0 + font_size * 1.15, box_limit))
+
     # 2. Alinhamento horizontal estrito respeitando a margem esquerda original (x0),
     # o corredor mínimo entre colunas (gutter = 18pt) e a margem direita real do conteúdo da página:
     target_x0 = x0

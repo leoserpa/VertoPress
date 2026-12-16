@@ -509,6 +509,33 @@ def _render_single_image_entry(
                     cap = min_sz + 1
                     harmonized_max[p] = cap if prev_cap is None else min(prev_cap, cap)
 
+    # Harmoniza peso (`bold` vs regular) entre títulos pares de eixo Y (rotacionado 90° à esquerda)
+    # e eixo X (horizontal na base do gráfico), eliminando falsos positivos de espessura de traço em um único eixo.
+    y_axis_peers: List[Tuple[int, float]] = []
+    x_axis_peers: List[Tuple[int, float]] = []
+    for idx_r, reg in enumerate(regions):
+        rx1, ry1, rx2, ry2 = reg["bbox"]
+        rot = int(reg.get("rotation", 0) or 0)
+        rlines = max(1, int(reg.get("line_count", 1) or 1))
+        if rot == 0 and rlines == 1 and (rx2 - rx1) <= 65 and (ry2 - ry1) > max(1, (rx2 - rx1)) * 1.45:
+            rot = 90
+        if rot == 90 and rx1 <= trans_pil.width * 0.22 and (ry2 - ry1) >= 40:
+            y_axis_peers.append((idx_r, max(1.0, float(rx2 - rx1) / rlines)))
+        elif rot == 0 and ry1 >= trans_pil.height * 0.76 and rlines <= 2 and (rx2 - rx1) >= 40:
+            x_axis_peers.append((idx_r, max(1.0, float(ry2 - ry1) / rlines)))
+    if y_axis_peers and x_axis_peers:
+        matched_axis_idxs: set[int] = set()
+        for yi, y_th in y_axis_peers:
+            for xi, x_th in x_axis_peers:
+                if min(y_th, x_th) / max(y_th, x_th) >= 0.65:
+                    matched_axis_idxs.add(yi)
+                    matched_axis_idxs.add(xi)
+        if len(matched_axis_idxs) >= 2:
+            axis_bold_votes = sum(1 for p in matched_axis_idxs if regions[p].get("bold"))
+            axis_bold = axis_bold_votes > (len(matched_axis_idxs) / 2.0)
+            for p in matched_axis_idxs:
+                regions[p]["bold"] = axis_bold
+
     drawn_boxes: List[Tuple[str, List[int], List[int], Tuple[int, int, int], float]] = []
     for idx_r, reg in enumerate(regions):
         dbox = _fit_and_draw_region_text(
