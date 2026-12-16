@@ -1078,6 +1078,81 @@ class TestResidualFixer(unittest.TestCase):
             fixed, _ = polish_editorial_pt_br(ok_pt, source_text=src_en, apply_curly_quotes=False)
             self.assertIn(keep_word, fixed)
 
+    def test_ocr_precision_review_fixes(self):
+        """Valida correções do Open Code Review: -2.5M sem backtracking, -$250K detectado, CODE_COMMENT sem falso bloqueio, simetria <c> no glossário e 'em larga escala'."""
+        from unittest.mock import patch
+        from src.editorial_polisher import polish_editorial_pt_br
+        from src.glossary_enforcer import check_active_glossary_compliance
+        from src.verifier_linguistics import check_numeric_invariance
+
+        # 1) -2.5M traduzido como -2,5 milhões não pode sofrer backtracking para '-2'
+        self.assertEqual(
+            check_numeric_invariance("Loss was -2.5M in Q4.", "A perda foi de -2,5 milhões no 4º tri."),
+            [],
+        )
+        # -$250K com perda real do sinal negativo deve ser detectado
+        self.assertTrue(
+            any("Sinal negativo" in w for w in check_numeric_invariance("Drawdown of -$250K.", "Drawdown de US$ 250 mil."))
+        )
+
+        # 2) 'em larga escala' é colocação idiomática PT-BR e não deve virar falso cognato
+        fixed_ls, notes_ls = polish_editorial_pt_br(
+            "Treinamento em larga escala.",
+            source_text="Large-scale training.",
+            apply_curly_quotes=False,
+        )
+        self.assertEqual(fixed_ls, "Treinamento em larga escala.")
+        self.assertFalse(any("Falso cognato" in n for n in notes_ls))
+
+        # 3) <c id="c1">api.endpoint</c> não pode mascarar omissão de 'endpoint' na prosa, mas <code>endpoint</code> continua aceito
+        gl = {"terms": {"endpoint": "endpoint"}, "keep_in_english": ["endpoint"]}
+        self.assertEqual(
+            len(
+                check_active_glossary_compliance(
+                    'Configure the endpoint via <c id="c1">api.endpoint</c>.',
+                    'Configure via <c id="c1">api.endpoint</c>.',
+                    gl,
+                )
+            ),
+            1,
+        )
+        self.assertEqual(
+            check_active_glossary_compliance(
+                'Configure the endpoint via <c id="c1">api.endpoint</c>.',
+                'Configure o <code>endpoint</code> via <c id="c1">api.endpoint</c>.',
+                gl,
+            ),
+            [],
+        )
+
+        # 4) CODE_COMMENT idiomático sem 'não' literal não deve bloquear o lote
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_work = Path(tmp)
+            book_id = "cc_no_block_book"
+            bdir = tmp_work / book_id / "batches"
+            bdir.mkdir(parents=True)
+            (bdir / "batch_001.json").write_text(
+                json.dumps(
+                    {
+                        "batch_index": 1,
+                        "blocks": [
+                            {
+                                "id": "p001_b001",
+                                "page": 1,
+                                "type": "CODE_COMMENT",
+                                "source_text": "# no extra params",
+                                "translated_text": "# argumentos padrão apenas",
+                            }
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            with patch("src.verifier.WORK_DIR", tmp_work):
+                rep = verify_single_batch(book_id, "batch_001.json", auto_fix=False, strict=True)
+                self.assertEqual(rep["status"], "PASSED")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -168,10 +168,10 @@ def _normalize_numeric_token(tok: str) -> str:
 
 
 _SIGNED_NEG_NUM_RE = re.compile(
-    r"(?:^|(?<=[\s(\[=:<>]))[-−](?:(?:US\$|\$|€|£)\s*)?(\d+(?:[.,]\d+)?)(?=%|\b)"
+    r"(?:^|(?<=[\s(\[=:<>]))[-−](?:(?:US\$|\$|€|£)\s*)?(\d+(?:[.,]\d+)?)(?![0-9]|[.,][0-9])"
 )
 _TRN_SIGNED_NEG_NUM_RE = re.compile(
-    r"(?:^|(?<=[\s(\[=:<>]))[-−–](?:(?:US\$|R\$|\$|€|£)\s*)?(\d+(?:[.,]\d+)?)(?=%|\b)"
+    r"(?:^|(?<=[\s(\[=:<>]))[-−–](?:(?:US\$|R\$|\$|€|£)\s*)?(\d+(?:[.,]\d+)?)(?![0-9]|[.,][0-9])"
 )
 _VERBAL_NEG_NUM_CONTEXT_RE = re.compile(r"\b(?:menos|negativ[oa]s?)\b", re.IGNORECASE)
 
@@ -213,20 +213,20 @@ def check_numeric_invariance(source_text: str, translated_text: str) -> List[str
         if missing:
             warnings.append(f"Números do original ausentes na tradução: {missing}")
 
-        # 2. Preservação de sinal negativo explícito (ex.: '-2.9%' -> '2,9%' sem sinal negativo)
-        src_neg_mags = _SIGNED_NEG_NUM_RE.findall(clean_src)
-        if src_neg_mags:
-            trn_neg_norms = {_normalize_numeric_token(x) for x in _TRN_SIGNED_NEG_NUM_RE.findall(clean_trn)}
-            has_verbal_neg = bool(_VERBAL_NEG_NUM_CONTEXT_RE.search(clean_trn))
-            lost_signs: List[str] = []
-            for raw_mag in src_neg_mags:
-                norm_mag = _normalize_numeric_token(raw_mag)
-                if not norm_mag or norm_mag in ("0", "0.0", "0.00"):
-                    continue
-                if norm_mag not in trn_neg_norms and not has_verbal_neg:
-                    lost_signs.append(f"-{raw_mag}")
-            if lost_signs:
-                warnings.append(f"Sinal negativo do original perdido na tradução: {lost_signs}")
+    # 2. Preservação de sinal negativo explícito (ex.: '-2.9%' -> '2,9%', '-$250K' -> 'US$ 250 mil' sem sinal negativo)
+    src_neg_mags = _SIGNED_NEG_NUM_RE.findall(clean_src)
+    if src_neg_mags:
+        trn_neg_norms = {_normalize_numeric_token(x) for x in _TRN_SIGNED_NEG_NUM_RE.findall(clean_trn)}
+        has_verbal_neg = bool(_VERBAL_NEG_NUM_CONTEXT_RE.search(clean_trn))
+        lost_signs: List[str] = []
+        for raw_mag in src_neg_mags:
+            norm_mag = _normalize_numeric_token(raw_mag)
+            if not norm_mag or norm_mag in ("0", "0.0", "0.00"):
+                continue
+            if norm_mag not in trn_neg_norms and not has_verbal_neg:
+                lost_signs.append(f"-{raw_mag}")
+        if lost_signs:
+            warnings.append(f"Sinal negativo do original perdido na tradução: {lost_signs}")
 
     # 3. Inversão de escala ('billion' <-> 'milhão', 'trillion' <-> 'bilhão')
     src_has_b = bool(re.search(r"\bbillions?\b|\$\s*\d+(?:[.,]\d+)?\s*B\b", clean_src, re.IGNORECASE))

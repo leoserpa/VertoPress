@@ -318,10 +318,10 @@ def polish_editorial_pt_br(
         if (
             re.search(r"\blarge(?:r|st)?\b", src_low)
             and not re.search(r"\b(?:wide|wider|widest|broad|width)\b", src_low)
-            and re.search(r"\blarg(o|a|os|as)\b", seg, re.IGNORECASE)
+            and re.search(r"\blarg(o|a|os|as)\b(?!\s+escalas?\b)", seg, re.IGNORECASE)
         ):
             seg = re.sub(
-                r"\blarg(o|a|os|as)\b",
+                r"\blarg(o|a|os|as)\b(?!\s+escalas?\b)",
                 lambda m: _preserve_initial_case(
                     m.group(0),
                     "grandes" if m.group(1).lower().endswith("s") else "grande",

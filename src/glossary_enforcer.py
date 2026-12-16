@@ -1,4 +1,5 @@
 """Impositor de Glossário Técnico Editorial PT-BR e Sincronizador de Títulos Canônicos (TOC ↔ Corpo)."""
+import functools
 import html
 import json
 import re
@@ -375,12 +376,24 @@ def _pt_flexible_word_pattern(word: str) -> str:
     return re.escape(w) + r"s?"
 
 
-def _pt_phrase_matches(clean_trn: str, phrase_pt: str) -> bool:
+_PROTECTED_C_OR_M_ONLY_RE = re.compile(
+    r"<(?:c|m)\b[^>]*>.*?</(?:c|m)>",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+@functools.lru_cache(maxsize=512)
+def _compile_pt_phrase_regex(phrase_pt: str) -> Optional[re.Pattern]:
     tokens = [t for t in phrase_pt.strip().split() if t]
     if not tokens:
-        return False
+        return None
     pat_str = r"(?<![A-Za-zÀ-ÿ0-9_])" + r"\s+".join(_pt_flexible_word_pattern(t) for t in tokens) + r"(?![A-Za-zÀ-ÿ0-9_])"
-    return re.search(pat_str, clean_trn, re.IGNORECASE) is not None
+    return re.compile(pat_str, re.IGNORECASE)
+
+
+def _pt_phrase_matches(clean_trn: str, phrase_pt: str) -> bool:
+    rx = _compile_pt_phrase_regex(phrase_pt)
+    return rx.search(clean_trn) is not None if rx is not None else False
 
 
 def check_active_glossary_compliance(
@@ -399,7 +412,9 @@ def check_active_glossary_compliance(
     if translated_text in ("[REMOVE_WATERMARK]", "[REDACT_ONLY]"):
         return []
 
-    clean_trn = html.unescape(re.sub(r"<[^>]+>", " ", translated_text))
+    # Remove <c> e <m> (simétrico a _source_mentions_term), mantendo <code> para termos estilizados em prosa
+    trn_without_cm = _PROTECTED_C_OR_M_ONLY_RE.sub(" ", translated_text)
+    clean_trn = html.unescape(re.sub(r"<[^>]+>", " ", trn_without_cm))
     clean_trn = re.sub(r"\s+", " ", clean_trn).strip()
     if not clean_trn:
         return []

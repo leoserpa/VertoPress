@@ -29,6 +29,10 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/). Ent
   - `_normalize_broken_smallcaps_line` agora ignora linhas em fonte monoespaçada para nunca converter identificadores `CamelCase` (como `ProfitabilityAgent`) em caixas de código/console no topo da página (`y0 < 85`) para maiúsculas.
 
 ### Fixed
+- **Correções da revisão das 5 camadas de precisão semântica** (`src/verifier_linguistics.py`, `src/verifier.py`, `src/glossary_enforcer.py`, `src/editorial_polisher.py`, `tests/test_residual_fixer.py`):
+  - Eliminado backtracking em `_SIGNED_NEG_NUM_RE` / `_TRN_SIGNED_NEG_NUM_RE` para decimais com sufixo de unidade/escala (`-2.5M` $\rightarrow$ `-2,5 milhões` sem falso positivo, e `-$250K` sem sinal detectado).
+  - Isolados `CODE_COMMENT`, `CODE_BLOCK`, `MATH_BLOCK` e `SKIP` do bloqueio estrito de `negation_invariance` / `numeric_invariance` no `check-batch`.
+  - Removidos spans `<c>` e `<m>` do lado traduzido em `check_active_glossary_compliance` (mantendo `<code>` e adicionando `lru_cache` às regexes morfológicas) e preservada a expressão idiomática `"em larga escala"` em `polish_editorial_pt_br`.
 - **Correções apontadas pelo Open Code Review** (`src/pdf_extractor.py`, `src/verifier_linguistics.py`, `src/glossary_enforcer.py`, `src/lang_detector.py`, `tests/test_residual_fixer.py`):
   - Corrigida inversão de paridade no rastreamento de aspas triplas (`_open_triple_state` com estado `("locked", quote)`) para que o `"""` de fechamento de atribuições monocromáticas (`VAR = """`) nunca abra falsamente uma docstring.
   - Removidas tags HTML antes da busca de acrônimos em `check_acronym_invariance`, impedindo que atributos como `<c id="c1">` ou `<span style="...">` mascarem siglas ausentes (`ID`, `SPAN`, `CODE`).

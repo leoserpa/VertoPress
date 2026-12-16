@@ -145,7 +145,7 @@ VertoPress/
 ├── assets/fonts/                  # 32 embedded open Unicode PT-BR & Math fonts
 ├── profiles/                      # Declarative publisher profiles (Manning, O'Reilly, Apress, Packt, PragProg, No Starch, Wiley, Springer, Academic)
 ├── src/                           # 50 modules in Python for extraction, typesetting, ONNX CPU QA, and auditing
-└── tests/                         # 285 automated regression & Golden Fixture tests (unit and E2E)
+└── tests/                         # 286 automated regression & Golden Fixture tests (unit and E2E)
 ```
 
 ---

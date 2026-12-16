@@ -520,13 +520,15 @@ def verify_single_batch(
             if gl_comp_w:
                 glossary_compliance_warnings.append({"id": bid, "issues": gl_comp_w})
 
-        num_w = check_numeric_invariance(src, cur)
-        if num_w:
-            numeric_warnings.append({"id": bid, "warnings": num_w})
-        neg_w = check_negation_invariance(src, cur)
-        if neg_w:
-            negation_warnings.append({"id": bid, "warnings": neg_w})
-        if b.get("type") not in ("CODE_COMMENT", "CODE_BLOCK"):
+        if b_type_cur not in ("CODE_BLOCK", "MATH_BLOCK", "SKIP"):
+            num_w = check_numeric_invariance(src, cur)
+            if num_w:
+                numeric_warnings.append({"id": bid, "type": b_type_cur, "warnings": num_w})
+        if b_type_cur not in ("CODE_COMMENT", "CODE_BLOCK", "MATH_BLOCK", "SKIP"):
+            neg_w = check_negation_invariance(src, cur)
+            if neg_w:
+                negation_warnings.append({"id": bid, "warnings": neg_w})
+        if b_type_cur not in ("CODE_COMMENT", "CODE_BLOCK", "MATH_BLOCK", "SKIP"):
             math_w = check_inline_math_invariance(src, cur)
             if math_w:
                 math_invariance_warnings.append({"id": bid, "warnings": math_w})
@@ -706,8 +708,9 @@ def verify_single_batch(
             blocking_reasons.append(f"english_step_headings={len(english_step_heading_warnings)}")
         if math_invariance_warnings:
             blocking_reasons.append(f"math_invariance={len(math_invariance_warnings)}")
-        if numeric_warnings:
-            blocking_reasons.append(f"numeric_invariance={len(numeric_warnings)}")
+        blocking_numeric = [w for w in numeric_warnings if w.get("type") != "CODE_COMMENT"]
+        if blocking_numeric:
+            blocking_reasons.append(f"numeric_invariance={len(blocking_numeric)}")
         if negation_warnings:
             blocking_reasons.append(f"negation_invariance={len(negation_warnings)}")
         if high_phantom_bold:
