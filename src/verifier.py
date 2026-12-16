@@ -781,6 +781,7 @@ def audit_project_quality(
     strict_compiled_pdf: bool = True,
     scan_rendered_images: bool = False,
     fail_on_mixed_boxes: bool = True,
+    compiled_pdf_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
     Executa a Auditoria Editorial 10/10 completa combinando:
@@ -816,17 +817,19 @@ def audit_project_quality(
 
     # Localiza o PDF compilado (quando existir) para aplicar o portão pós-build bloqueante
     compiled_pdf: Optional[Path] = None
+    if compiled_pdf_path is not None and Path(compiled_pdf_path).is_file():
+        compiled_pdf = Path(compiled_pdf_path).resolve()
     brep_path = project_dir / "build_report.json"
-    if brep_path.exists():
+    if compiled_pdf is None and brep_path.exists():
         try:
-            cand = Path(json.loads(brep_path.read_text(encoding="utf-8")).get("output_pdf", ""))
-            if cand.exists():
-                compiled_pdf = cand
-        except Exception:
+            raw_out = str(json.loads(brep_path.read_text(encoding="utf-8")).get("output_pdf") or "").strip()
+            if raw_out and Path(raw_out).is_file():
+                compiled_pdf = Path(raw_out)
+        except (OSError, json.JSONDecodeError):
             compiled_pdf = None
     if compiled_pdf is None:
         cand2 = OUTPUT_DIR / f"{source_pdf.stem}_PT-BR.pdf"
-        if cand2.exists():
+        if cand2.is_file():
             compiled_pdf = cand2
 
     compiled_qa: Dict[str, Any] = {

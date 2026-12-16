@@ -854,6 +854,7 @@ def scan_compiled_pdf_for_residual_english(
     compiled_pdf: Path,
     start_page: int = 1,
     end_page: Optional[int] = None,
+    pages: Optional[List[int]] = None,
 ) -> Dict[str, Any]:
     """
     Varre automaticamente o PDF compilado em busca de linhas em prosa inglesa não traduzidas
@@ -883,10 +884,22 @@ def scan_compiled_pdf_for_residual_english(
     comp_doc = pymupdf.open(str(compiled_pdf))
     try:
         total = len(comp_doc)
-        p_end = min(total, end_page) if end_page is not None else total
-        for p_idx in range(max(0, start_page - 1), p_end):
+        is_sliced_partial = bool(end_page is not None and start_page > 1 and total == (end_page - start_page + 1))
+        page_offset = (start_page - 1) if is_sliced_partial else 0
+        if pages is not None:
+            page_indices = [
+                (int(p) - page_offset) - 1
+                for p in sorted(set(pages))
+                if 1 <= (int(p) - page_offset) <= total
+            ]
+        elif is_sliced_partial:
+            page_indices = list(range(total))
+        else:
+            p_end = min(total, end_page) if end_page is not None else total
+            page_indices = list(range(max(0, start_page - 1), p_end))
+        for p_idx in page_indices:
             page = comp_doc[p_idx]
-            pno = p_idx + 1
+            pno = p_idx + 1 + page_offset
             dark_boxes: List[pymupdf.Rect] = []
             light_boxes: List[pymupdf.Rect] = []
             for d in page.get_drawings() or []:

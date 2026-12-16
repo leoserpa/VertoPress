@@ -44,6 +44,7 @@ def _fit_and_draw_region_text(
     all_regions: Optional[List[Dict[str, Any]]] = None,
     max_font_size: Optional[int] = None,
     erased_img_np: Optional[np.ndarray] = None,
+    out_meta: Optional[Dict[str, Any]] = None,
 ) -> Optional[List[int]]:
     """
     Ajusta automaticamente o tamanho da fonte e quebras de linha para desenhar o texto em PT-BR
@@ -60,6 +61,8 @@ def _fit_and_draw_region_text(
     if fit is None:
         return None
     best_font, best_lines, avail_w, safe_x1, safe_x2, eff_align = fit
+    if out_meta is not None:
+        out_meta["font_size"] = int(best_font.size)
 
     x1, y1, x2, y2 = region["bbox"]
     bg_rgb = _hex_to_rgb(region.get("bg_color", "#ffffff"))
@@ -88,15 +91,18 @@ def _fit_and_draw_region_text(
         plain_full = " ".join(_strip_span_tags(ln) for ln in best_lines).strip()
         is_bold = bool(region.get("bold", False))
         font_cat = str(region.get("font_category", "sans"))
-        f_sz = max(9, min(int(edge_h * 0.92), best_font.size))
+        min_rot_sz = 6 if int(region.get("_tight_fit_retry", 0) or 0) > 0 else 9
+        f_sz = max(min_rot_sz, min(int(edge_h * 0.92), best_font.size))
         font_path = get_pillow_font_path(font_cat, bold=is_bold)
         rot_font = ImageFont.truetype(font_path, f_sz)
-        while f_sz > 8:
+        while f_sz > max(6, min_rot_sz - 1):
             tb = draw.textbbox((0, 0), plain_full, font=rot_font)
             if (tb[2] - tb[0]) <= edge_w * 1.08:
                 break
             f_sz -= 1
             rot_font = ImageFont.truetype(font_path, f_sz)
+        if out_meta is not None:
+            out_meta["font_size"] = int(rot_font.size)
 
         tb = draw.textbbox((0, 0), plain_full, font=rot_font)
         tw = max(4, tb[2] - tb[0])
@@ -536,24 +542,6 @@ def _render_single_image_entry(
             for p in matched_axis_idxs:
                 regions[p]["bold"] = axis_bold
 
-    drawn_boxes: List[Tuple[str, List[int], List[int], Tuple[int, int, int], float]] = []
-    for idx_r, reg in enumerate(regions):
-        dbox = _fit_and_draw_region_text(
-            trans_pil, draw, reg,
-            structural_mask=structural_mask,
-            all_regions=all_layout_regions,
-            max_font_size=harmonized_max.get(idx_r),
-            erased_img_np=erased_img_np,
-        )
-        if dbox is not None and not reg.get("ignore_structural_mask"):
-            drawn_boxes.append((
-                str(reg.get("region_id", f"r{idx_r+1:02d}")),
-                dbox,
-                [int(v) for v in reg["bbox"]],
-                _hex_to_rgb(reg.get("bg_color", "#ffffff")),
-                float(reg.get("bg_std", 0.0)),
-            ))
-
     h_img, w_img = erased_img_np.shape[:2]
     for reg in regions:
         if reg.get("ignore_structural_mask") or reg.get("erase_only"):
@@ -594,41 +582,99 @@ def _render_single_image_entry(
                             })
                             break
 
-    for i in range(len(drawn_boxes)):
-        rid_i, di, orig_i, bg_i, bstd_i = drawn_boxes[i]
-        for j in range(i + 1, len(drawn_boxes)):
-            rid_j, dj, _, _, _ = drawn_boxes[j]
-            iw = min(di[2], dj[2]) - max(di[0], dj[0])
-            ih = min(di[3], dj[3]) - max(di[1], dj[1])
-            if iw >= 3 and ih >= 3:
-                collision_alerts.append({
-                    "xref": img_entry.get("xref"),
-                    "pages": img_entry.get("pages", []),
-                    "type": "region_overlap",
-                    "regions": [rid_i, rid_j],
-                    "overlap_px": [iw, ih],
-                })
-        if bstd_i < 24.0:
-            dx1, dy1, dx2, dy2 = max(0, di[0]), max(0, di[1]), min(w_img, di[2]), min(h_img, di[3])
-            if dx2 > dx1 and dy2 > dy1:
-                roi = erased_img_np[dy1:dy2, dx1:dx2].astype(np.float32)
-                obs_mask = np.linalg.norm(roi - np.array(bg_i, dtype=np.float32), axis=2) > 32.0
-                ox1, oy1, ox2, oy2 = orig_i
-                ix1 = max(0, ox1 - dx1)
-                iy1 = max(0, oy1 - dy1)
-                ix2 = min(dx2 - dx1, ox2 - dx1)
-                iy2 = min(dy2 - dy1, oy2 - dy1)
-                if ix2 > ix1 and iy2 > iy1:
-                    obs_mask[iy1:iy2, ix1:ix2] = False
-                hit_px = int(obs_mask.sum())
-                if hit_px >= 18:
-                    collision_alerts.append({
+    # Loop fechado de autocura geométrica (até 4 passes em memória sobre cópia limpa `erased_img_np`):
+    # se qualquer região colidir com vizinha (`region_overlap`) ou com traço/barra (`obstacle_collision`),
+    # aperta seletivamente apenas as regiões envolvidas (-2px de fonte + retração de expansão) e redesenha.
+    cur_max_font: Dict[int, int] = dict(harmonized_max)
+    retry_levels: Dict[int, int] = {}
+    pass_collision_alerts: List[Dict[str, Any]] = []
+
+    for _attempt in range(4):
+        if _attempt > 0:
+            trans_pil = Image.fromarray(erased_img_np.copy())
+            draw = ImageDraw.Draw(trans_pil)
+
+        drawn_boxes: List[Tuple[int, str, List[int], List[int], Tuple[int, int, int], float]] = []
+        used_sizes: Dict[int, int] = {}
+        for idx_r, reg in enumerate(regions):
+            rlvl = retry_levels.get(idx_r, 0)
+            reg_draw = {**reg, "_tight_fit_retry": rlvl} if rlvl > 0 else reg
+            fmeta: Dict[str, Any] = {}
+            dbox = _fit_and_draw_region_text(
+                trans_pil, draw, reg_draw,
+                structural_mask=structural_mask,
+                all_regions=all_layout_regions,
+                max_font_size=cur_max_font.get(idx_r),
+                erased_img_np=erased_img_np,
+                out_meta=fmeta,
+            )
+            if "font_size" in fmeta:
+                used_sizes[idx_r] = int(fmeta["font_size"])
+            if dbox is not None and not reg.get("ignore_structural_mask"):
+                drawn_boxes.append((
+                    idx_r,
+                    str(reg.get("region_id", f"r{idx_r+1:02d}")),
+                    dbox,
+                    [int(v) for v in reg["bbox"]],
+                    _hex_to_rgb(reg.get("bg_color", "#ffffff")),
+                    float(reg.get("bg_std", 0.0)),
+                ))
+
+        pass_collision_alerts = []
+        colliding_idxs: set[int] = set()
+        for i in range(len(drawn_boxes)):
+            idx_i, rid_i, di, orig_i, bg_i, bstd_i = drawn_boxes[i]
+            for j in range(i + 1, len(drawn_boxes)):
+                idx_j, rid_j, dj, _, _, _ = drawn_boxes[j]
+                iw = min(di[2], dj[2]) - max(di[0], dj[0])
+                ih = min(di[3], dj[3]) - max(di[1], dj[1])
+                if iw >= 3 and ih >= 3:
+                    colliding_idxs.add(idx_i)
+                    colliding_idxs.add(idx_j)
+                    pass_collision_alerts.append({
                         "xref": img_entry.get("xref"),
                         "pages": img_entry.get("pages", []),
-                        "type": "obstacle_collision",
-                        "region": rid_i,
-                        "obstacle_px": hit_px,
+                        "type": "region_overlap",
+                        "regions": [rid_i, rid_j],
+                        "overlap_px": [iw, ih],
                     })
+            if bstd_i < 24.0:
+                dx1, dy1, dx2, dy2 = max(0, di[0]), max(0, di[1]), min(w_img, di[2]), min(h_img, di[3])
+                if dx2 > dx1 and dy2 > dy1:
+                    roi = erased_img_np[dy1:dy2, dx1:dx2].astype(np.float32)
+                    obs_mask = np.linalg.norm(roi - np.array(bg_i, dtype=np.float32), axis=2) > 32.0
+                    ox1, oy1, ox2, oy2 = orig_i
+                    ix1 = max(0, ox1 - dx1)
+                    iy1 = max(0, oy1 - dy1)
+                    ix2 = min(dx2 - dx1, ox2 - dx1)
+                    iy2 = min(dy2 - dy1, oy2 - dy1)
+                    if ix2 > ix1 and iy2 > iy1:
+                        obs_mask[iy1:iy2, ix1:ix2] = False
+                    hit_px = int(obs_mask.sum())
+                    if hit_px >= 18:
+                        colliding_idxs.add(idx_i)
+                        pass_collision_alerts.append({
+                            "xref": img_entry.get("xref"),
+                            "pages": img_entry.get("pages", []),
+                            "type": "obstacle_collision",
+                            "region": rid_i,
+                            "obstacle_px": hit_px,
+                        })
+
+        if not colliding_idxs or _attempt == 3:
+            break
+        can_tighten = any(
+            used_sizes.get(ci, 10) > 6 or retry_levels.get(ci, 0) < 2
+            for ci in colliding_idxs
+        )
+        if not can_tighten:
+            break
+        for ci in colliding_idxs:
+            prev_sz = used_sizes.get(ci, cur_max_font.get(ci, natural_sizes.get(ci, 12)))
+            cur_max_font[ci] = max(6, int(prev_sz) - 2)
+            retry_levels[ci] = retry_levels.get(ci, 0) + 1
+
+    collision_alerts.extend(pass_collision_alerts)
 
     trans_path = images_dir / img_entry["translated_file"]
     trans_pil.save(str(trans_path))

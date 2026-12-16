@@ -62,19 +62,13 @@ Para livros completos ou capítulos grandes, divida o trabalho nos **6 papéis e
      ```
      (com **Supersampling Subpixel 2× LANCZOS**) e confere todas as pranchas `proof_xref_<N>.png` com `read_file`.
 
-6. **Estágio 6 — Agentes `Structure & Layout Doctor` + `Stratified Visual QA Chief Reviewer`**:
+6. **Estágio 6 — Agentes `Structure & Layout Doctor` + `Stratified Visual QA Chief Reviewer` (`certify`)**:
    ```bash
-   .venv/bin/traduz-livro doctor <book_id> --apply
-   .venv/bin/traduz-livro harmonize-terms <book_id> --apply
-   .venv/bin/traduz-livro sync-titles <book_id> --apply
-   .venv/bin/traduz-livro check-code-comments <book_id> --apply
-   .venv/bin/traduz-livro check-images <book_id>
-   .venv/bin/traduz-livro build <book_id> [--output output/Livro_PT-BR.pdf] [--pages X,Y,Z] [--theme sepia]
-   .venv/bin/traduz-livro fix-residual <book_id>
-   .venv/bin/traduz-livro audit <book_id> --strict
-   .venv/bin/traduz-livro proof-sheet <book_id> --stratified
+   .venv/bin/traduz-livro certify <book_id> [--output output/Livro_PT-BR.pdf]
    .venv/bin/traduz-livro sync-tm
    ```
+   - Para execução passo a passo ou builds incrementais por página, também estão disponíveis individualmente `doctor --apply`, `harmonize-terms --apply`, `sync-titles --apply`, `check-code-comments --apply`, `check-images`, `build [--pages X,Y,Z] [--strict]`, `fix-residual`, `audit --strict` e `proof-sheet --stratified`.
+   - O `certify <book_id>` encadeia em comando único toda a autocura pré-build, `check-batch` estrito em 100% dos lotes, renderização em loop fechado + `check-images`, `build`, `fix-residual`, `audit --strict` e `proof-sheet --stratified`, emitindo `"status": "CERTIFIED"` ou consolidando uma fila única de reparo em `work/<book_id>/certification_report.json`.
    - O `doctor --apply` autocorrige parágrafos de corpo classificados como `center`, marcadores `■`/`\uf0a1` fundidos no meio de parágrafos, números de página omitidos no Sumário e caudas duplicadas em parágrafos divididos.
    - O `fix-residual <book_id>` varre o PDF compilado em busca de inglês residual e caixas mistas EN/PT-BR (usando heurística + `lingua-language-detector`); se `extractable_blocks_count > 0`, execute `fix-residual <book_id> --extract`, traduza os blocos enfileirados em `residual_queue.json` e aplique `fix-residual <book_id> --apply` antes do `audit --strict`.
    - O `audit <book_id> --strict` é o **portão bloqueante de entrega**: valida automaticamente no PDF compilado `glyph_overlaps == 0`, `margin_overflows == 0`, cabeçalhos correntes íntegros, títulos curtos traduzidos, `block_bbox_overlaps == 0`, integridade visual de botões/widgets em imagens (`ui_widget_loss`) e alerta de caixas mistas (`mixed_box_pages_count`; bloqueante opcional com `--strict-residual`).

@@ -7,14 +7,19 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 import pymupdf
 
+from src.certifier import certify_project
 from src.code_comment_translator import audit_and_fix_code_comments
 from src.config import WORK_DIR
 from src.image_auditor import audit_project_images
 from src.image_editor import render_translated_images
-from src.image_pipeline import extract_pdf_images, inject_glossary_into_images_manifest
+from src.image_pipeline import (
+    extract_pdf_images,
+    inject_glossary_into_images_manifest,
+    sync_duplicate_image_translations,
+)
 from src.index_sorter import sort_project_index_pt_br
 from src.layout_doctor import diagnose_and_heal_project_layout
 from src.pdf_builder import build_translated_pdf, merge_projects_into_book, sync_global_tm_cache
@@ -129,6 +134,9 @@ def cmd_extract(args: argparse.Namespace) -> None:
     manifest = extract_pdf_project(pdf_path, book_id=args.book_id, page_range=page_range, use_vision=use_vision)
     book_id = manifest["book_id"]
     img_manifest = extract_pdf_images(pdf_path, book_id=book_id, page_range=page_range)
+    preflight_doc = diagnose_and_heal_project_layout(book_id, auto_fix=True, preflight=True)
+    glossary_enriched_images = inject_glossary_into_images_manifest(book_id)
+    ext_health = manifest.get("extraction_health", {})
 
     summary = {
         "action": "extract",
@@ -142,6 +150,14 @@ def cmd_extract(args: argparse.Namespace) -> None:
         "protected_elements_preserved": manifest["protected_elements_preserved"],
         "total_unique_images": img_manifest["total_unique_images"],
         "translatable_images_count": img_manifest["translatable_images_count"],
+        "glossary_enriched_images": glossary_enriched_images,
+        "preflight_healed_count": (
+            len(preflight_doc.get("preflight_merged_splits", []))
+            + len(preflight_doc.get("centered_prose_fixes", []))
+            + len(preflight_doc.get("image_center_align_fixes", []))
+        ),
+        "unextracted_prose_leaks_count": int(ext_health.get("unextracted_prose_leaks_count", 0)),
+        "extraction_health": ext_health,
     }
     print(json.dumps(summary, indent=2, ensure_ascii=False))
 
@@ -205,21 +221,35 @@ def cmd_render_images(args: argparse.Namespace) -> None:
 
 
 def cmd_build(args: argparse.Namespace) -> None:
+    from src.verifier import (
+        scan_compiled_pdf_for_glyph_overlaps,
+        scan_compiled_pdf_for_margin_overflows,
+    )
+    from src.verifier_pdf_scans import scan_compiled_pdf_for_residual_english
+
     only_pages = _parse_page_list(getattr(args, "pages", None))
     bilingual = bool(getattr(args, "bilingual", False))
     theme = getattr(args, "theme", None)
     chunk_size = int(getattr(args, "chunk_size", 0) or 0)
     if chunk_size < 0:
         raise ValueError("--chunk-size deve ser >= 0.")
-    # 1. Garante que as imagens traduzidas foram renderizadas antes de montar o PDF (escopadas a --pages quando informado)
-    img_res = render_translated_images(args.book_id, only_pages=only_pages)
-    # 2. No build completo, higieniza comentários, sincroniza títulos, ordena índice e roda verify global.
-    #    No build incremental (--pages), pula varreduras globais pesadas para recompilar páginas em poucos segundos.
+
+    # 1. Propaga traduções de figuras repetidas (`image_sha256`) e, no build completo, aplica autocura estrutural antes de renderizar PNGs
+    clones_sync = sync_duplicate_image_translations(args.book_id)
+    ver_res: Optional[Dict[str, Any]] = None
     if not only_pages:
+        diagnose_and_heal_project_layout(args.book_id, auto_fix=True)
+
+    # 2. Garante que as imagens traduzidas foram renderizadas antes de montar o PDF (escopadas a --pages quando informado)
+    img_res = render_translated_images(args.book_id, only_pages=only_pages)
+
+    # 3. No build completo, harmoniza terminologia, higieniza comentários, sincroniza títulos, ordena índice e roda verify global.
+    if not only_pages:
+        analyze_terminology_consistency(args.book_id, auto_harmonize=True)
         audit_and_fix_code_comments(args.book_id, auto_fix=True)
         synchronize_book_titles(args.book_id, auto_fix=True)
         sort_project_index_pt_br(args.book_id, skip_if_sorted=True)
-        verify_project(args.book_id, auto_fix_pt_br=True, render_sample_pages=False)
+        ver_res = verify_project(args.book_id, auto_fix_pt_br=True, render_sample_pages=False)
     out_path = Path(args.output).resolve() if args.output else None
 
     if chunk_size > 0 and not only_pages:
@@ -299,7 +329,63 @@ def cmd_build(args: argparse.Namespace) -> None:
             bilingual=bilingual,
             theme=theme,
         )
-    print(json.dumps({"action": "build", "images_rendered": img_res["rendered_count"], **build_res}, indent=2, ensure_ascii=False))
+
+    # 4. Portão rápido pós-build em modo compilador (inclusive em builds incrementais `--pages`)
+    compiled_pdf = Path(str(build_res.get("output_pdf") or ""))
+    post_build_qa: Dict[str, Any] = {
+        "status": "PASSED",
+        "scoped_pages": only_pages,
+        "glyph_overlaps_count": 0,
+        "margin_overflows_count": 0,
+        "mixed_box_pages_count": 0,
+        "residual_english_pages_count": 0,
+        "mixed_box_pages": [],
+    }
+    if compiled_pdf.is_file():
+        manifest_data = json.loads((WORK_DIR / args.book_id / "manifest.json").read_text(encoding="utf-8"))
+        total_src_pages = int(manifest_data.get("total_pages", 1))
+        ext_range = manifest_data.get("extracted_page_range", [1, total_src_pages])
+        ext_start, ext_end = int(ext_range[0]), int(ext_range[1])
+        with pymupdf.open(str(compiled_pdf)) as _cdoc:
+            comp_len = len(_cdoc)
+        is_sliced = ext_start > 1 and comp_len == (ext_end - ext_start + 1) < total_src_pages
+        local_only_pages = (
+            [p - ext_start + 1 for p in only_pages if ext_start <= p <= ext_end]
+            if (only_pages and is_sliced)
+            else only_pages
+        )
+        gov = scan_compiled_pdf_for_glyph_overlaps(compiled_pdf, pages=local_only_pages)
+        mov = scan_compiled_pdf_for_margin_overflows(compiled_pdf, pages=local_only_pages)
+        res_en = scan_compiled_pdf_for_residual_english(
+            compiled_pdf,
+            start_page=ext_start,
+            end_page=ext_end,
+            pages=only_pages,
+        )
+        mixed_pages = list(res_en.get("mixed_box_pages", []))
+        qa_defects = len(gov) + len(mov) + len(mixed_pages)
+        post_build_qa = {
+            "status": "PASSED" if qa_defects == 0 else "WARNING",
+            "scoped_pages": only_pages,
+            "glyph_overlaps_count": len(gov),
+            "margin_overflows_count": len(mov),
+            "mixed_box_pages_count": len(mixed_pages),
+            "residual_english_pages_count": int(res_en.get("pages_count", 0)),
+            "mixed_box_pages": mixed_pages[:20],
+        }
+
+    payload = {
+        "action": "build",
+        "images_rendered": img_res["rendered_count"],
+        "clones_synced": clones_sync.get("clones_synced", 0),
+        **build_res,
+        "post_build_qa": post_build_qa,
+    }
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    if bool(getattr(args, "strict", False)):
+        verify_failed = ver_res is not None and ver_res.get("status") != "PASSED"
+        if post_build_qa["status"] != "PASSED" or verify_failed:
+            sys.exit(1)
 
 
 def cmd_refresh(args: argparse.Namespace) -> None:
@@ -480,6 +566,21 @@ def cmd_fix_residual(args: argparse.Namespace) -> None:
 def cmd_verify(args: argparse.Namespace) -> None:
     rep = verify_project(args.book_id, auto_fix_pt_br=True, render_sample_pages=True)
     print(json.dumps(rep, indent=2, ensure_ascii=False))
+
+
+def cmd_certify(args: argparse.Namespace) -> None:
+    out_path = Path(args.output).resolve() if getattr(args, "output", None) else None
+    rep = certify_project(
+        args.book_id,
+        output_path=out_path,
+        scan_rendered_images=not bool(getattr(args, "no_ocr_scan", False)),
+        allow_residual=bool(getattr(args, "allow_residual", False)),
+        auto_build=not bool(getattr(args, "no_build", False)),
+        generate_proofs=not bool(getattr(args, "no_proof", False)),
+    )
+    print(json.dumps(rep, indent=2, ensure_ascii=False))
+    if not bool(getattr(args, "report_only", False)) and rep.get("status") != "CERTIFIED":
+        sys.exit(1)
 
 
 def cmd_audit(args: argparse.Namespace) -> None:
@@ -768,6 +869,7 @@ def main() -> None:
     p_bld.add_argument("--chunk-size", type=int, default=0, help="Compila livros longos em blocos seguros de N páginas com salvamento intermediário (ex: 100)")
     p_bld.add_argument("--bilingual", action="store_true", help="Gera também a Edição de Estudo Bilíngue Vetorial Lado a Lado (EN + PT-BR)")
     p_bld.add_argument("--theme", default=None, choices=["default", "sepia"], help="Tema opcional de leitura confortável (ex: 'sepia')")
+    p_bld.add_argument("--strict", action="store_true", help="Retorna código de saída 1 se o portão pós-build detectar colisões de glifos, invasão de margem ou caixas mistas EN+PT-BR")
     p_bld.set_defaults(func=cmd_build)
 
     p_ref = sub.add_parser("refresh", help="Ciclo rápido de revisão pontual: render-images + build + proof-sheet + audit apenas em --pages")
@@ -907,6 +1009,19 @@ def main() -> None:
     p_fr.add_argument("--apply", action="store_true", help="Valida check-batch nos lotes da fila, aplica patch-pages atômico e reaudita")
     p_fr.add_argument("--no-proof", action="store_true", help="No modo --apply, não gera proof-sheet")
     p_fr.set_defaults(func=cmd_fix_residual)
+
+    p_crt = sub.add_parser(
+        "certify",
+        help="Certificador editorial fechado: autocura, check-batch estrito em 100%% dos lotes, diagramas, build, fix-residual e audit --strict",
+    )
+    p_crt.add_argument("book_id", help="ID do livro em work/<book_id>")
+    p_crt.add_argument("--output", default=None, help="Caminho opcional do PDF final compilado")
+    p_crt.add_argument("--no-ocr-scan", action="store_true", help="Pula varredura OCR pós-renderização em imagens durante a certificação")
+    p_crt.add_argument("--allow-residual", action="store_true", help="Não reprova por caixas mistas EN+PT-BR ou blocos residuais extraíveis")
+    p_crt.add_argument("--no-build", action="store_true", help="Reutiliza o PDF final já compilado sem recompilar do zero")
+    p_crt.add_argument("--no-proof", action="store_true", help="Não gerar proof-sheet estratificado ao final da certificação")
+    p_crt.add_argument("--report-only", action="store_true", help="Grava certification_report.json e retorna código 0 mesmo se reprovado")
+    p_crt.set_defaults(func=cmd_certify)
 
     args = parser.parse_args()
     args.func(args)

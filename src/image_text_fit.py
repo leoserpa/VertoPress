@@ -292,13 +292,26 @@ def _compute_region_font_fit(
             safe_x1, safe_x2, eff_align = max(0, x1), min(w_img, x2), explicit_align
             avail_w = min(w_img - 8, box_w)
 
+    tight_retry = int(region.get("_tight_fit_retry", 0) or 0)
+    if rotation != 90 and tight_retry > 0 and not region.get("ignore_structural_mask"):
+        if tight_retry == 1:
+            safe_x1 = max(safe_x1, int((safe_x1 + x1) / 2.0))
+            safe_x2 = min(safe_x2, int((safe_x2 + x2) / 2.0))
+        else:
+            safe_x1 = max(0, int(x1))
+            safe_x2 = min(w_img, int(x2))
+        if safe_x2 - safe_x1 < 10:
+            safe_x1, safe_x2 = max(0, int(x1)), min(w_img, max(int(x2), int(x1) + 10))
+        avail_w = max(10, min(w_img - 8, safe_x2 - safe_x1))
+
     cat = region.get("font_category", "sans")
     bold = bool(region.get("bold", False))
     target_lines = max(1, len(text.splitlines()) if "\n" in text else int(region.get("line_count", 1)))
     # Fator 0.90 evita que rótulos PT-BR fiquem visualmente maiores que o inglês original em bboxes com margem folgada
     start_font_size = max(9, int((box_h / target_lines) * (0.98 if region.get("ignore_structural_mask") else 0.90)))
     if max_font_size is not None:
-        start_font_size = min(start_font_size, max(8, max_font_size))
+        min_cap = 6 if tight_retry > 0 else 8
+        start_font_size = min(start_font_size, max(min_cap, max_font_size))
 
     has_vertical_sibling = False
     eff_box_h = box_h
@@ -319,8 +332,10 @@ def _compute_region_font_fit(
                     has_vertical_sibling = True
 
     max_fit_h = eff_box_h if has_vertical_sibling else int(eff_box_h * 1.18)
-    if container_box and len(container_box) == 4 and not has_vertical_sibling:
+    if container_box and len(container_box) == 4 and not has_vertical_sibling and tight_retry == 0:
         max_fit_h = max(max_fit_h, int((int(container_box[3]) - int(container_box[1])) * 0.96))
+    if tight_retry >= 1:
+        max_fit_h = min(max_fit_h, max(10, box_h - (1 if tight_retry == 1 else 2)))
 
     best_font = None
     best_lines = [text]

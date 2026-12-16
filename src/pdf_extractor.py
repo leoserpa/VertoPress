@@ -1934,6 +1934,153 @@ def _extract_single_page_blocks(
     return page_blocks
 
 
+_UNEXTRACTED_PROSE_URL_FSTR_RE = re.compile(
+    r"https?://\S+|www\.\S+|\{[^{}\n]{1,80}\}",
+    re.IGNORECASE,
+)
+_UNEXTRACTED_CODE_STMT_RE = re.compile(
+    r"^\s*(?:def|class|import|from\s+\S+\s+import|return|yield|raise|assert|if|elif|else\b|for\s+|while\s+|with\s+|"
+    r"try\b|except\b|finally\b|async\s+|await\s+|print\s*\(|logger\.|logging\.|warnings\.|pytest\.|unittest\.|"
+    r"SELECT|INSERT|UPDATE|DELETE|CREATE|DROP|ALTER)\b|[;]|\\\"",
+)
+_UNEXTRACTED_SHELL_OR_TRACE_RE = re.compile(
+    r"^\s*(?:\$\s*)?(?:pip3?|uv|poetry|conda|python3?|node|npm|npx|yarn|pnpm|git|docker|kubectl|curl|wget|brew|"
+    r"apt(?:-get)?|chmod|mkdir|cd|ls|export|uvicorn|streamlit|pytest)\s+|"
+    r"^\s*\[\s*\]\s+(?:agent|tool|llm|span|step)\b|"
+    r"^\s*(?:ticker|symbol)\s+verdict\b.*\b(?:tools|errs|cost\$?|ms)\b",
+    re.IGNORECASE,
+)
+_UNEXTRACTED_MONO_CODE_EXPR_RE = re.compile(
+    r"==|!=|<=|>=|\+=|-=|\*=|/=|->|=>|\*\*|//|\bself\.|\bcls\.|\blambda\b|Literal\[|"
+    r"\b[A-Za-z_]\w*\s*\([^)]*\)|\b[A-Za-z_]\w*\.[A-Za-z_]\w*|\b[A-Za-z_]\w*\[[^\]]+\]"
+)
+_UNEXTRACTED_EN_FUNC_WORDS = frozenset({
+    "the", "and", "with", "from", "that", "this", "which", "when", "where", "while",
+    "why", "how", "what", "who", "because", "should", "would", "could", "must", "will",
+    "into", "onto", "across", "between", "through", "without", "within", "before", "after",
+    "under", "above", "below", "about", "against", "during", "their", "these", "those",
+    "have", "has", "had", "are", "was", "were", "been", "being", "for", "your", "our",
+    "they", "them", "not", "only", "also", "more", "most", "each", "every", "such",
+    "other", "both", "than", "then", "over", "upon",
+})
+
+
+def scan_source_pdf_for_unextracted_prose(
+    doc: pymupdf.Document,
+    all_blocks: List[Dict[str, Any]],
+    start_p: int,
+    end_p: int,
+) -> Dict[str, Any]:
+    """
+    Portão Zero-Leak na extração: compara todas as linhas textuais do PDF original no intervalo
+    `[start_p, end_p]` contra a união das caixas extraídas (`redact_bbox` / `bbox`), sinalizando
+    imediatamente qualquer frase de prosa natural em inglês (>= 6 palavras) que tenha escapado
+    da extração, ignorando código-fonte executável travado, fórmulas, URLs, telemetria e folios.
+    """
+    empty = {
+        "unextracted_prose_leaks_count": 0,
+        "unextracted_prose_pages": [],
+        "unextracted_prose_leaks": [],
+    }
+    if all_blocks and not any(b.get("bbox") or b.get("redact_bbox") for b in all_blocks):
+        return empty
+
+    from .lang_detector import detect_residual_english
+
+    covered_by_page: Dict[int, List[pymupdf.Rect]] = {}
+    for b in all_blocks:
+        raw_box = b.get("redact_bbox") or b.get("bbox")
+        if raw_box and len(raw_box) == 4:
+            p_b = int(b.get("page", 0) or 0)
+            covered_by_page.setdefault(p_b, []).append(pymupdf.Rect(raw_box) + (-2.5, -2.5, 2.5, 2.5))
+
+    leaks: List[Dict[str, Any]] = []
+    leak_pages: set[int] = set()
+    p_lo = max(1, int(start_p))
+    p_hi = min(len(doc), int(end_p))
+
+    for pno in range(p_lo, p_hi + 1):
+        try:
+            page = doc[pno - 1]
+            ph = float(page.rect.height)
+            cov = covered_by_page.get(pno, [])
+            tdict = page.get_text("dict", flags=PDF_EXTRACT_TEXT_FLAGS)
+        except (IndexError, ValueError, RuntimeError):
+            continue
+
+        for blk in tdict.get("blocks", []):
+            if blk.get("type") != 0:
+                continue
+            for ln in blk.get("lines", []):
+                lr = pymupdf.Rect(ln.get("bbox", (0, 0, 0, 0)))
+                if lr.is_empty or lr.width < 24.0 or lr.height < 4.0:
+                    continue
+                if ph > 0 and (lr.y1 < ph * 0.055 or lr.y0 > ph * 0.945):
+                    continue
+
+                uncovered_spans = []
+                for sp in ln.get("spans", []):
+                    stxt = sp.get("text") or ""
+                    if not stxt.strip():
+                        continue
+                    sr = pymupdf.Rect(sp.get("bbox", lr))
+                    s_area = max(1.0, sr.get_area())
+                    if any(not (sr & cr).is_empty and ((sr & cr).get_area() / s_area) >= 0.50 for cr in cov):
+                        continue
+                    uncovered_spans.append(sp)
+                if not uncovered_spans:
+                    continue
+
+                txt = re.sub(r"\s+", " ", "".join(s.get("text", "") for s in uncovered_spans)).strip()
+                if not txt or (len(txt) <= 60 and any(pat in txt.lower() for pat in AUTO_WATERMARK_PATTERNS)):
+                    continue
+                if _UNEXTRACTED_CODE_STMT_RE.search(txt) or _UNEXTRACTED_SHELL_OR_TRACE_RE.search(txt):
+                    continue
+                if txt.strip(" \t,)\"'") == "":
+                    continue
+
+                tot_c = sum(len((s.get("text") or "").strip()) for s in uncovered_spans) or 1
+                mono_c = sum(
+                    len((s.get("text") or "").strip())
+                    for s in uncovered_spans
+                    if detect_font_category(s.get("font", ""), s.get("flags", 0)) == "mono"
+                )
+                is_mono = (mono_c / float(tot_c)) >= 0.60
+
+                probe_txt = _UNEXTRACTED_PROSE_URL_FSTR_RE.sub(" ", txt)
+                if "=" in probe_txt and '"""' not in probe_txt and "'''" not in probe_txt and not probe_txt.lstrip().startswith("#"):
+                    continue
+                if is_mono and not probe_txt.lstrip().startswith("#") and _UNEXTRACTED_MONO_CODE_EXPR_RE.search(probe_txt):
+                    continue
+                math_ops = sum(1 for ch in probe_txt if ch in MATH_UNICODE_CHARS or ch in "=+-*/^<>∑∏∫√≈≠≤≥")
+                if math_ops >= 3:
+                    continue
+
+                words = re.findall(r"[A-Za-z]{2,}", probe_txt)
+                if len(words) < 6:
+                    continue
+                en_func_hits = sum(1 for w in words if w.lower() in _UNEXTRACTED_EN_FUNC_WORDS)
+                if en_func_hits < 1:
+                    continue
+
+                hit = detect_residual_english(probe_txt, min_confidence=0.90, min_words=6)
+                if hit is not None:
+                    leak_pages.add(pno)
+                    leaks.append({
+                        "page": pno,
+                        "bbox": [round(lr.x0, 1), round(lr.y0, 1), round(lr.x1, 1), round(lr.y1, 1)],
+                        "font_category": "mono" if is_mono else "prose",
+                        "en_confidence": hit["en_confidence"],
+                        "text": txt[:180],
+                    })
+
+    return {
+        "unextracted_prose_leaks_count": len(leaks),
+        "unextracted_prose_pages": sorted(leak_pages),
+        "unextracted_prose_leaks": leaks[:50],
+    }
+
+
 def _compute_extraction_health(
     doc: pymupdf.Document,
     all_blocks: List[Dict[str, Any]],
@@ -1946,6 +2093,7 @@ def _compute_extraction_health(
     - Detecta se o PDF possui tags `/ActualText` corrompidas (típico de livros Apress/Springer)
       comparando uma amostra de até 12 páginas com e sem `TEXT_IGNORE_ACTUALTEXT`.
     - Alerta se a taxa de `MATH_BLOCK` exceder 5% do total de blocos (forte sinal de fonte/encoding anômalo).
+    - Executa o Portão Zero-Leak (`scan_source_pdf_for_unextracted_prose`) sinalizando linhas de prosa em inglês omitidas.
     """
     sample_step = max(1, (end_p - start_p + 1) // 12)
     sample_pages = list(range(start_p, end_p + 1, sample_step))[:12]
@@ -1976,6 +2124,13 @@ def _compute_extraction_health(
             f"Tags /ActualText divergentes detectadas em {len(actualtext_corrupted_pages)} página(s) da amostra (mitigadas via TEXT_IGNORE_ACTUALTEXT)."
         )
 
+    prose_leak_scan = scan_source_pdf_for_unextracted_prose(doc, all_blocks, start_p, end_p)
+    leaks_count = int(prose_leak_scan["unextracted_prose_leaks_count"])
+    if leaks_count > 0:
+        warnings.append(
+            f"Portão Zero-Leak: {leaks_count} linha(s) de prosa em inglês não coberta(s) pela extração nas páginas {prose_leak_scan['unextracted_prose_pages'][:10]}."
+        )
+
     from .layout_vision import score_page_layout_confidence
 
     by_page: Dict[int, List[Dict[str, Any]]] = {}
@@ -1990,11 +2145,15 @@ def _compute_extraction_health(
         if sc["needs_layout_vision"]:
             low_conf_pages.append({"page": pno, "confidence": sc["confidence"], "reasons": sc["reasons"]})
 
+    has_health_warning = (math_skipped >= 5 and math_ratio > 0.05) or leaks_count > 0
     return {
-        "status": "WARNING" if (math_skipped >= 5 and math_ratio > 0.05) else "HEALTHY",
+        "status": "WARNING" if has_health_warning else "HEALTHY",
         "math_block_count": math_skipped,
         "math_block_ratio": math_ratio,
         "actualtext_corrupted_sample_pages": actualtext_corrupted_pages,
+        "unextracted_prose_leaks_count": leaks_count,
+        "unextracted_prose_pages": prose_leak_scan["unextracted_prose_pages"],
+        "unextracted_prose_leaks": prose_leak_scan["unextracted_prose_leaks"],
         "low_confidence_pages_count": len(low_conf_pages),
         "low_confidence_pages": low_conf_pages[:30],
         "warnings": warnings,
@@ -2111,6 +2270,7 @@ def extract_pdf_project(
 __all__ = [
     "BULLET_START_RE",
     "extract_pdf_project",
+    "scan_source_pdf_for_unextracted_prose",
     "normalize_extracted_pdf_ligatures",
     "auto_protect_inline_math_tokens",
     "auto_protect_inline_technical_tokens",
