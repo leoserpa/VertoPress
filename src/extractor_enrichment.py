@@ -354,9 +354,23 @@ def partition_and_save_batches(
     for pnum in sorted(blocks_by_page_order.keys()):
         p_blocks = blocks_by_page_order[pnum]
         p_chars = sum(len(b["source_text"]) for b in p_blocks)
-        if curr_batch and (
-            (len(curr_batch) + len(p_blocks)) > DEFAULT_BATCH_MAX_BLOCKS
-            or (curr_chars + p_chars) > DEFAULT_BATCH_MAX_CHARS
+        p_ids = {b.get("id") for b in p_blocks if b.get("id")}
+        has_active_stitch_to_p = any(
+            isinstance(cb.get("cross_page_stitch"), dict)
+            and cb["cross_page_stitch"].get("continues_to_block_id") in p_ids
+            for cb in curr_batch
+        )
+        within_stitch_ceiling = (
+            (len(curr_batch) + len(p_blocks)) <= int(DEFAULT_BATCH_MAX_BLOCKS * 1.45)
+            and (curr_chars + p_chars) <= int(DEFAULT_BATCH_MAX_CHARS * 1.45)
+        )
+        if (
+            curr_batch
+            and not (has_active_stitch_to_p and within_stitch_ceiling)
+            and (
+                (len(curr_batch) + len(p_blocks)) > DEFAULT_BATCH_MAX_BLOCKS
+                or (curr_chars + p_chars) > DEFAULT_BATCH_MAX_CHARS
+            )
         ):
             batches_queue.append((batch_idx, f"batch_{batch_idx:03d}.json", list(curr_batch)))
             batch_idx += 1

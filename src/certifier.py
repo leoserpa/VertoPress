@@ -22,7 +22,7 @@ from .pdf_builder import build_translated_pdf
 from .proof_sheet import generate_editorial_proof_sheet
 from .residual_fixer import scan_and_extract_residual_blocks
 from .terminology_harmonizer import analyze_terminology_consistency
-from .title_synchronizer import synchronize_book_titles
+from .title_synchronizer import audit_toc_bookmarks, synchronize_book_titles
 from .tm_store import _atomic_write_json
 from .verifier import audit_project_quality, verify_single_batch
 
@@ -71,7 +71,8 @@ def certify_project(
     terms_res = analyze_terminology_consistency(book_id, auto_harmonize=True)
     comments_res = audit_and_fix_code_comments(book_id, auto_fix=True)
     titles_res = synchronize_book_titles(book_id, auto_fix=True)
-    sort_project_index_pt_br(book_id, skip_if_sorted=True)
+    index_sort_res = sort_project_index_pt_br(book_id, skip_if_sorted=True)
+    toc_qa = audit_toc_bookmarks(book_id)
 
     # Estágio 2: Portão estrito lote a lote (`check-batch` estrito em 100% dos lotes)
     batches_dir = project_dir / "batches"
@@ -113,7 +114,7 @@ def certify_project(
     resolved_out = Path(output_path).resolve() if output_path else None
     reused_existing_pdf = False
     if auto_build:
-        build_res = build_translated_pdf(book_id, output_path=resolved_out)
+        build_res = build_translated_pdf(book_id, output_path=resolved_out, auto_incremental=True)
         compiled_pdf = Path(build_res["output_pdf"])
     else:
         existing_pdf = resolved_out if resolved_out is not None else _resolve_existing_compiled_pdf(project_dir, source_pdf)
@@ -149,6 +150,8 @@ def certify_project(
         proof_sheet_path = proof_res.get("html_proof_sheet")
 
     cqa = audit_res.get("compiled_pdf_qa", {})
+    index_qa = audit_res.get("index_qa", {})
+    untranslated_toc_cnt = int(toc_qa.get("untranslated_bookmarks_count", 0))
     blocking_gates: List[str] = []
     if not batch_files:
         blocking_gates.append("no_batches_found")
@@ -156,6 +159,10 @@ def certify_project(
         blocking_gates.append("batch_verification_failed")
     if img_qa.get("status") != "PASSED" or int(img_qa.get("hard_errors_count", 0)) > 0:
         blocking_gates.append("image_quality_failed")
+    if not allow_residual and untranslated_toc_cnt > 0:
+        blocking_gates.append("untranslated_toc_bookmarks")
+    if index_qa.get("status") in ("UNSORTED", "MISSING_LOCATORS"):
+        blocking_gates.append("unsorted_or_corrupted_index")
     if not allow_residual and extractable_blocks_count > 0:
         blocking_gates.append("extractable_residual_english")
     if not cqa.get("checked"):
@@ -174,6 +181,7 @@ def certify_project(
     titles_synchronized = (
         int(titles_res.get("running_header_updates_count", 0))
         + int(titles_res.get("heading_updates_count", 0))
+        + int(titles_res.get("prose_xref_updates_count", 0))
         + int(titles_res.get("toc_json_updates_count", 0))
     )
 
@@ -193,6 +201,9 @@ def certify_project(
             "batches_passed": len(batch_files) - len(failed_batches),
             "batches_failed": len(failed_batches),
             "missing_translations_count": missing_translations_total,
+            "toc_bookmarks_status": toc_qa.get("status", "NO_TOC"),
+            "untranslated_toc_bookmarks_count": untranslated_toc_cnt,
+            "index_audit_status": index_qa.get("status", "NO_INDEX"),
             "images_rendered": render_res.get("rendered_count", 0),
             "image_collision_alerts_count": render_res.get("collision_alerts_count", 0),
             "image_audit_status": img_qa.get("status", "PASSED"),
@@ -207,11 +218,15 @@ def certify_project(
             "terminology_harmonized_blocks": terms_res.get("harmonized_blocks_count", 0),
             "code_comments_fixed": code_comments_fixed,
             "titles_synchronized": titles_synchronized,
+            "index_sort_status": index_sort_res.get("status", "NO_INDEX_PAGES_FOUND"),
         },
         "repair_queue": {
             "failed_batches": failed_batches,
             "mqm_refine_queue_count": total_mqm_items_count,
             "mqm_refine_queue": all_mqm_items[:150],
+            "untranslated_toc_bookmarks_count": untranslated_toc_cnt,
+            "untranslated_toc_bookmarks": toc_qa.get("untranslated_bookmarks", [])[:40],
+            "index_qa": index_qa,
             "extractable_residual_blocks_count": extractable_blocks_count,
             "extractable_residual_pages": residual_scan.get("extractable_pages", []),
             "extractable_residual_sample": residual_scan.get("sample_blocks", []),

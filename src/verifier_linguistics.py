@@ -523,16 +523,52 @@ def check_cross_reference_consistency(source_text: str, translated_text: str) ->
     return issues
 
 
+_STITCH_DUP_2LETTER_WORDS = {
+    "de", "da", "do", "em", "no", "na", "ao", "os", "as", "um", "se", "ou", "às",
+}
+_MASC_SG_DETERMINERS = {"um", "do", "no", "pelo", "deste", "desse", "neste", "nesse", "este", "esse", "novo", "outro"}
+_FEM_SG_DETERMINERS = {"uma", "da", "na", "pela", "desta", "dessa", "nesta", "nessa", "esta", "essa", "nova", "outra"}
+_COMMON_FEM_SG_NOUNS = {
+    "estrutura", "arquitetura", "estratégia", "carteira", "análise", "métrica", "tabela", "figura",
+    "camada", "política", "janela", "árvore", "rede", "matriz", "lista", "fila", "memória", "taxa",
+    "curva", "função", "abordagem", "etapa", "fase", "regra", "ferramenta", "saída", "entrada",
+}
+_COMMON_MASC_SG_NOUNS = {
+    "arcabouço", "modelo", "sistema", "agente", "fluxo", "banco", "gráfico", "cálculo", "risco",
+    "retorno", "índice", "método", "algoritmo", "vetor", "estado", "conjunto", "processo", "relatório",
+    "parâmetro", "limite", "ambiente", "repositório", "mecanismo", "pipeline",
+}
+
+
+def _is_unambiguously_fem_sg_noun(word_low: str) -> bool:
+    if word_low in _COMMON_FEM_SG_NOUNS:
+        return True
+    if word_low.endswith("s") or len(word_low) < 5:
+        return False
+    if word_low in {"coração", "personagem"}:
+        return False
+    return word_low.endswith(("ção", "são", "dade", "tude", "agem"))
+
+
+def _is_unambiguously_masc_sg_noun(word_low: str) -> bool:
+    if word_low in _COMMON_MASC_SG_NOUNS:
+        return True
+    if word_low.endswith("s") or len(word_low) < 6:
+        return False
+    return word_low.endswith("mento")
+
+
 def check_cross_page_stitch_continuity(
     blocks: List[Dict[str, Any]],
     auto_fix: bool = True,
 ) -> List[Dict[str, Any]]:
     """
-    Valida a continuidade sintática e lexical entre pares de blocos costurados na virada de página
-    (`cross_page_stitch`: `head_on_prev_page` no fim da página N -> `tail_on_next_page` no topo da página N+1):
-    - Detecta e remove automaticamente palavra repetida na fronteira entre a última palavra da página N
-      e a primeira palavra da página N+1 (ex: '...de dados' -> 'dados em produção...').
-    - Verifica se nenhuma das duas metades ficou vazia ou sem tradução.
+    Valida a continuidade sintática e lexical entre pares de blocos costurados na virada de página/coluna
+    (`cross_page_stitch`: `sentence_start_on_prev_page` -> `sentence_end_on_next_page`):
+    - Detecta e remove palavra ou preposição de 2+ letras repetida na fronteira (`de` + `de`, `dados` + `dados`).
+    - Detecta e remove ponto final precoce no fim da página anterior quando o original não encerrava sentença.
+    - Detecta e corrige inicial maiúscula indevida no meio da frase continuada na página seguinte (preservando nomes próprios).
+    - Sinaliza discordância de gênero entre artigo/determinante no fim da página N e substantivo no topo da página N+1.
     """
     by_id: Dict[str, Dict[str, Any]] = {b["id"]: b for b in blocks if b.get("id")}
     warnings: List[Dict[str, Any]] = []
@@ -552,34 +588,110 @@ def check_cross_page_stitch_continuity(
 
         t1 = (b.get("translated_text") or "").strip()
         t2 = (next_b.get("translated_text") or "").strip()
-        if not t1 or not t2:
+        if not t1 or not t2 or t1 in ("[REMOVE_WATERMARK]", "[REDACT_ONLY]") or t2 in ("[REMOVE_WATERMARK]", "[REDACT_ONLY]"):
             warnings.append({
                 "head_id": b["id"],
                 "tail_id": next_b["id"],
+                "kind": "missing_half",
+                "auto_fixed": False,
                 "issue": "Uma das metades da frase dividida entre páginas está sem tradução.",
             })
             continue
 
+        s1_plain = re.sub(r"<[^>]+>", "", str(b.get("source_text") or "")).strip()
+        s2_plain = re.sub(r"<[^>]+>", "", str(next_b.get("source_text") or "")).strip()
+
+        # 1) Ponto final precoce no bloco anterior (quando o inglês não terminava frase e a continuação segue a mesma oração)
+        t1_plain = re.sub(r"<[^>]+>", "", t1).strip()
+        if (
+            s1_plain
+            and not s1_plain.endswith((".", "!", "?", ":", ";"))
+            and t1_plain.endswith(".")
+            and not t1_plain.endswith("...")
+            and (not s2_plain or s2_plain[0].islower())
+        ):
+            if auto_fix:
+                t1 = re.sub(r"\.(?=(?:</[^>]+>)*\s*$)", "", t1, count=1).strip()
+                b["translated_text"] = t1
+            warnings.append({
+                "head_id": b["id"],
+                "tail_id": next_b["id"],
+                "kind": "premature_terminal_period",
+                "auto_fixed": auto_fix,
+                "issue": f"Ponto final precoce no fim de {b['id']} antes da continuação em {next_b['id']}.",
+            })
+
+        # 2) Palavra ou preposição repetida na fronteira (`de` + `de`, `em` + `em`, `dados` + `dados`)
         w1_list = re.sub(r"<[^>]+>", "", t1).split()
         w2_list = re.sub(r"<[^>]+>", "", t2).split()
         if w1_list and w2_list:
             last_w = w1_list[-1].strip(".,;:!?\"'“”()").lower()
             first_w = w2_list[0].strip(".,;:!?\"'“”()").lower()
-            if len(last_w) >= 3 and last_w == first_w:
+            if (len(last_w) >= 3 or last_w in _STITCH_DUP_2LETTER_WORDS) and last_w == first_w:
                 if auto_fix:
-                    # Remove a palavra duplicada do início da página seguinte
-                    next_b["translated_text"] = re.sub(
-                        rf"^\s*{re.escape(w2_list[0])}\s+",
-                        "",
+                    t2 = re.sub(
+                        rf"^(\s*(?:<[^>]+>\s*)*){re.escape(w2_list[0])}\s+",
+                        r"\1",
                         t2,
                         count=1,
                     )
+                    next_b["translated_text"] = t2
+                    w2_list = re.sub(r"<[^>]+>", "", t2).split()
                 warnings.append({
                     "head_id": b["id"],
                     "tail_id": next_b["id"],
+                    "kind": "duplicate_boundary_word",
                     "duplicate_boundary_word": last_w,
                     "auto_fixed": auto_fix,
                     "issue": f"Palavra repetida '{last_w}' na virada entre {b['id']} e {next_b['id']}.",
+                })
+
+        # 3) Inicial maiúscula indevida no meio da frase continuada na página seguinte
+        t1_plain_now = re.sub(r"<[^>]+>", "", t1).strip()
+        if (
+            w2_list
+            and t1_plain_now
+            and not t1_plain_now.endswith((".", "!", "?", ":"))
+            and (not s2_plain or s2_plain[0].islower())
+        ):
+            raw_first_tok = w2_list[0].strip("(\"“'‘[")
+            if re.match(r"^[A-ZÀ-Ý][a-zà-ÿ]{2,}$", raw_first_tok):
+                src_cap_words = set(re.findall(r"\b[A-Z][A-Za-z0-9_]+\b", f"{s1_plain} {s2_plain}"))
+                if raw_first_tok not in src_cap_words and not t2.lstrip().startswith(("<c ", "<m ", "<code>")):
+                    lowered_tok = raw_first_tok[0].lower() + raw_first_tok[1:]
+                    if auto_fix:
+                        t2 = re.sub(
+                            rf"^(\s*(?:<[^>]+>\s*)*[\"“'‘(\[]*){re.escape(raw_first_tok)}\b",
+                            rf"\1{lowered_tok}",
+                            t2,
+                            count=1,
+                        )
+                        next_b["translated_text"] = t2
+                        w2_list = re.sub(r"<[^>]+>", "", t2).split()
+                    warnings.append({
+                        "head_id": b["id"],
+                        "tail_id": next_b["id"],
+                        "kind": "spurious_mid_sentence_caps",
+                        "auto_fixed": auto_fix,
+                        "issue": f"Inicial maiúscula indevida '{raw_first_tok}' na continuação de frase em {next_b['id']}.",
+                    })
+
+        # 4) Discordância de gênero entre determinante final de t1 e substantivo inicial de t2
+        if w1_list and w2_list:
+            det_low = w1_list[-1].strip(".,;:!?\"'“”()").lower()
+            noun_low = w2_list[0].strip(".,;:!?\"'“”()").lower()
+            if (det_low in _MASC_SG_DETERMINERS and _is_unambiguously_fem_sg_noun(noun_low)) or (
+                det_low in _FEM_SG_DETERMINERS and _is_unambiguously_masc_sg_noun(noun_low)
+            ):
+                warnings.append({
+                    "head_id": b["id"],
+                    "tail_id": next_b["id"],
+                    "kind": "gender_number_mismatch",
+                    "auto_fixed": False,
+                    "issue": (
+                        f"Discordância gramatical na virada de página entre '{w1_list[-1]}' ({b['id']}) "
+                        f"e '{w2_list[0]}' ({next_b['id']})."
+                    ),
                 })
 
     return warnings

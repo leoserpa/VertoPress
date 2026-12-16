@@ -331,6 +331,7 @@ def cmd_build(args: argparse.Namespace) -> None:
             only_pages=only_pages,
             bilingual=bilingual,
             theme=theme,
+            auto_incremental=not bool(getattr(args, "full", False)) and only_pages is None,
         )
 
     # 4. Portão rápido pós-build em modo compilador (inclusive em builds incrementais `--pages`)
@@ -892,6 +893,7 @@ def main() -> None:
     p_bld.add_argument("--chunk-size", type=int, default=0, help="Compila livros longos em blocos seguros de N páginas com salvamento intermediário (ex: 100)")
     p_bld.add_argument("--bilingual", action="store_true", help="Gera também a Edição de Estudo Bilíngue Vetorial Lado a Lado (EN + PT-BR)")
     p_bld.add_argument("--theme", default=None, choices=["default", "sepia"], help="Tema opcional de leitura confortável (ex: 'sepia')")
+    p_bld.add_argument("--full", action="store_true", help="Força recompilação completa de todas as páginas, ignorando o cache incremental automático por hash de página")
     p_bld.add_argument("--strict", action="store_true", help="Retorna código de saída 1 se o portão pós-build detectar colisões de glifos, invasão de margem ou caixas mistas EN+PT-BR")
     p_bld.set_defaults(func=cmd_build)
 

@@ -28,6 +28,59 @@ _PREFIX_PT_RE = re.compile(
 _TRAILING_PAGE_RE = re.compile(r"^(.*?\S)([\s\u2002\u2003.]+\d{1,4})$")
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 
+_STANDARD_TOC_BOOKMARKS_PT: Dict[str, str] = {
+    "cover": "Capa",
+    "title page": "Folha de rosto",
+    "copyright": "Direitos autorais",
+    "contents": "Sumário",
+    "table of contents": "Sumário",
+    "brief contents": "Sumário resumido",
+    "preface": "Prefácio",
+    "foreword": "Apresentação",
+    "acknowledgments": "Agradecimentos",
+    "acknowledgements": "Agradecimentos",
+    "about the author": "Sobre o autor",
+    "about the authors": "Sobre os autores",
+    "about the reviewers": "Sobre os revisores",
+    "about this book": "Sobre este livro",
+    "introduction": "Introdução",
+    "summary": "Resumo",
+    "conclusion": "Conclusão",
+    "appendix": "Apêndice",
+    "appendices": "Apêndices",
+    "references": "Referências",
+    "bibliography": "Bibliografia",
+    "glossary": "Glossário",
+    "index": "Índice",
+}
+
+_STRUCT_TOC_WORD_MAP: Dict[str, str] = {
+    "part": "Parte",
+    "chapter": "Capítulo",
+    "appendix": "Apêndice",
+    "section": "Seção",
+}
+
+_EN_PROSE_SECTION_XREF_RE = re.compile(
+    r"\b(?:section|chapter)\s+(?:<i>([^<]{8,100})</i>|[“\"]([^”\"]{8,100})[”\"])",
+    re.IGNORECASE,
+)
+_PT_PROSE_SECTION_XREF_RE = re.compile(
+    r"\b(?:seção|capítulo)\s+(?:(<i>)([^<]{6,120})(</i>)|([“\"])([^”\"]{6,120})([”\"]))",
+    re.IGNORECASE,
+)
+
+
+def _translate_structural_toc_prefix_en_to_pt(pre_en: str) -> str:
+    if not pre_en:
+        return ""
+    return re.sub(
+        r"^(part|chapter|appendix|section)\b",
+        lambda m: _STRUCT_TOC_WORD_MAP.get(m.group(1).lower(), m.group(1)),
+        pre_en,
+        flags=re.IGNORECASE,
+    )
+
 
 def _strip_tags(text: str) -> str:
     return _HTML_TAG_RE.sub("", text or "").strip()
@@ -83,7 +136,7 @@ def synchronize_book_titles(
     for item in toc_entries:
         _, core_en, _ = _split_title_affixes(item.get("title_en", ""), is_pt=False)
         k = _norm_en_key(core_en)
-        if len(k) >= 10:
+        if len(k) >= 4:
             toc_en_keys.add(k)
 
     heading_candidates: Dict[str, List[str]] = {}
@@ -101,9 +154,6 @@ def synchronize_book_titles(
             trn_raw = (b.get("translated_text") or "").strip()
             if not src_raw or not trn_raw or trn_raw in ("[REMOVE_WATERMARK]", "[REDACT_ONLY]"):
                 continue
-            if "<" in trn_raw:
-                # Mantém blocos com formatação HTML inline intocados para não perder spans coloridos
-                continue
 
             role = b.get("context_hint", {}).get("layout_role", "")
             y0 = float(b.get("bbox", [0, 100, 0, 100])[1])
@@ -116,7 +166,7 @@ def synchronize_book_titles(
 
             _, core_en, _ = _split_title_affixes(src_raw, is_pt=False)
             k = _norm_en_key(core_en)
-            if len(k) < 10:
+            if len(k) < 10 and k not in toc_en_keys:
                 continue
 
             pre_pt, core_pt, _ = _split_title_affixes(trn_raw, is_pt=True)
@@ -125,21 +175,25 @@ def synchronize_book_titles(
 
             if is_rh:
                 running_header_candidates.setdefault(k, Counter())[core_pt] += 1
-                budget_core = max(12, int(b.get("target_char_budget", len(trn_raw))) - len(pre_pt))
+                budget_core = max(12, int(b.get("target_char_budget", len(_strip_tags(trn_raw)))) - len(pre_pt))
                 min_running_budget[k] = min(min_running_budget.get(k, 999), budget_core)
             elif is_hd:
                 heading_candidates.setdefault(k, []).append(core_pt)
 
-    # 2. Determina o título PT-BR canônico para cada chave inglesa que aparece em cabeçalhos correntes ou TOC
+    # 2. Determina o título PT-BR canônico para cada chave inglesa que aparece em cabeçalhos, headings ou TOC
     canonical_map: Dict[str, str] = {}
-    all_keys = set(running_header_candidates.keys()) | (toc_en_keys & set(heading_candidates.keys()))
+    all_keys = (
+        set(running_header_candidates.keys())
+        | set(heading_candidates.keys())
+        | (toc_en_keys & set(heading_candidates.keys()))
+    )
 
     toc_pt_by_key: Dict[str, str] = {}
     for item in toc_entries:
         _, core_en, _ = _split_title_affixes(item.get("title_en", ""), is_pt=False)
         _, core_pt, _ = _split_title_affixes(item.get("title_pt_br", ""), is_pt=True)
         k = _norm_en_key(core_en)
-        if len(k) >= 10 and core_pt:
+        if len(k) >= 4 and core_pt:
             toc_pt_by_key[k] = core_pt
 
     for k in all_keys:
@@ -167,9 +221,10 @@ def synchronize_book_titles(
         if chosen:
             canonical_map[k] = chosen
 
-    # 3. Audita e (se auto_fix=True) sincroniza cabeçalhos correntes, headings e toc.json
+    # 3. Audita e (se auto_fix=True) sincroniza cabeçalhos correntes, headings, citações de seção na prosa e toc.json
     running_header_updates: List[Dict[str, Any]] = []
     heading_updates: List[Dict[str, Any]] = []
+    prose_xref_updates: List[Dict[str, Any]] = []
     toc_json_updates: List[Dict[str, Any]] = []
     affected_pages = set()
 
@@ -179,7 +234,7 @@ def synchronize_book_titles(
         for b in bdata.get("blocks", []):
             src_raw = (b.get("source_text") or "").strip()
             trn_raw = (b.get("translated_text") or "").strip()
-            if not src_raw or not trn_raw or "<" in trn_raw:
+            if not src_raw or not trn_raw or trn_raw in ("[REMOVE_WATERMARK]", "[REDACT_ONLY]"):
                 continue
             page = int(b.get("page", 1))
             if max_book_page > 20 and page <= 12:
@@ -191,7 +246,44 @@ def synchronize_book_titles(
             fsize = float(b.get("font_size", 10.0))
             is_rh = (role == "running_header") or (y0 < 46.0 and int(b.get("orig_line_count", 1)) == 1 and fsize <= 9.5)
             is_hd = (role == "heading") or (not is_rh and 11.5 <= fsize <= 26.0 and int(b.get("orig_line_count", 1)) <= 2)
+
             if not (is_rh or is_hd):
+                if b.get("type") == "PROSE":
+                    en_xrefs = list(_EN_PROSE_SECTION_XREF_RE.finditer(src_raw))
+                    pt_xrefs = list(_PT_PROSE_SECTION_XREF_RE.finditer(trn_raw))
+                    if len(en_xrefs) == 1 and len(pt_xrefs) == 1:
+                        en_m = en_xrefs[0]
+                        en_cited = _strip_tags((en_m.group(1) or en_m.group(2) or "").strip())
+                        k_xr = _norm_en_key(en_cited)
+                        if k_xr in canonical_map:
+                            target_xr_pt = canonical_map[k_xr]
+                            pt_m = pt_xrefs[0]
+                            grp_idx = 2 if pt_m.group(2) is not None else 5
+                            cur_xr_pt = pt_m.group(grp_idx) or ""
+                            if (
+                                cur_xr_pt.strip()
+                                and "<" not in cur_xr_pt
+                                and cur_xr_pt.strip() != target_xr_pt
+                            ):
+                                t_start, t_end = pt_m.span(grp_idx)
+                                cand_trn = f"{trn_raw[:t_start]}{target_xr_pt}{trn_raw[t_end:]}"
+                                budget = int(b.get("target_char_budget") or len(_strip_tags(trn_raw)))
+                                if len(_strip_tags(cand_trn)) <= max(len(_strip_tags(trn_raw)) + 8, budget + 12):
+                                    prose_xref_updates.append({
+                                        "batch": bp.name,
+                                        "id": b.get("id", ""),
+                                        "page": page,
+                                        "cited_en": en_cited,
+                                        "before": cur_xr_pt,
+                                        "after": target_xr_pt,
+                                    })
+                                    affected_pages.add(page)
+                                    if auto_fix:
+                                        b["translated_text"] = cand_trn
+                                        modified = True
+                continue
+
+            if "<" in trn_raw:
                 continue
 
             _, core_en, _ = _split_title_affixes(src_raw, is_pt=False)
@@ -230,21 +322,53 @@ def synchronize_book_titles(
         if auto_fix and modified:
             bp.write_text(json.dumps(bdata, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    # Sincroniza toc.json (favoritos do PDF) com o título canônico do capítulo/seção
+    # Sincroniza e auto-preenche toc.json (favoritos laterais do PDF) com o título canônico do capítulo/seção
     toc_modified = False
     for item in toc_entries:
-        _, core_en, _ = _split_title_affixes(item.get("title_en", ""), is_pt=False)
-        k = _norm_en_key(core_en)
-        if k not in canonical_map:
+        raw_en = (item.get("title_en") or "").strip()
+        if not raw_en:
             continue
-        target_core_pt = canonical_map[k]
-        cur_title_pt = item.get("title_pt_br", "")
+        cur_title_pt = (item.get("title_pt_br") or "").strip()
+        full_en_key = _norm_en_key(_strip_tags(raw_en))
+        if not cur_title_pt and full_en_key in _STANDARD_TOC_BOOKMARKS_PT:
+            new_toc_pt = _STANDARD_TOC_BOOKMARKS_PT[full_en_key]
+            toc_json_updates.append({
+                "page": item.get("page"),
+                "title_en": raw_en,
+                "before": "",
+                "after": new_toc_pt,
+            })
+            if auto_fix:
+                item["title_pt_br"] = new_toc_pt
+                toc_modified = True
+            continue
+
+        pre_en, core_en, suf_en = _split_title_affixes(raw_en, is_pt=False)
+        k = _norm_en_key(core_en)
+        target_core_pt = canonical_map.get(k) or (_STANDARD_TOC_BOOKMARKS_PT.get(k) if not cur_title_pt else None)
+        if not target_core_pt:
+            continue
+
+        if not cur_title_pt:
+            pre_pt = _translate_structural_toc_prefix_en_to_pt(pre_en)
+            new_toc_pt = f"{pre_pt}{target_core_pt}{suf_en}".strip()
+            toc_json_updates.append({
+                "page": item.get("page"),
+                "title_en": raw_en,
+                "before": "",
+                "after": new_toc_pt,
+            })
+            if auto_fix:
+                item["title_pt_br"] = new_toc_pt
+                toc_modified = True
+            continue
+
         pre_pt, cur_core_pt, suf_pt = _split_title_affixes(cur_title_pt, is_pt=True)
         if cur_core_pt and cur_core_pt.lower() != target_core_pt.lower():
             new_toc_pt = f"{pre_pt}{target_core_pt}{suf_pt}"
             toc_json_updates.append({
                 "page": item.get("page"),
-                "title_en": item.get("title_en"),
+                "title_en": raw_en,
                 "before": cur_title_pt,
                 "after": new_toc_pt,
             })
@@ -262,8 +386,86 @@ def synchronize_book_titles(
         "running_header_updates": running_header_updates,
         "heading_updates_count": len(heading_updates),
         "heading_updates": heading_updates,
+        "prose_xref_updates_count": len(prose_xref_updates),
+        "prose_xref_updates": prose_xref_updates,
         "toc_json_updates_count": len(toc_json_updates),
         "toc_json_updates": toc_json_updates,
         "affected_pages": sorted(affected_pages),
         "auto_fixed": auto_fix,
+    }
+
+
+def audit_toc_bookmarks(book_id: str) -> Dict[str, Any]:
+    """
+    Audita `work/<book_id>/toc.json` para impedir que marcadores clicáveis laterais (Bookmarks) do PDF
+    fiquem vazios (caindo silenciosamente para `title_en` no `pdf_builder.py`) ou em eco de inglês.
+    """
+    from .glossary_enforcer import build_or_load_glossary
+    from .lang_detector import detect_residual_english
+
+    project_dir = WORK_DIR / book_id
+    toc_path = project_dir / "toc.json"
+    if not toc_path.is_file():
+        return {
+            "has_toc": False,
+            "status": "NO_TOC",
+            "total_bookmarks": 0,
+            "untranslated_bookmarks_count": 0,
+            "untranslated_bookmarks": [],
+        }
+
+    try:
+        toc_entries = json.loads(toc_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        toc_entries = []
+    if not toc_entries:
+        return {
+            "has_toc": False,
+            "status": "NO_TOC",
+            "total_bookmarks": 0,
+            "untranslated_bookmarks_count": 0,
+            "untranslated_bookmarks": [],
+        }
+
+    glossary = build_or_load_glossary(project_dir) if project_dir.is_dir() else {}
+    keep_en = list(glossary.get("keep_in_english", [])) if isinstance(glossary, dict) else []
+    keep_en_keys = {_norm_en_key(x) for x in keep_en}
+
+    untranslated: List[Dict[str, Any]] = []
+    for idx, item in enumerate(toc_entries):
+        t_en = _strip_tags(str(item.get("title_en") or "")).strip()
+        t_pt = _strip_tags(str(item.get("title_pt_br") or "")).strip()
+        if not t_en or not any(ch.isalpha() for ch in t_en):
+            continue
+        k_en = _norm_en_key(t_en)
+        if k_en in keep_en_keys:
+            continue
+        if not t_pt:
+            untranslated.append({
+                "index": idx,
+                "page": item.get("page"),
+                "title_en": t_en,
+                "title_pt_br": "",
+                "reason": "empty_title_pt_br",
+            })
+            continue
+        if _norm_en_key(t_pt) == k_en:
+            has_en_struct_word = bool(re.match(r"^(?:part|chapter|appendix|section)\s+\w+", t_en, re.IGNORECASE))
+            is_std_en = k_en in _STANDARD_TOC_BOOKMARKS_PT
+            res_hit = detect_residual_english(t_en, t_pt, keep_in_english=keep_en)
+            if has_en_struct_word or is_std_en or res_hit is not None:
+                untranslated.append({
+                    "index": idx,
+                    "page": item.get("page"),
+                    "title_en": t_en,
+                    "title_pt_br": t_pt,
+                    "reason": "english_echo_in_bookmark",
+                })
+
+    return {
+        "has_toc": True,
+        "status": "PASSED" if not untranslated else "FAILED",
+        "total_bookmarks": len(toc_entries),
+        "untranslated_bookmarks_count": len(untranslated),
+        "untranslated_bookmarks": untranslated,
     }

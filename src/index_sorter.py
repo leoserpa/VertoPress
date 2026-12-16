@@ -135,7 +135,12 @@ def _parse_two_column_index_entries(
                     total_right_cnt += 1
         parsed_pages.append((pnum, headers_footers, body, pw, ph))
 
-    is_single_col = (total_right_cnt == 0) or (total_right_cnt < max(4, int(total_left_cnt * 0.12)))
+    min_right_col_blocks = (
+        max(2, int(total_left_cnt * 0.35))
+        if (total_left_cnt + total_right_cnt) < 12
+        else max(4, int(total_left_cnt * 0.12))
+    )
+    is_single_col = (total_right_cnt == 0) or (total_right_cnt < min_right_col_blocks)
     num_cols = 1 if is_single_col else 2
 
     for pnum, headers_footers, body, pw, ph in parsed_pages:
@@ -601,4 +606,107 @@ def sort_project_index_pt_br(
         "total_subentries": sum(len(e.get("subs", [])) for e in sorted_entries),
         "letters": letters,
         "overflow_items": overflow_cnt,
+    }
+
+
+def audit_project_index_order_pt_br(
+    blocks: List[Dict[str, Any]],
+    index_pages: Optional[List[int]] = None,
+) -> Dict[str, Any]:
+    """
+    Audita páginas de Índice Remissivo no fim do livro para garantir que:
+    1. As entradas principais traduzidas estão em ordem alfabética A-Z do Português do Brasil (e não na ordem do inglês);
+    2. Entradas folhas não perderam seus números localizadores de página durante a tradução.
+    """
+    target_pages = sorted(index_pages) if index_pages else detect_index_pages(blocks)
+    if not target_pages:
+        return {
+            "has_index": False,
+            "status": "NO_INDEX",
+            "index_pages": [],
+            "main_entries_count": 0,
+            "out_of_order_count": 0,
+            "missing_locators_count": 0,
+            "out_of_order_sample": [],
+            "missing_locators_sample": [],
+        }
+
+    target_set = set(target_pages)
+    idx_blocks = [b for b in blocks if int(b.get("page", 1)) in target_set]
+    untranslated_cnt = sum(
+        1
+        for b in idx_blocks
+        if not (b.get("translated_text") and str(b.get("translated_text")).strip())
+    )
+    if untranslated_cnt > 0:
+        return {
+            "has_index": True,
+            "status": "UNTRANSLATED",
+            "index_pages": target_pages,
+            "untranslated_blocks_count": untranslated_cnt,
+            "main_entries_count": 0,
+            "out_of_order_count": 0,
+            "missing_locators_count": 0,
+            "out_of_order_sample": [],
+            "missing_locators_sample": [],
+        }
+
+    blocks_by_page: Dict[int, List[Dict[str, Any]]] = {}
+    for b in idx_blocks:
+        blocks_by_page.setdefault(int(b.get("page", 1)), []).append(b)
+
+    entries, _ = _parse_two_column_index_entries(blocks_by_page, target_pages)
+    out_of_order: List[Dict[str, Any]] = []
+    missing_locators: List[Dict[str, Any]] = []
+
+    max_rank: Optional[Tuple[int, str, str]] = None
+    max_text = ""
+    for ent in entries:
+        plain_trn = _STRIP_HTML_RE.sub("", str(ent.get("text") or "")).strip()
+        plain_src = _STRIP_HTML_RE.sub("", str(ent.get("source_text") or "")).strip()
+        if not plain_trn:
+            continue
+        # Remove sufixo de números de página da chave de comparação alfabética do termo principal
+        term_only = re.split(r",\s*\d", plain_trn, maxsplit=1)[0].strip()
+        bkt = pt_br_bucket_letter(term_only or plain_trn)
+        skey = pt_br_sort_key(term_only or plain_trn)
+        rank = (0 if bkt == "#" else 1, bkt, skey)
+        if max_rank is not None and rank < max_rank:
+            out_of_order.append({
+                "entry": plain_trn[:80],
+                "bucket": bkt,
+                "placed_after": max_text[:80],
+            })
+        else:
+            max_rank = rank
+            max_text = plain_trn
+
+        if (
+            not ent.get("subs")
+            and plain_src
+            and not re.search(r"\b(?:see|ver|veja)\b", f"{plain_src} {plain_trn}", re.IGNORECASE)
+            and re.search(r"\b\d{1,4}\b", plain_src)
+            and not re.search(r"\b\d{1,4}\b", plain_trn)
+        ):
+            missing_locators.append({
+                "source_text": plain_src[:80],
+                "translated_text": plain_trn[:80],
+            })
+
+    if not out_of_order and not missing_locators:
+        status = "PASSED"
+    elif out_of_order:
+        status = "UNSORTED"
+    else:
+        status = "MISSING_LOCATORS"
+
+    return {
+        "has_index": True,
+        "status": status,
+        "index_pages": target_pages,
+        "main_entries_count": len(entries),
+        "out_of_order_count": len(out_of_order),
+        "missing_locators_count": len(missing_locators),
+        "out_of_order_sample": out_of_order[:15],
+        "missing_locators_sample": missing_locators[:15],
     }

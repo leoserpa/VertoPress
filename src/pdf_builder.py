@@ -1,4 +1,5 @@
 """Reconstrutor de PDF: remove texto original preservando gráficos, substitui imagens e aplica tipografia PT-BR."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -59,6 +60,98 @@ from .pdf_postprocess import (
 )
 
 
+_FINGERPRINT_BLOCK_KEYS: Tuple[str, ...] = (
+    "id",
+    "type",
+    "bbox",
+    "redact_bbox",
+    "source_text",
+    "translated_text",
+    "font_size",
+    "font_category",
+    "bold",
+    "italic",
+    "color",
+    "align",
+    "line_height",
+    "first_line_indent",
+    "dir",
+    "origin",
+    "skip_redact",
+    "erase_vector_drawings",
+    "erase_rect",
+    "index_letter_rule",
+    "table_col_bounds",
+    "circular_arc",
+    "vector_fraction",
+    "rotation",
+    "protected_tokens",
+)
+
+
+def _compute_project_page_fingerprints(
+    project_dir: Path,
+    source_pdf: Path,
+    total_pages: int,
+    all_blocks: List[Dict[str, Any]],
+    theme: Optional[str] = None,
+) -> Tuple[str, str, Dict[str, str]]:
+    """
+    Calcula o hash SHA-256 determinístico de cada página (`1..total_pages`) combinando todos os blocos
+    traduzidos daquela página e o SHA-256 real dos arquivos PNG renderizados em `images_manifest.json`.
+    Retorna `(source_theme_sig, toc_sig, page_fingerprints)`.
+    """
+    theme_norm = (theme or "default").strip().lower()
+    src_stat = source_pdf.stat()
+    source_theme_sig = f"{src_stat.st_size}:{src_stat.st_mtime_ns}:{theme_norm}"
+
+    toc_path = project_dir / "toc.json"
+    toc_sig = hashlib.sha256(toc_path.read_bytes()).hexdigest()[:24] if toc_path.is_file() else ""
+
+    images_dir = project_dir / "images"
+    im_path = images_dir / "images_manifest.json"
+    imgs_by_page: Dict[int, List[Any]] = {}
+    img_hash_cache: Dict[str, str] = {}
+    if im_path.is_file():
+        try:
+            im_data = json.loads(im_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            im_data = {}
+        for entry in im_data.get("images", []):
+            if not entry.get("has_translatable_text"):
+                continue
+            tfile = str(entry.get("translated_file") or "")
+            file_digest = ""
+            if tfile:
+                if tfile not in img_hash_cache:
+                    tpath = images_dir / tfile
+                    img_hash_cache[tfile] = (
+                        hashlib.sha256(tpath.read_bytes()).hexdigest()[:20]
+                        if tpath.is_file()
+                        else "missing"
+                    )
+                file_digest = img_hash_cache[tfile]
+            rec = [int(entry.get("xref", 0)), tfile, file_digest]
+            for p_raw in entry.get("pages") or []:
+                imgs_by_page.setdefault(int(p_raw), []).append(rec)
+
+    by_page: Dict[int, List[Dict[str, Any]]] = {}
+    for blk in all_blocks:
+        by_page.setdefault(int(blk.get("page", 1)), []).append(blk)
+
+    page_fps: Dict[str, str] = {}
+    for pnum in range(1, max(1, int(total_pages)) + 1):
+        p_blks = [
+            {k: b.get(k) for k in _FINGERPRINT_BLOCK_KEYS if k in b}
+            for b in by_page.get(pnum, [])
+        ]
+        payload = {"blocks": p_blks, "images": sorted(imgs_by_page.get(pnum, []))}
+        raw_bytes = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        page_fps[str(pnum)] = hashlib.sha256(raw_bytes).hexdigest()[:24]
+
+    return source_theme_sig, toc_sig, page_fps
+
+
 def build_translated_pdf(
     book_id: str,
     output_path: Optional[Path] = None,
@@ -66,6 +159,7 @@ def build_translated_pdf(
     bilingual: bool = False,
     theme: Optional[str] = None,
     write_build_report: bool = True,
+    auto_incremental: bool = False,
 ) -> Dict[str, Any]:
     """
     Reconstrói o PDF completo traduzido para Português do Brasil (ou reconstrói incrementalmente apenas
@@ -96,8 +190,70 @@ def build_translated_pdf(
 
     only_pages_set = set(only_pages) if only_pages else None
     incremental_mode = False
+    auto_inc_triggered = False
     src_doc_for_incremental = None
     orig_page_labels: List[Dict[str, Any]] = []
+
+    preloaded_blocks: Optional[List[Dict[str, Any]]] = None
+    precomputed_sigs: Optional[Tuple[str, str, Dict[str, str]]] = None
+    total_src_pages = int(manifest.get("total_pages", end_p) or end_p)
+    prev_report: Optional[Dict[str, Any]] = None
+    brep_file = project_dir / "build_report.json"
+    if (auto_incremental or write_build_report) and brep_file.is_file():
+        try:
+            prev_report = json.loads(brep_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            prev_report = None
+
+    if (
+        auto_incremental
+        and only_pages_set is None
+        and not is_partial
+        and output_path.is_file()
+        and output_path.stat().st_size > 0
+        and isinstance(prev_report, dict)
+    ):
+        preloaded_blocks = load_all_project_blocks(book_id)
+        precomputed_sigs = _compute_project_page_fingerprints(
+            project_dir, source_pdf, total_src_pages, preloaded_blocks, theme=theme
+        )
+        source_theme_sig, toc_sig, current_page_fps = precomputed_sigs
+        prev_out_raw = str(prev_report.get("output_pdf") or "")
+        prev_fps = prev_report.get("page_fingerprints")
+        same_target = bool(prev_out_raw and Path(prev_out_raw).resolve() == output_path.resolve())
+        same_size = int(prev_report.get("output_pdf_size", -1)) == int(output_path.stat().st_size)
+        same_sig = prev_report.get("source_theme_sig") == source_theme_sig
+        if same_target and same_size and same_sig and isinstance(prev_fps, dict) and len(prev_fps) == len(current_page_fps):
+            dirty_pages = sorted(
+                int(p_str)
+                for p_str, fp in current_page_fps.items()
+                if prev_fps.get(p_str) != fp
+            )
+            bilingual_ok = (not bilingual) or bool(
+                prev_report.get("bilingual_pdf") and Path(str(prev_report["bilingual_pdf"])).is_file()
+            )
+            if not dirty_pages and prev_report.get("toc_sig") == toc_sig and bilingual_ok:
+                tm_total_entries = update_tm_cache(preloaded_blocks, pdf_stem=source_pdf.stem)
+                noop_report = {
+                    **prev_report,
+                    "book_id": book_id,
+                    "output_pdf": str(output_path),
+                    "incremental": True,
+                    "auto_incremental": True,
+                    "auto_incremental_noop": True,
+                    "only_pages": [],
+                    "replaced_images_count": 0,
+                    "tm_cache_entries": tm_total_entries,
+                }
+                if write_build_report:
+                    brep_file.write_text(json.dumps(noop_report, indent=2, ensure_ascii=False), encoding="utf-8")
+                return noop_report
+            if not dirty_pages and prev_report.get("toc_sig") != toc_sig:
+                only_pages_set = {1}
+                auto_inc_triggered = True
+            elif 1 <= len(dirty_pages) <= max(1, int(len(current_page_fps) * 0.75)):
+                only_pages_set = set(dirty_pages)
+                auto_inc_triggered = True
 
     if only_pages_set and not is_partial:
         if not output_path.exists() or output_path.stat().st_size == 0:
@@ -222,7 +378,7 @@ def build_translated_pdf(
                             pymupdf.TOOLS.store_shrink(100)
 
         # 2. Agrupa blocos de texto por página e atualiza o cache de Memória de Tradução deste livro
-        all_blocks = load_all_project_blocks(book_id)
+        all_blocks = preloaded_blocks if preloaded_blocks is not None else load_all_project_blocks(book_id)
         tm_total_entries = update_tm_cache(all_blocks, pdf_stem=source_pdf.stem)
         blocks_by_page: Dict[int, List[Dict[str, Any]]] = {}
         for b in all_blocks:
@@ -604,16 +760,47 @@ def build_translated_pdf(
         build_bilingual_study_pdf(source_pdf, output_path, output_path=bi_out, start_page=start_p)
         bilingual_pdf_path = str(bi_out)
 
-    build_report = {
+    source_theme_sig = ""
+    toc_sig = ""
+    saved_fps: Dict[str, str] = {}
+    if write_build_report:
+        source_theme_sig, toc_sig, current_page_fps = (
+            precomputed_sigs
+            if precomputed_sigs is not None
+            else _compute_project_page_fingerprints(
+                project_dir, source_pdf, total_src_pages, all_blocks, theme=theme
+            )
+        )
+        saved_fps = dict(current_page_fps)
+        if (
+            incremental_mode
+            and only_pages_set
+            and isinstance(prev_report, dict)
+            and isinstance(prev_report.get("page_fingerprints"), dict)
+            and prev_report.get("source_theme_sig") == source_theme_sig
+        ):
+            merged_fps = dict(prev_report["page_fingerprints"])
+            for p_upd in only_pages_set:
+                p_key = str(p_upd)
+                if p_key in current_page_fps:
+                    merged_fps[p_key] = current_page_fps[p_key]
+            saved_fps = merged_fps
+
+    build_report: Dict[str, Any] = {
         "book_id": book_id,
         "output_pdf": str(output_path),
+        "output_pdf_size": int(output_path.stat().st_size) if output_path.is_file() else 0,
         "bilingual_pdf": bilingual_pdf_path,
         "incremental": incremental_mode,
+        "auto_incremental": auto_inc_triggered,
         "only_pages": sorted(only_pages_set) if only_pages_set else None,
         "replaced_images_count": replaced_images_count,
         "updated_toc_entries": updated_toc_count,
         "tm_cache_entries": tm_total_entries,
         "typeset_stats": typeset_stats,
+        "source_theme_sig": source_theme_sig,
+        "toc_sig": toc_sig,
+        "page_fingerprints": saved_fps,
     }
     if write_build_report:
         (project_dir / "build_report.json").write_text(

@@ -84,8 +84,10 @@ def verify_project(
     total_blocks = 0
     translated_blocks = 0
 
+    loaded_batches: List[Tuple[Path, Dict[str, Any]]] = []
     for batch_path in sorted(batches_dir.glob("batch_*.json")):
         b_data = json.loads(batch_path.read_text(encoding="utf-8"))
+        loaded_batches.append((batch_path, b_data))
         modified = False
         for blk in b_data.get("blocks", []):
             total_blocks += 1
@@ -220,8 +222,20 @@ def verify_project(
                 _save_page_comparison(pil_o, pil_t, pnum, out_file)
                 proof_pages_files.append(str(out_file))
 
-    # Detector automático de costura entre páginas, vazamento de inglês, links internos, colisões geométricas e glifos apagados
+    # Detector automático de costura entre páginas (com persistência em disco!), vazamento de inglês, links internos, colisões geométricas e glifos apagados
     cross_page_stitch_warnings = check_cross_page_stitch_continuity(all_blocks_flat, auto_fix=auto_fix_pt_br)
+    if auto_fix_pt_br and cross_page_stitch_warnings:
+        dirty_stitch_ids = {
+            bid
+            for sw in cross_page_stitch_warnings
+            if sw.get("auto_fixed")
+            for bid in (sw.get("head_id"), sw.get("tail_id"))
+            if bid
+        }
+        if dirty_stitch_ids:
+            for bp_stitch, bd_stitch in loaded_batches:
+                if any(b.get("id") in dirty_stitch_ids for b in bd_stitch.get("blocks", [])):
+                    bp_stitch.write_text(json.dumps(bd_stitch, indent=2, ensure_ascii=False), encoding="utf-8")
     english_leak_warnings: List[Dict[str, Any]] = []
     layout_collisions = {"callout_badge_collisions": [], "block_bbox_overlaps": []}
     missing_rendered_blocks: List[Dict[str, Any]] = []
@@ -576,6 +590,10 @@ def verify_single_batch(
                 "budget": budget,
             })
 
+    stitch_warnings = check_cross_page_stitch_continuity(blocks, auto_fix=auto_fix)
+    if auto_fix and any(sw.get("auto_fixed") for sw in stitch_warnings):
+        modified = True
+
     if modified:
         b_path.write_text(json.dumps(bdata, indent=2, ensure_ascii=False), encoding="utf-8")
 
@@ -716,6 +734,14 @@ def verify_single_batch(
                     f"({oc.get('current_chars')} chars; enxugue para <= {oc.get('recommended_max_chars')} chars)"
                 ),
             })
+    for sw in stitch_warnings:
+        if not sw.get("auto_fixed"):
+            mqm_refine_queue.append({
+                "block_id": sw.get("tail_id") or sw.get("head_id") or "",
+                "severity": "major",
+                "mqm_category": "Fluency/CrossPageStitch",
+                "detail": sw.get("issue", ""),
+            })
     _sev_order = {"critical": 0, "major": 1, "minor": 2}
     mqm_refine_queue.sort(key=lambda item: (_sev_order.get(item["severity"], 9), str(item.get("block_id") or "")))
 
@@ -790,6 +816,8 @@ def verify_single_batch(
         "acronym_warnings": acronym_warnings[:15],
         "glossary_compliance_warnings_count": len(glossary_compliance_warnings),
         "glossary_compliance_warnings": glossary_compliance_warnings[:15],
+        "cross_page_stitch_warnings_count": len(stitch_warnings),
+        "cross_page_stitch_warnings": stitch_warnings[:15],
         "semantic_qa_warnings_count": len(semantic_qa_warnings),
         "semantic_qa_warnings": semantic_qa_warnings[:15],
         "mqm_refine_queue_count": len(mqm_refine_queue),
@@ -822,8 +850,10 @@ def audit_project_quality(
     Calcula um `quality_score` determinístico (0..100).
     """
     from .image_auditor import audit_project_images
+    from .index_sorter import audit_project_index_order_pt_br
     from .pdf_builder import load_all_project_blocks
     from .pdf_typesetter import simulate_project_typesetting
+    from .title_synchronizer import audit_toc_bookmarks
 
     project_dir = WORK_DIR / book_id
     manifest = json.loads((project_dir / "manifest.json").read_text(encoding="utf-8"))
@@ -832,6 +862,8 @@ def audit_project_quality(
     ver = verify_project(book_id, auto_fix_pt_br=True, render_sample_pages=False)
     img_qa = audit_project_images(book_id, scan_rendered=scan_rendered_images)
     all_blocks = load_all_project_blocks(book_id)
+    toc_bookmarks_qa = audit_toc_bookmarks(book_id)
+    index_qa = audit_project_index_order_pt_br(all_blocks)
     sim = simulate_project_typesetting(all_blocks, source_pdf=source_pdf)
 
     # Portão de coerência terminológica Prosa × Figura × Botão de UI
@@ -1046,6 +1078,8 @@ def audit_project_quality(
             "warnings_count": img_qa.get("warnings_count", 0),
             "counts": img_qa.get("counts", {}),
         },
+        "toc_bookmarks_qa": toc_bookmarks_qa,
+        "index_qa": index_qa,
     }
     project_dir = WORK_DIR / book_id
     (project_dir / "audit_report.json").write_text(
