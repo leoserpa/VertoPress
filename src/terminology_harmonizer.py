@@ -63,29 +63,50 @@ def analyze_terminology_consistency(
     """
     project_dir = WORK_DIR / book_id
     batches_dir = project_dir / "batches"
+    im_path = project_dir / "images" / "images_manifest.json"
     blocks = load_all_project_blocks(book_id)
 
     occ_by_src: Dict[str, Counter] = defaultdict(Counter)
     display_src_map: Dict[str, str] = {}
 
-    for b in blocks:
-        trn_raw = (b.get("translated_text") or "").strip()
-        if not trn_raw or trn_raw in ("[REMOVE_WATERMARK]", "[REDACT_ONLY]"):
-            continue
-        if "<" in (b.get("source_text") or "") or "<" in trn_raw:
-            continue
-        src_clean = _clean_term(b.get("source_text") or "")
-        trn_clean = _clean_term(trn_raw)
+    def _collect_term_pair(src_raw_val: str, trn_raw_val: str) -> None:
+        trn_s = (trn_raw_val or "").strip()
+        src_s = (src_raw_val or "").strip()
+        if not trn_s or trn_s in ("[REMOVE_WATERMARK]", "[REDACT_ONLY]"):
+            return
+        if "<" in src_s or "<" in trn_s:
+            return
+        src_clean = _clean_term(src_s)
+        trn_clean = _clean_term(trn_s)
         if not src_clean or not trn_clean:
-            continue
+            return
         words = src_clean.split()
         if not (1 <= len(words) <= 4) or len(src_clean) < 4 or len(src_clean) > 42:
-            continue
+            return
         if any(ch.isdigit() for ch in src_clean):
-            continue
+            return
         key = src_clean.lower()
         display_src_map.setdefault(key, src_clean)
         occ_by_src[key][trn_clean] += 1
+
+    for b in blocks:
+        if b.get("skip_redact"):
+            continue
+        _collect_term_pair(str(b.get("source_text") or ""), str(b.get("translated_text") or ""))
+
+    im_data: Dict[str, Any] = {}
+    if im_path.is_file():
+        try:
+            im_data = json.loads(im_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            im_data = {}
+        for img_entry in im_data.get("images", []):
+            if not img_entry.get("has_translatable_text") or img_entry.get("skip_image"):
+                continue
+            for reg in img_entry.get("regions", []):
+                if reg.get("skip_region") or reg.get("erase_only"):
+                    continue
+                _collect_term_pair(str(reg.get("source_text") or ""), str(reg.get("translated_text") or ""))
 
     divergences: List[Dict[str, Any]] = []
     canonical_map: Dict[str, str] = {}
@@ -110,7 +131,17 @@ def analyze_terminology_consistency(
             "variants": dict(ranked),
         })
 
+    def _align_capitalization(t_clean_val: str, canon_val: str) -> str:
+        if t_clean_val.isupper() and len(t_clean_val) >= 2:
+            return canon_val.upper()
+        if t_clean_val and t_clean_val[0].isupper() and canon_val and canon_val[0].islower():
+            return canon_val[0].upper() + canon_val[1:]
+        if t_clean_val and t_clean_val[0].islower() and canon_val and canon_val[0].isupper() and not canon_val.isupper():
+            return canon_val[0].lower() + canon_val[1:]
+        return canon_val
+
     harmonized_count = 0
+    harmonized_img_count = 0
     if auto_harmonize and canonical_map and batches_dir.exists():
         for bp in sorted(batches_dir.glob("batch_*.json")):
             bdata = json.loads(bp.read_text(encoding="utf-8"))
@@ -120,6 +151,8 @@ def analyze_terminology_consistency(
                 by_page[int(b.get("page", 1))].append(b)
             changed = False
             for b in blks:
+                if b.get("skip_redact"):
+                    continue
                 trn_raw = (b.get("translated_text") or "").strip()
                 if not trn_raw or "<" in (b.get("source_text") or "") or "<" in trn_raw:
                     continue
@@ -138,20 +171,40 @@ def analyze_terminology_consistency(
                     budget = int(b.get("target_char_budget") or len(t_clean))
                     if len(canon) > max(len(t_clean) + 4, budget + 6):
                         continue
-                    # Preserva o padrão de capitalização original do bloco (ALL CAPS, inicial maiúscula ou minúscula)
-                    if t_clean.isupper() and len(t_clean) >= 2:
-                        aligned_canon = canon.upper()
-                    elif t_clean and t_clean[0].isupper() and canon and canon[0].islower():
-                        aligned_canon = canon[0].upper() + canon[1:]
-                    elif t_clean and t_clean[0].islower() and canon and canon[0].isupper() and not canon.isupper():
-                        aligned_canon = canon[0].lower() + canon[1:]
-                    else:
-                        aligned_canon = canon
-                    b["translated_text"] = aligned_canon
+                    b["translated_text"] = _align_capitalization(t_clean, canon)
                     harmonized_count += 1
                     changed = True
             if changed:
                 bp.write_text(json.dumps(bdata, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    if auto_harmonize and canonical_map and im_path.is_file() and im_data:
+        im_changed = False
+        for img_entry in im_data.get("images", []):
+            if not img_entry.get("has_translatable_text") or img_entry.get("skip_image"):
+                continue
+            for reg in img_entry.get("regions", []):
+                if reg.get("skip_region") or reg.get("erase_only"):
+                    continue
+                src_r = str(reg.get("source_text") or "").strip()
+                trn_r = str(reg.get("translated_text") or "").strip()
+                if not trn_r or "<" in src_r or "<" in trn_r:
+                    continue
+                s_clean = _clean_term(src_r)
+                t_clean = _clean_term(trn_r)
+                key = s_clean.lower()
+                if key not in canonical_map:
+                    continue
+                canon = canonical_map[key]
+                if t_clean.lower() == canon.lower() or _is_fragment_or_abbrev(t_clean):
+                    continue
+                max_img_chars = max(len(t_clean) + 4, int(len(s_clean) * 1.30) + 4)
+                if len(canon) > max_img_chars:
+                    continue
+                reg["translated_text"] = _align_capitalization(t_clean, canon)
+                harmonized_img_count += 1
+                im_changed = True
+        if im_changed:
+            im_path.write_text(json.dumps(im_data, indent=2, ensure_ascii=False), encoding="utf-8")
 
     # Agrupa termos em inglês quase idênticos (via rapidfuzz >= 88%) cujas traduções canônicas divergem
     similar_term_clusters: List[Dict[str, Any]] = []
@@ -218,6 +271,7 @@ def analyze_terminology_consistency(
         "recurring_terms_analyzed": sum(1 for c in occ_by_src.values() if sum(c.values()) >= 2),
         "divergent_terms_count": len(divergences),
         "harmonized_blocks_count": harmonized_count,
+        "harmonized_image_regions_count": harmonized_img_count,
         "similar_term_clusters_count": len(similar_term_clusters),
         "similar_term_clusters": similar_term_clusters[:20],
         "divergences": divergences[:30],

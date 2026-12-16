@@ -237,22 +237,49 @@ def cmd_build(args: argparse.Namespace) -> None:
     if chunk_size < 0:
         raise ValueError("--chunk-size deve ser >= 0.")
 
-    # 1. Propaga traduções de figuras repetidas (`image_sha256`) e, no build completo, aplica autocura estrutural antes de renderizar PNGs
+    if bool(getattr(args, "optimize_existing", False)):
+        from src.config import OUTPUT_DIR
+        from src.pdf_postprocess import optimize_existing_pdf_file
+
+        project_dir = WORK_DIR / args.book_id
+        brep_path = project_dir / "build_report.json"
+        target_pdf: Optional[Path] = Path(args.output).resolve() if getattr(args, "output", None) else None
+        if target_pdf is None and brep_path.is_file():
+            try:
+                raw_out = str(json.loads(brep_path.read_text(encoding="utf-8")).get("output_pdf") or "").strip()
+                if raw_out:
+                    target_pdf = Path(raw_out)
+            except (OSError, json.JSONDecodeError):
+                target_pdf = None
+        if target_pdf is None:
+            mdata = json.loads((project_dir / "manifest.json").read_text(encoding="utf-8"))
+            src_stem = Path(str(mdata.get("source_pdf") or args.book_id)).stem
+            target_pdf = OUTPUT_DIR / f"{src_stem}_PT-BR.pdf"
+        opt_res = optimize_existing_pdf_file(target_pdf)
+        if brep_path.is_file():
+            try:
+                brep_data = json.loads(brep_path.read_text(encoding="utf-8"))
+                if Path(str(brep_data.get("output_pdf") or "")).resolve() == target_pdf.resolve():
+                    brep_data["output_pdf_size"] = opt_res["after_bytes"]
+                    brep_path.write_text(json.dumps(brep_data, indent=2, ensure_ascii=False), encoding="utf-8")
+            except (OSError, json.JSONDecodeError):
+                pass
+        print(json.dumps({"action": "build", "mode": "optimize_existing", "book_id": args.book_id, **opt_res}, indent=2, ensure_ascii=False))
+        return
+
+    # 1. Propaga traduções de figuras repetidas (`image_sha256`) e, no build completo, aplica autocura estrutural e harmonização terminológica ANTES de renderizar PNGs
     clones_sync = sync_duplicate_image_translations(args.book_id)
     ver_res: Optional[Dict[str, Any]] = None
     if not only_pages:
         diagnose_and_heal_project_layout(args.book_id, auto_fix=True)
-
-    # 2. Garante que as imagens traduzidas foram renderizadas antes de montar o PDF (escopadas a --pages quando informado)
-    img_res = render_translated_images(args.book_id, only_pages=only_pages)
-
-    # 3. No build completo, harmoniza terminologia, higieniza comentários, sincroniza títulos, ordena índice e roda verify global.
-    if not only_pages:
         analyze_terminology_consistency(args.book_id, auto_harmonize=True)
         audit_and_fix_code_comments(args.book_id, auto_fix=True)
         synchronize_book_titles(args.book_id, auto_fix=True)
         sort_project_index_pt_br(args.book_id, skip_if_sorted=True)
         ver_res = verify_project(args.book_id, auto_fix_pt_br=True, render_sample_pages=False)
+
+    # 2. Renderiza as imagens traduzidas (já com rótulos harmonizados) antes de montar o PDF
+    img_res = render_translated_images(args.book_id, only_pages=only_pages)
     out_path = Path(args.output).resolve() if args.output else None
 
     if chunk_size > 0 and not only_pages:
@@ -894,6 +921,7 @@ def main() -> None:
     p_bld.add_argument("--bilingual", action="store_true", help="Gera também a Edição de Estudo Bilíngue Vetorial Lado a Lado (EN + PT-BR)")
     p_bld.add_argument("--theme", default=None, choices=["default", "sepia"], help="Tema opcional de leitura confortável (ex: 'sepia')")
     p_bld.add_argument("--full", action="store_true", help="Força recompilação completa de todas as páginas, ignorando o cache incremental automático por hash de página")
+    p_bld.add_argument("--optimize-existing", action="store_true", help="Compacta sem perda um PDF já compilado (subset_fonts + desduplicação garbage=4 + compressão Flate) sem re-diagramar")
     p_bld.add_argument("--strict", action="store_true", help="Retorna código de saída 1 se o portão pós-build detectar colisões de glifos, invasão de margem ou caixas mistas EN+PT-BR")
     p_bld.set_defaults(func=cmd_build)
 

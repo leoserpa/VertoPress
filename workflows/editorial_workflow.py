@@ -47,12 +47,12 @@ if batch_files:
         return agent(
             prompt=(
                 f"Você é o Tradutor Editorial Técnico responsável pelo lote `work/{book_id}/batches/{bfile}`.\n"
-                f"1. Leia `work/{book_id}/glossary.json` e `work/{book_id}/batches/{bfile}`.\n"
+                f"1. Leia `work/{book_id}/glossary.json` e `work/{book_id}/batches/{bfile}` (incluindo `batch_chapter_context`, `batch_keep_in_english`, `batch_glossary_hints` e sugestões `tm_hint`).\n"
                 f"2. Traduza todos os blocos para Português do Brasil (PT-BR) de nível editorial, respeitando:\n"
-                f"   - `target_char_budget` e `orig_line_count` para manter o layout idêntico ao original.\n"
+                f"   - `target_char_budget`, `orig_line_count` e `cross_page_stitch` (continuidade gramatical na virada de página).\n"
                 f"   - Preservação intocável de `<c id=\"...\">` e `<m id=\"...\">`.\n"
                 f"   - Para texto colorido com negrito/sublinhado, coloque `<span style=\"color:#HEX\">` como tag MAIS INTERNA: `<u><b><span style=\"color:#0a509c\">...</span></b></u>`.\n"
-                f"3. OBRIGATÓRIO: Execute `.venv/bin/traduz-livro check-batch {book_id} {bfile}` e corrija qualquer aviso até obter `\"status\": \"PASSED\"`.\n"
+                f"3. OBRIGATÓRIO: Execute `.venv/bin/vertopress check-batch {book_id} {bfile}` (que grava automaticamente os pares aprovados em `work/{book_id}/book_tm.json`) e refine todos os itens de `mqm_refine_queue` (incluindo `Style/OverCompressed` e `Fluency/CrossPageStitch`) até obter `\"status\": \"PASSED\"` e fila MQM limpa.\n"
                 f"Retorne o status final do comando check-batch para `{bfile}`."
             ),
             schema={"type": "string"},
@@ -62,6 +62,17 @@ if batch_files:
     batch_results = await parallel(batch_files, _run_batch_translator)
     for br in batch_results:
         log(f"[Fase 2] {br}")
+
+    # Propaga a Memória Viva Intra-Livro (`book_tm.json`) para lotes ainda pendentes e `images_manifest.json`
+    tm_sync_res = await agent(
+        prompt=(
+            f"Execute `.venv/bin/vertopress sync-tm --book-id {book_id} --autofill-exact` para propagar a Memória Viva Intra-Livro (`book_tm.json`) "
+            f"dos lotes recém-aprovados para quaisquer lotes pendentes e regiões idênticas em `images_manifest.json`. Retorne o resumo JSON."
+        ),
+        schema={"type": "string"},
+        role=f"Live Book TM Sync ({book_id})",
+    )
+    log(f"[Fase 2b] {tm_sync_res}")
 
 # ---------------------------------------------------------------------------
 # FASE 3: Inspetor de Gráficos Vetoriais & Capturas Híbridas (Vector Chart & Hybrid Screenshot Inspector)

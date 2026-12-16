@@ -216,6 +216,7 @@ def certify_project(
             "clones_synced": clones_sync.get("clones_synced", 0),
             "layout_issues_healed": doctor_res.get("total_issues_found", 0),
             "terminology_harmonized_blocks": terms_res.get("harmonized_blocks_count", 0),
+            "terminology_harmonized_image_regions": terms_res.get("harmonized_image_regions_count", 0),
             "code_comments_fixed": code_comments_fixed,
             "titles_synchronized": titles_synchronized,
             "index_sort_status": index_sort_res.get("status", "NO_INDEX_PAGES_FOUND"),

@@ -677,7 +677,7 @@ def _render_single_image_entry(
     collision_alerts.extend(pass_collision_alerts)
 
     trans_path = images_dir / img_entry["translated_file"]
-    trans_pil.save(str(trans_path))
+    trans_pil.save(str(trans_path), format="PNG", optimize=True)
 
     proof_path = images_dir / img_entry["proof_file"]
     _create_side_by_side_proof(orig_pil, trans_pil, proof_path)

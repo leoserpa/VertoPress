@@ -57,6 +57,7 @@ from .pdf_postprocess import (
     ensure_pdf_page_labels,
     reanchor_page_hyperlinks,
     resolve_background_fill_rgb,
+    save_optimized_pdf,
 )
 
 
@@ -740,10 +741,9 @@ def build_translated_pdf(
             apply_reading_theme_to_pdf(doc, theme=theme)
 
         pymupdf.TOOLS.store_shrink(100)
-        save_garbage = 2 if (replaced_images_count > 100 and len(doc) > 250) else 4
         tmp_out = output_path.with_name(f".{output_path.stem}_{os.getpid()}.tmp.pdf")
         try:
-            doc.save(str(tmp_out), garbage=save_garbage, deflate=True)
+            save_optimized_pdf(doc, tmp_out, subset_fonts=True)
         except Exception:
             if tmp_out.exists():
                 tmp_out.unlink()
@@ -954,7 +954,7 @@ def merge_projects_into_book(
 
         apply_pt_br_pdf_metadata(doc, manifest=first_manifest, page_blocks_p1=blocks_by_page.get(1))
         try:
-            doc.save(str(tmp_out), garbage=4, deflate=True)
+            save_optimized_pdf(doc, tmp_out, subset_fonts=True)
         except Exception:
             if tmp_out.exists():
                 tmp_out.unlink()

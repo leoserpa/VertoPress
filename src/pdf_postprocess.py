@@ -668,13 +668,81 @@ def build_bilingual_study_pdf(
         toc = trn_doc.get_toc(simple=True)
         if toc:
             bi_doc.set_toc(toc)
-        bi_doc.save(str(output_path), garbage=4, deflate=True)
+        save_optimized_pdf(bi_doc, output_path, subset_fonts=True)
     finally:
         bi_doc.close()
         src_doc.close()
         trn_doc.close()
 
     return output_path
+
+
+def save_optimized_pdf(
+    doc: pymupdf.Document,
+    dest_path: Path,
+    *,
+    subset_fonts: bool = True,
+) -> None:
+    """
+    Salva um `pymupdf.Document` com subsetting de fontes Unicode embarcadas e desduplicação
+    completa de streams binários (`garbage=4, deflate=True, deflate_images=True, deflate_fonts=True`),
+    eliminando cópias repetidas de `.ttf` geradas pelo `insert_htmlbox` sem perder 1 pixel vetorial.
+    """
+    if subset_fonts:
+        try:
+            doc.subset_fonts()
+        except Exception:
+            pass
+    doc.save(
+        str(dest_path),
+        garbage=4,
+        deflate=True,
+        deflate_images=True,
+        deflate_fonts=True,
+    )
+
+
+def optimize_existing_pdf_file(
+    pdf_path: Path,
+    output_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Compacta sem perda um arquivo PDF já compilado (desduplicando milhares de streams de fontes
+    repetidos e aplicando `subset_fonts()` + compressão Flate em fontes e imagens).
+    """
+    import os
+
+    src = Path(pdf_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"PDF não encontrado para otimização: {src}")
+    target = Path(output_path) if output_path is not None else src
+    target.parent.mkdir(parents=True, exist_ok=True)
+    before_bytes = int(src.stat().st_size)
+    tmp_out = target.with_name(f".{target.stem}_opt_{os.getpid()}.tmp.pdf")
+    try:
+        with pymupdf.open(str(src)) as doc:
+            save_optimized_pdf(doc, tmp_out, subset_fonts=True)
+        if target.resolve() == src.resolve() and int(tmp_out.stat().st_size) >= before_bytes:
+            tmp_out.unlink()
+        else:
+            tmp_out.replace(target)
+    except Exception:
+        if tmp_out.exists():
+            tmp_out.unlink()
+        raise
+
+    after_bytes = int(target.stat().st_size)
+    saved_bytes = max(0, before_bytes - after_bytes)
+    saved_pct = round((saved_bytes / float(before_bytes)) * 100.0, 2) if before_bytes > 0 else 0.0
+    return {
+        "pdf_path": str(target),
+        "before_bytes": before_bytes,
+        "after_bytes": after_bytes,
+        "before_mb": round(before_bytes / 1_000_000.0, 2),
+        "after_mb": round(after_bytes / 1_000_000.0, 2),
+        "saved_mb": round(saved_bytes / 1_000_000.0, 2),
+        "saved_pct": saved_pct,
+    }
 
 
 def splice_pages_into_pdf(
@@ -712,7 +780,7 @@ def splice_pages_into_pdf(
                 doc.set_toc(toc)
             if meta:
                 doc.set_metadata(meta)
-            doc.save(str(tmp_merged), garbage=1, deflate=True)
+            save_optimized_pdf(doc, tmp_merged, subset_fonts=True)
         shutil.move(str(tmp_merged), str(target_pdf))
     except Exception:
         if tmp_merged.exists():
