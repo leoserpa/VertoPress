@@ -6,6 +6,7 @@ reextração cirúrgica via `_extract_single_page_blocks`, validação por lote 
 e emenda atômica (`splice_pages_into_pdf`) em um fluxo reprodutível sem scripts avulsos.
 """
 import json
+import re
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -130,14 +131,20 @@ def scan_and_extract_residual_blocks(
 
                 to_add: List[Dict[str, Any]] = []
                 to_remove: Set[str] = set()
+                def _alnum_norm(s: str) -> str:
+                    return re.sub(r"[^0-9a-zA-ZÀ-ÿ]+", " ", re.sub(r"<[^>]+>", " ", s or "")).strip().lower()
+
                 for nb in new_blks:
                     if not _is_residual_candidate_block(nb):
                         continue
                     nr = pymupdf.Rect(nb["bbox"])
                     n_area = max(1.0, nr.get_area())
+                    nb_alnum = _alnum_norm(nb.get("source_text", ""))
                     skip = False
                     local_rm: Set[str] = set()
                     for ob in old_blks:
+                        if (ob.get("translated_text") or "").strip() in ("[REDACT_ONLY]", "[REMOVE_WATERMARK]"):
+                            continue
                         orr = pymupdf.Rect(ob["bbox"])
                         inter = nr & orr
                         if inter.is_empty:
@@ -145,7 +152,10 @@ def scan_and_extract_residual_blocks(
                         o_area = max(1.0, orr.get_area())
                         cov_n = inter.get_area() / n_area
                         cov_o = inter.get_area() / o_area
-                        if cov_n >= 0.70:
+                        if cov_n >= 0.58:
+                            skip = True
+                            break
+                        if (cov_n >= 0.25 or cov_o >= 0.25) and len(nb_alnum) >= 15 and nb_alnum in _alnum_norm(ob.get("source_text", "")):
                             skip = True
                             break
                         if cov_o >= 0.35 or cov_n >= 0.35:

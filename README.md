@@ -130,7 +130,7 @@ Com isso, qualquer instalação local passa a contar exatamente com os **mesmos 
 VertoPress/
 ├── cli.py                         # CLI unificada com 25 subcomandos (`vertopress` / `traduz-livro`)
 ├── pyproject.toml                 # Empacotamento PEP 621 e entrypoint CLI
-├── requirements.txt               # Dependências Python (PyMuPDF, Pillow, OpenCV, RapidOCR, pyphen, rapidfuzz, spylls, pytesseract, numpy)
+├── requirements.txt               # Dependências Python (PyMuPDF>=1.25, onnxruntime, Pillow, OpenCV, RapidOCR, pyphen, rapidfuzz, spylls, pytesseract, numpy)
 ├── LICENSE                        # Licença GNU AGPL-3.0
 ├── CHANGELOG.md                   # Histórico datado de alterações
 ├── AGENTS.md                      # Regras obrigatórias para agentes e subagentes editoriais
@@ -145,7 +145,7 @@ VertoPress/
 ├── assets/fonts/                  # 32 fontes livres Unicode PT-BR e Matemática embarcadas
 ├── profiles/                      # Perfis editoriais declarativos (Manning, O'Reilly, Apress, Packt, PragProg, No Starch, Wiley, Springer, Academic)
 ├── src/                           # 51 módulos Python do motor de extração, diagramação, ONNX CPU e auditoria
-└── tests/                         # 315 testes automatizados de regressão e Golden Fixtures (unitários e E2E)
+└── tests/                         # 319 testes automatizados de regressão e Golden Fixtures (unitários e E2E)
 ```
 
 ---

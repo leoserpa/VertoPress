@@ -509,10 +509,32 @@ def build_translated_pdf(
                     v_inset = 1.2 if (ry1 - ry0) > 5.0 else 0.0
                     r_rect = pymupdf.Rect(rx0 - 0.3, ry0 + v_inset, rx1 + 0.3, ry1 - v_inset)
                     # Nunca apaga operadores/símbolos matemáticos vetoriais inline (∑, ∫, ∏, √, ∂, ∇, ∞, frações)
-                    # que não constam no texto traduzido do bloco
+                    # que não constam no texto traduzido do bloco — exceto se for apenas um micro-glifo no interior
+                    # de prosa multilinha já reescrito em PT-BR (onde deixar o furo no meio causaria sobreposição visual).
+                    prot_vals = " ".join(str(v) for v in (b.get("protected_tokens") or {}).values())
+                    trn_for_math_chk = f"{trn_plain} {prot_vals}"
+                    is_multiline_wide_prose = (
+                        b.get("type", "PROSE") == "PROSE"
+                        and int(b.get("orig_line_count", 1)) >= 2
+                        and r_rect.height >= 20.0
+                        and r_rect.width >= 120.0
+                    )
+                    interior_core = (
+                        pymupdf.Rect(r_rect.x0 + 10.0, r_rect.y0 + 3.5, r_rect.x1 - 10.0, r_rect.y1 - 3.5)
+                        if is_multiline_wide_prose
+                        else None
+                    )
                     block_holes = [
-                        hr for hr, hsyms in protected_math_clusters
-                        if r_rect.intersects(hr) and should_preserve_math_cluster(hsyms, trn_plain)
+                        hr
+                        for hr, hsyms in protected_math_clusters
+                        if r_rect.intersects(hr)
+                        and should_preserve_math_cluster(hsyms, trn_for_math_chk)
+                        and not (
+                            interior_core is not None
+                            and hr.width <= 36.0
+                            and hr.height <= 24.0
+                            and interior_core.contains(hr)
+                        )
                     ]
                     if block_holes:
                         protected_math_rects_used.extend(block_holes)

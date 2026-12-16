@@ -18,6 +18,15 @@ def _is_nonempty_pdf(pdf_path: Optional[Path]) -> bool:
     return p.is_file() and p.stat().st_size > 0
 
 
+def _is_effectively_empty_translation(trn: str) -> bool:
+    """Retorna True para blocos apagados/omitidos ou compostos apenas por caracteres zero-width."""
+    s = (trn or "").strip()
+    if s in ("", "[REMOVE_WATERMARK]", "[REDACT_ONLY]"):
+        return True
+    plain = re.sub(r"<[^>]+>", "", s)
+    return re.sub(r"[\s\u200b\u200c\u200d\ufeff\u2060]+", "", plain) == ""
+
+
 def verify_internal_pdf_links(pdf_path: Path) -> Dict[str, Any]:
     """
     Valida deterministicamente 100% dos links internos (`LINK_GOTO`) e marcadores do Sumário (`doc.get_toc()`)
@@ -86,7 +95,7 @@ def scan_compiled_pdf_for_layout_collisions(
     for b in all_blocks:
         src_p = (b.get("source_text") or "").strip()
         trn_p = (b.get("translated_text") or "").strip()
-        if trn_p in ("[REMOVE_WATERMARK]", "[REDACT_ONLY]") or b.get("skip_redact") or (src_p and trn_p == src_p and "<" not in src_p):
+        if _is_effectively_empty_translation(trn_p) or b.get("skip_redact") or (src_p and trn_p == src_p and "<" not in src_p):
             continue
         blocks_by_page.setdefault(int(b["page"]), []).append(b)
 
@@ -233,7 +242,7 @@ def scan_compiled_pdf_for_missing_rendered_blocks(
     blocks_by_page: Dict[int, List[Dict[str, Any]]] = {}
     for b in all_blocks:
         trn = (b.get("translated_text") or "").strip()
-        if not trn or trn in ("[REMOVE_WATERMARK]", "[REDACT_ONLY]"):
+        if _is_effectively_empty_translation(trn):
             continue
         blocks_by_page.setdefault(int(b["page"]), []).append(b)
 
@@ -874,89 +883,139 @@ def _scan_compiled_pdf_for_english_leaks(pdf_path: Path, start_page: int = 1) ->
     return leaks
 
 
+def _collect_single_page_vector_text_overlaps(
+    page: pymupdf.Page,
+    pnum: int,
+) -> List[Dict[str, Any]]:
+    """Coleta sobreposições entre caminhos vetoriais escuros preenchidos e texto selecionável em uma página."""
+    overlaps: List[Dict[str, Any]] = []
+    drawings = page.get_drawings()
+    vec_candidates: List[Tuple[pymupdf.Rect, float, int]] = []
+    for d in drawings:
+        dr = pymupdf.Rect(d.get("rect", (0, 0, 0, 0)))
+        fill = d.get("fill")
+        stroke = d.get("color")
+        n_items = len(d.get("items", []))
+        if fill is None or stroke is not None or len(fill) < 3 or n_items < 15:
+            continue
+        if min(fill[:3]) >= 0.80:
+            continue
+        if not (3.0 <= dr.height <= 45.0 and dr.width >= 3.0):
+            continue
+        fill_lum = 0.299 * float(fill[0]) + 0.587 * float(fill[1]) + 0.114 * float(fill[2])
+        vec_candidates.append((dr, fill_lum, n_items))
+
+    if not vec_candidates:
+        return overlaps
+
+    pd = page.get_text("dict", flags=PDF_EXTRACT_TEXT_FLAGS)
+    text_spans: List[Tuple[pymupdf.Rect, float, str]] = []
+    for rb in pd.get("blocks", []):
+        if rb.get("type") != 0:
+            continue
+        for rl in rb.get("lines", []):
+            for sp in rl.get("spans", []):
+                stxt = (sp.get("text") or "").strip()
+                if not stxt or not sp.get("bbox"):
+                    continue
+                c_int = int(sp.get("color", 0))
+                r_c = ((c_int >> 16) & 255) / 255.0
+                g_c = ((c_int >> 8) & 255) / 255.0
+                b_c = (c_int & 255) / 255.0
+                sp_lum = 0.299 * r_c + 0.587 * g_c + 0.114 * b_c
+                text_spans.append((pymupdf.Rect(sp["bbox"]), sp_lum, stxt))
+
+    for dr, fill_lum, n_items in vec_candidates:
+        dr_area = max(dr.width * dr.height, 1e-6)
+        dr_pad = pymupdf.Rect(dr.x0 - 3.5, dr.y0 - 3.5, dr.x1 + 3.5, dr.y1 + 3.5)
+        is_container_shape = (
+            (dr.width >= 36.0 and dr.height >= 36.0)
+            or (dr.width >= 120.0 and dr.height >= 20.0 and n_items <= 40)
+        )
+        for sp_r, sp_lum, stxt in text_spans:
+            if abs(sp_lum - fill_lum) >= 0.45:
+                continue
+            # Caixas/círculos de diagrama ou banners largos de callout que contêm o rótulo (com folga de 3.5pt nas bordas)
+            if is_container_shape and dr_pad.contains(sp_r) and dr_area >= 3.5 * max(sp_r.width * sp_r.height, 1.0):
+                continue
+            inter = dr & sp_r
+            if inter.is_empty:
+                continue
+            inter_area = inter.width * inter.height
+            min_area = max(min(dr_area, sp_r.width * sp_r.height), 1e-6)
+            if inter_area >= 4.0 and (inter_area / min_area) >= 0.20:
+                overlaps.append({
+                    "page": pnum,
+                    "vector_rect": [round(x, 1) for x in dr],
+                    "vector_items": n_items,
+                    "text_snippet": stxt[:60],
+                    "overlap_area": round(inter_area, 1),
+                })
+                break
+
+    return overlaps
+
+
 def scan_compiled_pdf_for_vector_text_overlaps(
     pdf_path: Path,
     start_page: int = 1,
+    source_pdf: Optional[Path] = None,
+    end_page: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """
     Detecta caminhos vetoriais de texto delineado (vector-outlined glyphs: caminhos preenchidos sem borda
     com >= 15 curvas/segmentos e altura <= 45pt) que sobreviveram à redaction e colidem com texto
     selecionável renderizado na mesma página (ex.: capas internas MEAP, dígitos '1'/'2' de abertura de
     capítulo e rótulos 'NOTE'/'TIP' sobrepostos ao texto traduzido).
-    Ignora badges/ícones escuros contendo texto branco legível (diferença de luminância >= 0.45).
+    Ignora badges/ícones escuros contendo texto branco legível (diferença de luminância >= 0.45),
+    caixas/contêineres largos e emblemas idênticos já presentes sem alteração no PDF fonte.
     """
     overlaps: List[Dict[str, Any]] = []
     if not _is_nonempty_pdf(pdf_path):
         return overlaps
 
     doc = pymupdf.open(str(pdf_path))
+    orig_doc = pymupdf.open(str(source_pdf)) if (source_pdf is not None and _is_nonempty_pdf(source_pdf)) else None
     try:
         num_pages = len(doc)
+        is_sliced_partial = bool(end_page is not None and start_page > 1 and num_pages == (end_page - start_page + 1))
         for idx, page in enumerate(doc):
-            pnum = start_page + idx
+            if orig_doc is not None and num_pages == len(orig_doc) and not is_sliced_partial:
+                pnum = idx + 1
+            else:
+                pnum = start_page + idx
             if pnum == 1 or (start_page == 1 and idx == num_pages - 1):
                 continue
-            drawings = page.get_drawings()
-            vec_candidates: List[Tuple[pymupdf.Rect, float, int]] = []
-            for d in drawings:
-                dr = pymupdf.Rect(d.get("rect", (0, 0, 0, 0)))
-                fill = d.get("fill")
-                stroke = d.get("color")
-                n_items = len(d.get("items", []))
-                if fill is None or stroke is not None or len(fill) < 3 or n_items < 15:
-                    continue
-                if min(fill[:3]) >= 0.80:
-                    continue
-                if not (3.0 <= dr.height <= 45.0 and dr.width >= 3.0):
-                    continue
-                fill_lum = 0.299 * float(fill[0]) + 0.587 * float(fill[1]) + 0.114 * float(fill[2])
-                vec_candidates.append((dr, fill_lum, n_items))
 
-            if not vec_candidates:
+            page_hits = _collect_single_page_vector_text_overlaps(page, pnum)
+            if not page_hits:
                 continue
 
-            pd = page.get_text("dict", flags=PDF_EXTRACT_TEXT_FLAGS)
-            text_spans: List[Tuple[pymupdf.Rect, float, str]] = []
-            for rb in pd.get("blocks", []):
-                if rb.get("type") != 0:
-                    continue
-                for rl in rb.get("lines", []):
-                    for sp in rl.get("spans", []):
-                        stxt = (sp.get("text") or "").strip()
-                        if not stxt or not sp.get("bbox"):
-                            continue
-                        c_int = int(sp.get("color", 0))
-                        r_c = ((c_int >> 16) & 255) / 255.0
-                        g_c = ((c_int >> 8) & 255) / 255.0
-                        b_c = (c_int & 255) / 255.0
-                        sp_lum = 0.299 * r_c + 0.587 * g_c + 0.114 * b_c
-                        text_spans.append((pymupdf.Rect(sp["bbox"]), sp_lum, stxt))
+            if orig_doc is not None and 1 <= pnum <= len(orig_doc):
+                orig_hits = _collect_single_page_vector_text_overlaps(orig_doc[pnum - 1], pnum)
+                if orig_hits:
+                    orig_untouched_sigs = {
+                        (
+                            tuple(round(float(v) / 2.0) for v in oh["vector_rect"]),
+                            oh["text_snippet"],
+                        )
+                        for oh in orig_hits
+                    }
+                    page_hits = [
+                        ch
+                        for ch in page_hits
+                        if (
+                            tuple(round(float(v) / 2.0) for v in ch["vector_rect"]),
+                            ch["text_snippet"],
+                        )
+                        not in orig_untouched_sigs
+                    ]
 
-            for dr, fill_lum, n_items in vec_candidates:
-                dr_area = max(dr.width * dr.height, 1e-6)
-                for sp_r, sp_lum, stxt in text_spans:
-                    if abs(sp_lum - fill_lum) >= 0.45:
-                        continue
-                    # Caixas ou círculos de diagrama grandes (>=36x36pt) que contêm um rótulo menor
-                    # dentro de si são contêineres gráficos (ex: nós de fluxograma), não glifos delineados.
-                    if dr.width >= 36.0 and dr.height >= 36.0 and dr.contains(sp_r) and dr_area >= 3.5 * max(sp_r.width * sp_r.height, 1.0):
-                        continue
-                    inter = dr & sp_r
-                    if inter.is_empty:
-                        continue
-                    inter_area = inter.width * inter.height
-                    min_area = max(min(dr_area, sp_r.width * sp_r.height), 1e-6)
-                    if inter_area >= 4.0 and (inter_area / min_area) >= 0.20:
-                        overlaps.append({
-                            "page": pnum,
-                            "vector_rect": [round(x, 1) for x in dr],
-                            "vector_items": n_items,
-                            "text_snippet": stxt[:60],
-                            "overlap_area": round(inter_area, 1),
-                        })
-                        break
+            overlaps.extend(page_hits)
     finally:
         doc.close()
+        if orig_doc is not None:
+            orig_doc.close()
     return overlaps
 
 

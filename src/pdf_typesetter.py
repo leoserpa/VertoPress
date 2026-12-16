@@ -77,6 +77,11 @@ def typeset_block_on_page(
     """
     if block.get("skip_redact") and not block.get("erase_vector_drawings"):
         return {"id": block["id"], "tier": 1, "scale": 1.0, "condensed": False}
+    trn_raw = str(block.get("translated_text") or "").strip()
+    if trn_raw in ("", "[REDACT_ONLY]", "[REMOVE_WATERMARK]") or (
+        re.sub(r"[\s\u200b\u200c\u200d\ufeff\u2060]+", "", re.sub(r"<[^>]+>", "", trn_raw)) == ""
+    ):
+        return {"id": block["id"], "tier": 1, "scale": 1.0, "condensed": False}
     html_content = prepare_block_html(block)
     if not html_content:
         return {"id": block["id"], "tier": 1, "scale": 1.0, "condensed": False}

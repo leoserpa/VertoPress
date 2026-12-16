@@ -130,7 +130,7 @@ This equips any local setup with the exact **5 ONNX INT8 neural models** (runnin
 VertoPress/
 ├── cli.py                         # Unified CLI with 25 subcommands (`vertopress` / `traduz-livro`)
 ├── pyproject.toml                 # PEP 621 packaging and CLI script entrypoint
-├── requirements.txt               # Python dependencies (PyMuPDF, Pillow, OpenCV, RapidOCR, pyphen, rapidfuzz, spylls, pytesseract, numpy)
+├── requirements.txt               # Python dependencies (PyMuPDF>=1.25, onnxruntime, Pillow, OpenCV, RapidOCR, pyphen, rapidfuzz, spylls, pytesseract, numpy)
 ├── LICENSE                        # GNU AGPL-3.0 License
 ├── CHANGELOG.md                   # Dated change history
 ├── AGENTS.md                      # Mandatory global rules for editorial agents and subagents
@@ -145,7 +145,7 @@ VertoPress/
 ├── assets/fonts/                  # 32 embedded open Unicode PT-BR & Math fonts
 ├── profiles/                      # Declarative publisher profiles (Manning, O'Reilly, Apress, Packt, PragProg, No Starch, Wiley, Springer, Academic)
 ├── src/                           # 51 modules in Python for extraction, typesetting, ONNX CPU QA, and auditing
-└── tests/                         # 315 automated regression & Golden Fixture tests (unit and E2E)
+└── tests/                         # 319 automated regression & Golden Fixture tests (unit and E2E)
 ```
 
 ---

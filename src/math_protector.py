@@ -102,9 +102,9 @@ def is_adobe_symbol_font(font_name: str) -> bool:
 
 
 def is_texcm_math_font(font_name: str) -> bool:
-    """Retorna True se a fonte pertence à família TeXCMMaths* / TeXCMRoman com encoding customizado."""
+    """Retorna True se a fonte pertence à família TeXCMMaths* / TeXCMRoman ou AdvP4C4E74/59 com encoding customizado."""
     clean = strip_subset_prefix(font_name or "").lower()
-    return clean.startswith("texcm")
+    return clean.startswith("texcm") or "advp4c4e74" in clean or "advp4c4e59" in clean
 
 
 def decode_adobe_symbol_font_text(font_name: str, text: str) -> str:
@@ -120,16 +120,16 @@ def decode_adobe_symbol_font_text(font_name: str, text: str) -> str:
 
 def decode_texcm_math_font_text(font_name: str, text: str) -> str:
     """
-    Decodifica glifos de fontes TeX Computer Modern com encoding customizado (`TeXCMMathsSymbols`,
-    `TeXCMMathsExtension`, `TeXCMMathsItalic`, `TeXCMRoman`) para Unicode matemático real
+    Decodifica glifos de fontes TeX Computer Modern / AdvP4C4E* com encoding customizado (`TeXCMMathsSymbols`,
+    `TeXCMMathsExtension`, `TeXCMMathsItalic`, `TeXCMRoman`, `AdvP4C4E74`, `AdvP4C4E59`) para Unicode matemático real
     (ex.: `¼`→`=`, `þ`→`+`, `ð`/`Þ`→`(` / `)`, `P`/`X`→`∑`, `:`→`.`, `\\x02`→`−`).
     """
     if not text or not is_texcm_math_font(font_name):
         return text
     clean = strip_subset_prefix(font_name or "").lower()
-    if "texcmmathssymbols" in clean:
+    if "texcmmathssymbols" in clean or "advp4c4e74" in clean:
         return text.replace("6¼", "≠").translate(_TEXCM_SYMBOLS_MAP)
-    if "texcmmathsextension" in clean:
+    if "texcmmathsextension" in clean or "advp4c4e59" in clean:
         return text.translate(_TEXCM_EXTENSION_MAP)
     if "texcmmathsitalic" in clean:
         return text.translate(_TEXCM_ITALIC_MAP)

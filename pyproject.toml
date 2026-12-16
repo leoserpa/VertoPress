@@ -19,6 +19,7 @@ dependencies = [
   "opencv-python-headless>=4.8.0",
   "pytesseract>=0.3.10",
   "rapidocr-onnxruntime>=1.4.0; python_version < '3.13'",
+  "onnxruntime>=1.17.0",
   "pyphen>=0.16.0",
   "rapidfuzz>=3.9.0",
   "spylls>=0.1.7",

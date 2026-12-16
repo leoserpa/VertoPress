@@ -921,7 +921,12 @@ def audit_project_quality(
         start_p = int(manifest.get("extracted_page_range", [1, 1])[0])
         end_p = int(manifest.get("extracted_page_range", [1, 0])[1]) or None
         gov = scan_compiled_pdf_for_glyph_overlaps(compiled_pdf)
-        vov = scan_compiled_pdf_for_vector_text_overlaps(compiled_pdf, start_page=start_p)
+        vov = scan_compiled_pdf_for_vector_text_overlaps(
+            compiled_pdf,
+            start_page=start_p,
+            source_pdf=source_pdf if source_pdf.is_file() else None,
+            end_page=end_p,
+        )
         sbc = scan_compiled_pdf_for_stroke_and_box_crossings(
             compiled_pdf,
             source_pdf=source_pdf if source_pdf.is_file() else None,

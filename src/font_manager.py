@@ -7,6 +7,7 @@ from .config import FONT_ARCHIVE_DIRS, PILLOW_FONTS
 MATH_FONT_KEYWORDS = (
     "cmmi", "cmsy", "cmex", "msam", "msbm", "math", "symbol",
     "stix", "euex", "eufm", "mtmi", "mtsy", "mtex", "rsfso", "type3",
+    "advp4c4e74", "advp4c4e59", "mathematicalpi", "universalmath",
 )
 
 MONO_FONT_KEYWORDS = (

@@ -10,6 +10,7 @@ as 6 classes de defeitos estruturais e visuais antes ou depois da compilação:
 6. Cobertura de rótulos de gráficos vetoriais sem fonte (`erase_vector_drawings`) e seleção estratificada
    das 5 categorias críticas de páginas para inspeção visual (`stratified_qa_pages`).
 """
+import difflib
 import json
 import re
 from pathlib import Path
@@ -28,6 +29,15 @@ _MID_BLOCK_SPAN_BULLET_RE = re.compile(
 
 def _strip_tags(text: str) -> str:
     return re.sub(r"<[^>]+>", "", text or "").strip()
+
+
+def _is_zero_width_only_text(text: str) -> bool:
+    plain = _strip_tags(text)
+    return bool(
+        text
+        and text not in ("[REDACT_ONLY]", "[REMOVE_WATERMARK]")
+        and re.sub(r"[\s\u200b\u200c\u200d\ufeff\u2060]+", "", plain) == ""
+    )
 
 
 def diagnose_and_heal_project_layout(
@@ -98,6 +108,7 @@ def diagnose_and_heal_project_layout(
     cross_page_stitch_fixes: List[Dict[str, Any]] = []
     glued_words_fixes: List[Dict[str, Any]] = []
     phantom_bold_fixes: List[Dict[str, Any]] = []
+    zero_width_ghost_fixes: List[Dict[str, Any]] = []
     image_center_align_fixes: List[Dict[str, Any]] = []
     hybrid_screenshot_callouts: List[Dict[str, Any]] = []
     affected_pages: Set[int] = set()
@@ -153,6 +164,13 @@ def diagnose_and_heal_project_layout(
                 src = str(b.get("source_text") or "")
                 trn = str(b.get("translated_text") or "")
                 if trn in ("[REDACT_ONLY]", "[REMOVE_WATERMARK]"):
+                    continue
+                if trn and _is_zero_width_only_text(trn):
+                    zero_width_ghost_fixes.append({"id": bid, "page": pno})
+                    if auto_fix:
+                        b["translated_text"] = "[REDACT_ONLY]"
+                        modified = True
+                        affected_pages.add(pno)
                     continue
 
                 # 0. Modo Preflight (ou blocos ainda sem tradução): funde parágrafos largos de corpo divididos ao meio na extração
@@ -469,6 +487,42 @@ def diagnose_and_heal_project_layout(
                             inner["translated_text"] = "[REDACT_ONLY]"
                             affected_pages.add(p_doc)
                         continue
+
+                    in_alnum = re.sub(r"[^0-9a-zA-ZÀ-ÿ]+", " ", in_src_plain).strip().lower()
+                    out_alnum = re.sub(r"[^0-9a-zA-ZÀ-ÿ]+", " ", out_src_plain).strip().lower()
+                    in_trn_alnum = re.sub(r"[^0-9a-zA-ZÀ-ÿ]+", " ", _strip_tags(str(inner.get("translated_text") or ""))).strip().lower()
+                    out_trn_alnum = re.sub(r"[^0-9a-zA-ZÀ-ÿ]+", " ", _strip_tags(str(outer.get("translated_text") or ""))).strip().lower()
+                    is_wide_dup = (inter.get_area() / min_area) >= 0.65 and (
+                        (
+                            len(in_alnum) >= 18
+                            and (
+                                in_alnum in out_alnum
+                                or difflib.SequenceMatcher(None, in_alnum, out_alnum).ratio() >= 0.86
+                            )
+                        )
+                        or (
+                            len(in_trn_alnum) >= 18
+                            and (
+                                in_trn_alnum in out_trn_alnum
+                                or difflib.SequenceMatcher(None, in_trn_alnum, out_trn_alnum).ratio() >= 0.86
+                            )
+                        )
+                    )
+                    if is_wide_dup:
+                        contained_fixes.append({
+                            "outer_id": outer.get("id", ""),
+                            "inner_id": inner.get("id", ""),
+                            "page": p_doc,
+                            "inner_text": in_src_plain[:50],
+                        })
+                        if auto_fix:
+                            r_out = pymupdf.Rect(outer.get("redact_bbox") or outer["bbox"])
+                            r_in_red = pymupdf.Rect(inner.get("redact_bbox") or inner["bbox"])
+                            merged_red = r_out | r_in_red
+                            outer["redact_bbox"] = [round(merged_red.x0, 2), round(merged_red.y0, 2), round(merged_red.x1, 2), round(merged_red.y1, 2)]
+                            inner["translated_text"] = "[REDACT_ONLY]"
+                            affected_pages.add(p_doc)
+                        continue
                     # Nunca funde parágrafos largos de prosa (>235pt com >=3 linhas) com fragmentos de fórmula/citação inline
                     if max(r_out_box.width, r_in.width) >= 235.0 or (
                         r_out_box.width >= 200.0 and int(outer.get("orig_line_count", 1)) >= 3
@@ -609,6 +663,8 @@ def diagnose_and_heal_project_layout(
         + len(cross_page_stitch_fixes)
         + len(glued_words_fixes)
         + len(phantom_bold_fixes)
+        + len(zero_width_ghost_fixes)
+        + len(contained_fixes)
         + len(image_center_align_fixes)
         + len(hybrid_screenshot_callouts)
         + (1 if untranslated_cover else 0)
@@ -636,6 +692,8 @@ def diagnose_and_heal_project_layout(
         "cross_page_stitch_fixes": cross_page_stitch_fixes,
         "glued_words_fixes": glued_words_fixes,
         "phantom_bold_fixes": phantom_bold_fixes,
+        "zero_width_ghost_fixes": zero_width_ghost_fixes,
+        "contained_block_fixes": contained_fixes,
         "image_center_align_fixes": image_center_align_fixes,
         "hybrid_screenshot_callouts_over_budget": hybrid_screenshot_callouts,
         "vector_outline_frontmatter_pages": vector_outline_frontmatter_pages,
