@@ -15,6 +15,7 @@
 6. [Como auditar e corrigir comentários de código (`CODE_COMMENT`) sem quebrar a sintaxe](#6-como-auditar-e-corrigir-comentários-de-código-code_comment-sem-quebrar-a-sintaxe)
 7. [Como corrigir rótulos comprimidos dentro de diagramas vetoriais ou tabelas](#7-como-corrigir-rótulos-comprimidos-dentro-de-diagramas-vetoriais-ou-tabelas)
 8. [Como mesclar múltiplos capítulos traduzidos separadamente em um único PDF](#8-como-mesclar-múltiplos-capítulos-traduzidos-separadamente-em-um-único-pdf)
+9. [Como medir a qualidade da tradução e revisar blocos suspeitos com um segundo modelo](#9-como-medir-a-qualidade-da-tradução-e-revisar-blocos-suspeitos-com-um-segundo-modelo)
 
 ---
 
@@ -145,3 +146,32 @@ Se você extraiu e traduziu capítulos em projetos separados (`work/cap1`, `work
 # Ou mantém todas as páginas do PDF original, aplicando as traduções dos projetos listados
 .venv/bin/traduz-livro merge cap1 cap2 cap3 --full-book --output output/Livro_Completo_PT-BR.pdf
 ```
+
+---
+
+## 9. Como medir a qualidade da tradução e revisar blocos suspeitos com um segundo modelo
+
+Antes de trocar o modelo, o prompt ou uma regra de tradução, meça o efeito com o Benchmark Gold ([ADR-014](../decisions/014-quality-lab-benchmark-and-cross-model-review.md)). O conjunto fica em `work/_benchmarks/` (fora do Git, por direitos autorais):
+
+```bash
+# 1. Monta o conjunto (casos já corrigidos entram primeiro; a referência nunca vai para o lote a traduzir)
+.venv/bin/python -m src.quality_lab benchmark-build --books livro_a livro_b --max 300
+
+# 2. Traduza work/_benchmarks/gold/gold_batch.json com o modelo que quer avaliar e salve como candidato.json
+
+# 3. Dá a nota (chrF++, portões objetivos e similaridade semântica ONNX) e compara com o relatório anterior
+.venv/bin/python -m src.quality_lab benchmark-score --candidate candidato.json --label modelo_x \
+    --baseline work/_benchmarks/gold/benchmark_report.json --report work/_benchmarks/modelo_x.json
+```
+
+O comando `benchmark-score` retorna código `1` quando há regressão (queda de chrF++ maior que 1 ponto, queda de mais de 2% nos portões ou segmentos faltando).
+
+Para revisar só os blocos que o `check-batch` marcou como suspeitos, use um modelo **diferente** do tradutor:
+
+```bash
+.venv/bin/vertopress check-batch livro_a batch_001.json batch_002.json --export-review
+# o revisor preenche suggested_translation e reviewer_note em work/livro_a/review_queue.json
+.venv/bin/vertopress check-batch livro_a batch_001.json batch_002.json --apply-review
+```
+
+Toda correção feita em um bloco já aprovado é salva em `work/<book_id>/corrections.jsonl`. Para exportar esses pares como dados de preferência (formato DPO), use `.venv/bin/python -m src.quality_lab export-corrections`.

@@ -122,3 +122,4 @@ Full rationale, rejected alternatives, and trade-offs are recorded in [docs/deci
 - [ADR-011: Modular image pipeline, dark-banner polarity guard, parallel rendering, and `refresh` CLI](../decisions/011-modular-image-pipeline-parallel-render-and-refresh-cli.md)
 - [ADR-012: Full modularization of all six >1,000-line modules with backward-compatible facades](../decisions/012-full-modularization-under-800-lines.md)
 - [ADR-013: Surgical inline math protection, `DejaVuMathTeXGyre` fallback, and multi-core `Story.fit_scale` simulator](../decisions/013-inline-math-protection-and-simulator-perf.md)
+- [ADR-014: Quality Lab with scored benchmark, cross-model review, and correction logging](../decisions/014-quality-lab-benchmark-and-cross-model-review.md)

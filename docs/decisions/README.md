@@ -19,6 +19,7 @@ Este diretório registra as decisões arquiteturais relevantes do `Traduz_Livro`
 | [ADR-011](011-modular-image-pipeline-parallel-render-and-refresh-cli.md) | Modularização do pipeline de imagens, polaridade de banners escuros, renderização paralela e subcomando `refresh` | Accepted | 2026-11-27 |
 | [ADR-012](012-full-modularization-under-800-lines.md) | Modularização completa dos 6 módulos acima de 1.000 linhas com fachadas retrocompatíveis | Accepted | 2026-11-27 |
 | [ADR-013](013-inline-math-protection-and-simulator-perf.md) | Proteção cirúrgica de matemática inline, fallback `DejaVuMathTeXGyre` e simulador multi-core com `Story.fit_scale` | Accepted | 2026-12-03 |
+| [ADR-014](014-quality-lab-benchmark-and-cross-model-review.md) | Laboratório de Qualidade: benchmark com nota (chrF++ e portões objetivos), revisão cruzada entre modelos e registro de correções | Accepted | 2026-12-17 |
 
 ## Verificação de Drift da Documentação
 

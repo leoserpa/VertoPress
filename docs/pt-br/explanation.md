@@ -122,3 +122,4 @@ O contexto detalhado, as alternativas descartadas e as consequências de cada es
 - [ADR-011: Modularização do pipeline de imagens, polaridade de banners escuros, renderização paralela e subcomando `refresh`](../decisions/011-modular-image-pipeline-parallel-render-and-refresh-cli.md)
 - [ADR-012: Modularização completa dos 6 módulos acima de 1.000 linhas com fachadas retrocompatíveis](../decisions/012-full-modularization-under-800-lines.md)
 - [ADR-013: Proteção cirúrgica de matemática inline, fallback `DejaVuMathTeXGyre` e simulador multi-core com `Story.fit_scale`](../decisions/013-inline-math-protection-and-simulator-perf.md)
+- [ADR-014: Laboratório de Qualidade com benchmark, revisão cruzada entre modelos e registro de correções](../decisions/014-quality-lab-benchmark-and-cross-model-review.md)

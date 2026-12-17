@@ -361,6 +361,7 @@ def record_approved_batch_to_book_tm(book_id: str, blocks: List[Dict[str, Any]])
     with _acquire_book_tm_lock(project_dir / ".book_tm.lock"):
         exact_map: Dict[str, str] = {}
         plain_map: Dict[str, str] = {}
+        block_map: Dict[str, str] = {}
         if book_tm_path.is_file():
             try:
                 existing = json.loads(book_tm_path.read_text(encoding="utf-8"))
@@ -368,13 +369,31 @@ def record_approved_batch_to_book_tm(book_id: str, blocks: List[Dict[str, Any]])
                     exact_map.update(existing["exact_map"])
                 if isinstance(existing.get("plain_map"), dict):
                     plain_map.update(existing["plain_map"])
+                if isinstance(existing.get("block_map"), dict):
+                    block_map.update(existing["block_map"])
             except (OSError, json.JSONDecodeError):
                 pass
 
         added = 0
+        corrections: List[Dict[str, Any]] = []
         for blk in blocks:
             if _harvest_block_into_book_tm_maps(blk, exact_map, plain_map):
                 added += 1
+                bid = str(blk.get("id") or "")
+                if bid:
+                    new_trn = (blk.get("translated_text") or "").strip()
+                    prev_trn = block_map.get(bid)
+                    # Bloco já aprovado antes com outra tradução -> correção real (vira dado de benchmark/preferência)
+                    if prev_trn and prev_trn != new_trn:
+                        corrections.append({
+                            "block_id": bid,
+                            "page": blk.get("page"),
+                            "source_text": (blk.get("source_text") or "").strip(),
+                            "rejected": prev_trn,
+                            "chosen": new_trn,
+                            "origin": "approved_revision",
+                        })
+                    block_map[bid] = new_trn
 
         if added > 0 or not book_tm_path.is_file():
             _atomic_write_json(
@@ -384,8 +403,13 @@ def record_approved_batch_to_book_tm(book_id: str, blocks: List[Dict[str, Any]])
                     "entries_count": len(exact_map),
                     "exact_map": exact_map,
                     "plain_map": plain_map,
+                    "block_map": block_map,
                 },
             )
+        if corrections:
+            from .quality_lab import append_correction_records
+
+            append_correction_records(book_id, corrections)
         return len(exact_map)
 
 
@@ -418,6 +442,7 @@ def propagate_book_tm_hints(
 
     exact_map: Dict[str, str] = {}
     plain_map: Dict[str, str] = {}
+    block_map: Dict[str, str] = {}
     with _acquire_book_tm_lock(project_dir / ".book_tm.lock"):
         if book_tm_path.is_file():
             try:
@@ -426,6 +451,8 @@ def propagate_book_tm_hints(
                     exact_map.update(saved_tm["exact_map"])
                 if isinstance(saved_tm.get("plain_map"), dict):
                     plain_map.update(saved_tm["plain_map"])
+                if isinstance(saved_tm.get("block_map"), dict):
+                    block_map.update(saved_tm["block_map"])
             except (OSError, json.JSONDecodeError):
                 pass
 
@@ -441,6 +468,7 @@ def propagate_book_tm_hints(
                     "entries_count": len(exact_map),
                     "exact_map": exact_map,
                     "plain_map": plain_map,
+                    "block_map": block_map,
                 },
             )
 

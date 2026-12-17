@@ -23,9 +23,9 @@ Motor **100% via linha de comando (CLI)** para traduzir livros técnicos, cient�
 | :--- | :--- | :--- | :--- |
 | **1. Tutorial** *(Diátaxis)* | [Tutorial Passo a Passo](docs/pt-br/tutorial.md) | [Step-by-Step Tutorial](docs/en/tutorial.md) | Traduzir o primeiro capítulo ou livro em PDF do zero até a auditoria visual. |
 | **2. Guias Práticos** *(Diátaxis)* | [Guias Práticos (How-To)](docs/pt-br/how-to-guides.md) | [How-To Guides](docs/en/how-to-guides.md) | Mesa multi-agente paralela, build incremental por páginas (`--pages`), edição bilíngue, índice A–Z e ajustes de diagramas. |
-| **3. Referência Técnica** *(Diátaxis)* | [Referência da CLI e JSONs](docs/pt-br/reference.md) | [CLI & Schema Reference](docs/en/reference.md) | Especificação dos **25 subcomandos da CLI**, esquemas JSON, regras HTML do PyMuPDF e os **51 módulos em `src/`**. |
+| **3. Referência Técnica** *(Diátaxis)* | [Referência da CLI e JSONs](docs/pt-br/reference.md) | [CLI & Schema Reference](docs/en/reference.md) | Especificação dos **25 subcomandos da CLI**, esquemas JSON, regras HTML do PyMuPDF e os **52 módulos em `src/`**. |
 | **4. Arquitetura** *(Diátaxis)* | [Arquitetura e Explicação](docs/pt-br/explanation.md) | [Architecture & Explanation](docs/en/explanation.md) | Algoritmos de extração colinear, redaction vetorial, barreiras, Auto-Fit em 3 níveis e pipeline de diagramas. |
-| **5. Decisões (ADRs)** | [Índice de ADRs (`ADR-001`–`ADR-013`)](docs/decisions/README.md) | [ADR Index (`ADR-001`–`ADR-013`)](docs/decisions/README.md) | Contexto, trade-offs e alternativas rejeitadas das principais decisões arquiteturais. |
+| **5. Decisões (ADRs)** | [Índice de ADRs (`ADR-001`–`ADR-014`)](docs/decisions/README.md) | [ADR Index (`ADR-001`–`ADR-014`)](docs/decisions/README.md) | Contexto, trade-offs e alternativas rejeitadas das principais decisões arquiteturais. |
 | **6. Histórico** | [CHANGELOG.md](CHANGELOG.md) | [CHANGELOG.md](CHANGELOG.md) | Registro datado de recursos, mudanças e correções. |
 
 ---
@@ -137,15 +137,15 @@ VertoPress/
 ├── README.md                      # Documentação principal em Português (PT-BR)
 ├── README.en.md                   # Documentação principal em Inglês (EN)
 ├── docs/
-│   ├── decisions/                 # Architecture Decision Records (ADR-001 a ADR-013)
+│   ├── decisions/                 # Architecture Decision Records (ADR-001 a ADR-014)
 │   ├── pt-br/                     # Documentação Diátaxis em Português (tutorial, how-to, reference, explanation)
 │   └── en/                        # Diátaxis documentation in English (tutorial, how-to, reference, explanation)
 ├── workflows/
 │   └── editorial_workflow.py      # Orquestrador multi-agente (`run_workflow`)
 ├── assets/fonts/                  # 32 fontes livres Unicode PT-BR e Matemática embarcadas
 ├── profiles/                      # Perfis editoriais declarativos (Manning, O'Reilly, Apress, Packt, PragProg, No Starch, Wiley, Springer, Academic)
-├── src/                           # 51 módulos Python do motor de extração, diagramação, ONNX CPU e auditoria
-└── tests/                         # 325 testes automatizados de regressão e Golden Fixtures (unitários e E2E)
+├── src/                           # 52 módulos Python do motor de extração, diagramação, ONNX CPU e auditoria
+└── tests/                         # 343 testes automatizados de regressão e Golden Fixtures (unitários e E2E)
 ```
 
 ---

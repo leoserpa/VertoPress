@@ -271,17 +271,20 @@ def activate_internal_book_links(
 def apply_reading_theme_to_pdf(
     doc: pymupdf.Document,
     theme: str = "sepia",
+    only_pages: Optional[set] = None,
 ) -> int:
     """
     Aplica um tema de conforto visual (ex: 'sepia' -> papel creme editorial #fbf7ef)
     no plano de fundo (`overlay=False`) das páginas internas do PDF, preservando 100% da nitidez
-    vetorial do texto e diagramas.
+    vetorial do texto e diagramas. Com `only_pages` (números 1-based), aplica apenas nessas páginas.
     """
     if not theme or theme.lower() in ("default", "white", "none"):
         return 0
     fill_rgb = (0.984, 0.969, 0.937) if theme.lower() == "sepia" else (0.96, 0.96, 0.96)
     tinted = 0
     for idx, page in enumerate(doc):
+        if only_pages is not None and (idx + 1) not in only_pages:
+            continue
         # Preserva capa (idx == 0) e contracapa escura sem filtro de fundo se tiverem imagem/fundo página inteira
         if idx == 0 and len(doc) > 3:
             continue

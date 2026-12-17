@@ -3,6 +3,8 @@ Pipeline Multi-Agente de Mesa Editorial Blindada (6 Fases Especializadas) para `
 Orquestra 6 papéis especializados para evitar 100% dos defeitos visuais, estruturais e terminológicos:
   1. Terminology & TOC Lead (Glossário e Sumário Interativo)
   2. Parallel Batch Technical Translators (Tradução de lotes + portão check-batch)
+     2b. Live Book TM Sync (propaga a Memória Viva do livro)
+     2c. Cross-Model Reviewer (segundo modelo revisa só a fila MQM; sugestões passam por portões objetivos)
   3. Vector Chart & Hybrid Screenshot Inspector (Gráficos Matplotlib em curvas vetoriais + caixas sobre screenshots)
   4. Diagram & Raster Image Specialist (Tipografia Subpixel 2x LANCZOS em imagens rasterizadas)
   5. Structure & Layout Doctor (Autocura estrutural: `doctor --apply`, `harmonize-terms`, `sync-titles`, `check-code-comments`)
@@ -19,6 +21,11 @@ Como executar via ferramenta `run_workflow`:
 book_id = args.get("book_id", "rag_guide")
 batch_files = args.get("batch_files", [])
 skip_images = bool(args.get("skip_images", False))
+# Revisão cruzada entre modelos: o revisor deve usar um modelo DIFERENTE do tradutor (um modelo tende a aprovar
+# o próprio erro). Valores aceitos pelo `run_workflow`: "inherit", "flash_lite", "flash" ou "pro".
+translator_model = args.get("translator_model", "inherit")
+reviewer_model = args.get("reviewer_model", "pro")
+skip_cross_review = bool(args.get("skip_cross_review", False))
 
 # ---------------------------------------------------------------------------
 # FASE 1: Editor de Terminologia & Sumário (Terminology & TOC Lead)
@@ -57,6 +64,7 @@ if batch_files:
             ),
             schema={"type": "string"},
             role=f"Batch Translator ({bfile})",
+            model=translator_model,
         )
 
     batch_results = await parallel(batch_files, _run_batch_translator)
@@ -73,6 +81,29 @@ if batch_files:
         role=f"Live Book TM Sync ({book_id})",
     )
     log(f"[Fase 2b] {tm_sync_res}")
+
+    # Revisão cruzada: um segundo modelo revisa SOMENTE os blocos que o check-batch marcou como suspeitos (fila MQM).
+    # As sugestões só entram no lote se passarem nos portões objetivos (tokens <c>/<m>, números, negação,
+    # inglês residual, HTML e orçamento) e cada mudança aceita vira dado em `corrections.jsonl`.
+    if not skip_cross_review:
+        batches_arg = " ".join(batch_files)
+        cross_res = await agent(
+            prompt=(
+                f"Você é o Revisor Cruzado (segundo modelo, independente do tradutor) do livro '{book_id}'.\n"
+                f"1. Execute `.venv/bin/vertopress check-batch {book_id} {batches_arg} --export-review`.\n"
+                f"2. Abra `work/{book_id}/review_queue.json`. Para cada item, leia `source_text`, `current_translation`, "
+                f"`issues`, `context_before` e `context_after`, siga `reviewer_rules` e preencha `suggested_translation` "
+                f"apenas quando houver melhoria real de precisão, fluência ou terminologia (deixe null se a tradução atual estiver boa). "
+                f"Explique cada mudança em `reviewer_note`.\n"
+                f"3. Execute `.venv/bin/vertopress check-batch {book_id} {batches_arg} --apply-review` e confira `rejected` "
+                f"(sugestões recusadas pelos portões objetivos) e `batches_rechecked`.\n"
+                f"Retorne o resumo JSON do apply-review."
+            ),
+            schema={"type": "string"},
+            role=f"Cross-Model Reviewer ({book_id})",
+            model=reviewer_model,
+        )
+        log(f"[Fase 2c] {cross_res}")
 
 # ---------------------------------------------------------------------------
 # FASE 3: Inspetor de Gráficos Vetoriais & Capturas Híbridas (Vector Chart & Hybrid Screenshot Inspector)

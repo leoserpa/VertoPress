@@ -15,6 +15,7 @@
 6. [How to audit and sanitize code comments (`CODE_COMMENT`) without breaking syntax](#6-how-to-audit-and-sanitize-code-comments-code_comment-without-breaking-syntax)
 7. [How to fix compressed labels inside vector diagrams or tables](#7-how-to-fix-compressed-labels-inside-vector-diagrams-or-tables)
 8. [How to merge multiple separately translated chapters into a single PDF](#8-how-to-merge-multiple-separately-translated-chapters-into-a-single-pdf)
+9. [How to measure translation quality and review flagged blocks with a second model](#9-how-to-measure-translation-quality-and-review-flagged-blocks-with-a-second-model)
 
 ---
 
@@ -145,3 +146,32 @@ If you extracted and translated chapters into separate projects (`work/ch1`, `wo
 # Or keeps all pages of the original PDF while applying translations from the listed projects
 .venv/bin/traduz-livro merge ch1 ch2 ch3 --full-book --output output/Full_Book_PT-BR.pdf
 ```
+
+---
+
+## 9. How to measure translation quality and review flagged blocks with a second model
+
+Before switching the model, prompt, or a translation rule, measure the effect with the Gold Benchmark ([ADR-014](../decisions/014-quality-lab-benchmark-and-cross-model-review.md)). The set lives in `work/_benchmarks/` (kept out of Git for copyright reasons):
+
+```bash
+# 1. Build the set (already-corrected cases come first; the reference never goes into the batch to translate)
+.venv/bin/python -m src.quality_lab benchmark-build --books book_a book_b --max 300
+
+# 2. Translate work/_benchmarks/gold/gold_batch.json with the model under test and save it as candidate.json
+
+# 3. Score it (chrF++, objective gates, and ONNX semantic similarity) against the previous report
+.venv/bin/python -m src.quality_lab benchmark-score --candidate candidate.json --label model_x \
+    --baseline work/_benchmarks/gold/benchmark_report.json --report work/_benchmarks/model_x.json
+```
+
+`benchmark-score` exits with code `1` on regression (chrF++ drop above 1 point, gate pass-rate drop above 2%, or missing segments).
+
+To review only the blocks flagged by `check-batch`, use a model **different** from the translator:
+
+```bash
+.venv/bin/vertopress check-batch book_a batch_001.json batch_002.json --export-review
+# the reviewer fills suggested_translation and reviewer_note in work/book_a/review_queue.json
+.venv/bin/vertopress check-batch book_a batch_001.json batch_002.json --apply-review
+```
+
+Every change to an already-approved block is logged to `work/<book_id>/corrections.jsonl`. To export those pairs as preference data (DPO format), run `.venv/bin/python -m src.quality_lab export-corrections`.

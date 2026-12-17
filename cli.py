@@ -787,6 +787,20 @@ def cmd_term_fix(args: argparse.Namespace) -> None:
 
 
 def cmd_check_batch(args: argparse.Namespace) -> None:
+    if bool(getattr(args, "export_review", False)) or bool(getattr(args, "apply_review", False)):
+        import src.quality_lab as quality_lab
+
+        if bool(getattr(args, "export_review", False)):
+            res = quality_lab.export_review_queue(args.book_id, args.batch_files)
+            print(json.dumps({"action": "check-batch", "mode": "export-review", **res}, indent=2, ensure_ascii=False))
+        else:
+            res = quality_lab.apply_review_queue(
+                args.book_id,
+                batch_files=args.batch_files,
+                recheck=not bool(getattr(args, "no_fix", False)),
+            )
+            print(json.dumps({"action": "check-batch", "mode": "apply-review", **res}, indent=2, ensure_ascii=False))
+        return
     results = []
     for bf in args.batch_files:
         results.append(
@@ -1006,6 +1020,9 @@ def main() -> None:
     p_chk.add_argument("batch_files", nargs="+", help="Nome(s) ou caminho(s) do(s) lote(s) JSON (ex: batch_001.json)")
     p_chk.add_argument("--no-fix", action="store_true", help="Apenas audita sem aplicar auto-correção in-place")
     p_chk.add_argument("--lenient", action="store_true", help="Modo permissivo: mantém inglês residual, matemática e negrito fantasma apenas como avisos")
+    p_chk_rev = p_chk.add_mutually_exclusive_group()
+    p_chk_rev.add_argument("--export-review", action="store_true", help="Gera work/<book_id>/review_queue.json com os blocos da fila MQM para revisão por um segundo modelo")
+    p_chk_rev.add_argument("--apply-review", action="store_true", help="Aplica as sugestões de review_queue.json que passam nos portões objetivos e revalida os lotes")
     p_chk.set_defaults(func=cmd_check_batch)
 
     p_cc = sub.add_parser("check-code-comments", help="Audita e higieniza comentários de código (CODE_COMMENT) preservando 100%% da sintaxe e flags CLI")

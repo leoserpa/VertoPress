@@ -760,6 +760,50 @@ _EMPHASIZED_UI_LABEL_RE = re.compile(
 )
 
 
+_UI_LABEL_NON_BOLD_TAG_RE = re.compile(r"<(?!/?b>)[^<>]+>", re.IGNORECASE)
+_UI_LABEL_PLACEHOLDER_RE = re.compile(r"\x00UI[PT]\d+\x00")
+
+
+def _mask_for_ui_labels(text: str) -> Tuple[str, List[str]]:
+    """
+    Mascara tokens protegidos (`<c>`, `<m>`, `<code>`) como `\\x00UIP{n}\\x00` e as demais tags HTML
+    (exceto `<b>`/`</b>`) como `\\x00UIT{n}\\x00`, para que a busca de rótulos de UI destacados
+    nunca case aspas de atributos (`style="..."`, `id="c1"`) nem literais dentro de código protegido.
+    """
+    saved: List[str] = []
+
+    def _hold(kind: str):
+        def _inner(m: re.Match) -> str:
+            saved.append(m.group(0))
+            return f"\x00UI{kind}{len(saved) - 1}\x00"
+        return _inner
+
+    masked = _PROTECTED_INLINE_RE.sub(_hold("P"), text or "")
+    masked = _UI_LABEL_NON_BOLD_TAG_RE.sub(_hold("T"), masked)
+    return masked, saved
+
+
+def _unmask_ui_labels(text: str, saved: List[str]) -> str:
+    return _UI_LABEL_PLACEHOLDER_RE.sub(lambda m: saved[int(m.group(0)[4:-1])], text)
+
+
+def _iter_ui_label_matches(masked: str):
+    """Itera `(match, group_index, plain_label)` de rótulos destacados em texto já mascarado."""
+    for m in _EMPHASIZED_UI_LABEL_RE.finditer(masked):
+        gi = 1 if m.group(1) is not None else (2 if m.group(2) is not None else 3)
+        grp = m.group(gi) or ""
+        if "\x00UIP" in grp or (gi != 1 and "\x00UI" in grp):
+            continue
+        label = _UI_LABEL_PLACEHOLDER_RE.sub("", grp).strip()
+        if len(label) >= 2:
+            yield m, gi, label
+
+
+def _extract_ui_labels(text: str) -> List[str]:
+    masked, _ = _mask_for_ui_labels(text)
+    return [label for _m, _gi, label in _iter_ui_label_matches(masked)]
+
+
 def _norm_ui_label(txt: str) -> str:
     clean = re.sub(r"<[^>]+>", "", txt or "")
     clean = re.sub(r"[^\wÀ-ÿ\s\-]", " ", clean)
@@ -837,14 +881,8 @@ def check_prose_figure_ui_coherence(
         if not nearby_labels:
             continue
 
-        src_emph = [
-            (m.group(1) or m.group(2) or m.group(3) or "").strip()
-            for m in _EMPHASIZED_UI_LABEL_RE.finditer(src)
-        ]
-        trn_emph = [
-            (m.group(1) or m.group(2) or m.group(3) or "").strip()
-            for m in _EMPHASIZED_UI_LABEL_RE.finditer(trn)
-        ]
+        src_emph = _extract_ui_labels(src)
+        trn_emph = _extract_ui_labels(trn)
         if not src_emph or not trn_emph or len(src_emph) != len(trn_emph):
             continue
 
@@ -962,14 +1000,14 @@ def sync_prose_figure_ui_coherence(
             if not nearby:
                 continue
 
-            src_plain_unesc = html.unescape(re.sub(r"<[^>]+>", " ", src))
-            trn_matches = list(_EMPHASIZED_UI_LABEL_RE.finditer(trn))
+            src_plain_unesc = html.unescape(re.sub(r"<[^>]+>", " ", _PROTECTED_INLINE_RE.sub(" ", src)))
+            trn_masked, trn_saved = _mask_for_ui_labels(trn)
+            trn_matches = list(_iter_ui_label_matches(trn_masked))
             if not trn_matches:
                 continue
 
             replacements: List[Tuple[int, int, str]] = []
-            for m_tr in trn_matches:
-                t_lbl = (m_tr.group(1) or m_tr.group(2) or m_tr.group(3) or "").strip()
+            for m_tr, gi_tr, t_lbl in trn_matches:
                 tn = _norm_ui_label(t_lbl)
                 if not tn or tn in keep_in_en or tn not in nearby:
                     continue
@@ -979,13 +1017,15 @@ def sync_prose_figure_ui_coherence(
                 if len(cand_norms) != 1 or len({_norm_ui_label(v) for v in nearby[tn]}) != 1:
                     continue
                 canon_pt = next(iter(cand_norms.values()))
-                if m_tr.group(1) is not None:
-                    new_wrap = f"<b>{canon_pt}</b>"
-                elif m_tr.group(2) is not None:
-                    new_wrap = f"“{canon_pt}”"
-                else:
-                    new_wrap = f'"{canon_pt}"'
-                replacements.append((m_tr.start(), m_tr.end(), new_wrap))
+                grp_parts = re.split(r"(\x00UI[PT]\d+\x00)", m_tr.group(gi_tr) or "")
+                hit_idx = next(
+                    (i for i, part in enumerate(grp_parts) if i % 2 == 0 and t_lbl in part),
+                    None,
+                )
+                if hit_idx is None:
+                    continue
+                grp_parts[hit_idx] = grp_parts[hit_idx].replace(t_lbl, canon_pt, 1)
+                replacements.append((m_tr.start(gi_tr), m_tr.end(gi_tr), "".join(grp_parts)))
                 synced_items.append({
                     "page": pnum,
                     "block_id": blk.get("id", ""),
@@ -994,9 +1034,10 @@ def sync_prose_figure_ui_coherence(
                 })
 
             if replacements and auto_fix:
-                cur_trn = trn
+                cur_masked = trn_masked
                 for st, en, rep in sorted(replacements, key=lambda x: x[0], reverse=True):
-                    cur_trn = cur_trn[:st] + rep + cur_trn[en:]
+                    cur_masked = cur_masked[:st] + rep + cur_masked[en:]
+                cur_trn = _unmask_ui_labels(cur_masked, trn_saved)
                 if cur_trn != trn:
                     blk["translated_text"] = cur_trn
                     modified = True

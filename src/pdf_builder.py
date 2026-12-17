@@ -87,7 +87,39 @@ _FINGERPRINT_BLOCK_KEYS: Tuple[str, ...] = (
     "vector_fraction",
     "rotation",
     "protected_tokens",
+    "is_scanned_ocr_block",
+    "scanned_bg_color",
 )
+
+
+def _paint_scanned_ocr_paper_fills(page: pymupdf.Page, page_blocks: List[Dict[str, Any]]) -> int:
+    """
+    Para páginas escaneadas vetorizadas via OCR fallback, cobre o inglês raster original com a cor do papel
+    (inclusive blocos `[REDACT_ONLY]` / `[REMOVE_WATERMARK]`, pois `apply_redactions` não altera pixels da imagem).
+    Blocos ainda sem tradução nunca são cobertos. Retorna a quantidade de retângulos pintados.
+    """
+    painted = 0
+    for sc_b in page_blocks:
+        if not sc_b.get("is_scanned_ocr_block") or sc_b.get("skip_redact"):
+            continue
+        if not str(sc_b.get("translated_text") or "").strip():
+            continue
+        raw_sc_hex = str(sc_b.get("scanned_bg_color") or "#ffffff").lstrip("#")
+        sc_bg = (1.0, 1.0, 1.0)
+        if len(raw_sc_hex) == 6:
+            try:
+                sc_bg = (
+                    int(raw_sc_hex[0:2], 16) / 255.0,
+                    int(raw_sc_hex[2:4], 16) / 255.0,
+                    int(raw_sc_hex[4:6], 16) / 255.0,
+                )
+            except ValueError:
+                sc_bg = (1.0, 1.0, 1.0)
+        sc_rect = (pymupdf.Rect(sc_b.get("redact_bbox") or sc_b["bbox"]) + (-1.5, -1.5, 1.5, 1.5)) & page.rect
+        if not sc_rect.is_empty:
+            page.draw_rect(sc_rect, color=sc_bg, fill=sc_bg)
+            painted += 1
+    return painted
 
 
 def _compute_project_page_fingerprints(
@@ -233,12 +265,19 @@ def build_translated_pdf(
             bilingual_ok = (not bilingual) or bool(
                 prev_report.get("bilingual_pdf") and Path(str(prev_report["bilingual_pdf"])).is_file()
             )
-            if not dirty_pages and prev_report.get("toc_sig") == toc_sig and bilingual_ok:
+            if not dirty_pages and prev_report.get("toc_sig") == toc_sig:
                 tm_total_entries = update_tm_cache(preloaded_blocks, pdf_stem=source_pdf.stem)
+                noop_bilingual = prev_report.get("bilingual_pdf")
+                if not bilingual_ok:
+                    # Nada mudou no livro: gera apenas a Edição Bilíngue a partir do PDF já compilado
+                    bi_out_noop = output_path.with_name(f"{output_path.stem}_Bilingue_EN_PT-BR.pdf")
+                    build_bilingual_study_pdf(source_pdf, output_path, output_path=bi_out_noop, start_page=start_p)
+                    noop_bilingual = str(bi_out_noop)
                 noop_report = {
                     **prev_report,
                     "book_id": book_id,
                     "output_pdf": str(output_path),
+                    "bilingual_pdf": noop_bilingual,
                     "incremental": True,
                     "auto_incremental": True,
                     "auto_incremental_noop": True,
@@ -658,29 +697,9 @@ def build_translated_pdf(
                 if partial_img_rects and any(pb_r.intersects(ir) for ir in partial_img_rects):
                     pb["_in_raster_image"] = True
             equalize_sibling_box_scales(page_blocks, all_page_bboxes, page.rect, archive, vector_obstacles=vec_obstacles)
-            # Para páginas escaneadas vetorizadas via OCR fallback, cobre o inglês raster original com a cor do papel
-            # depois da extração de obstáculos vetoriais (não cria falsas paredes) e antes de desenhar o PT-BR.
-            for sc_b in page_blocks:
-                if not sc_b.get("is_scanned_ocr_block") or sc_b.get("skip_redact"):
-                    continue
-                sc_trn = str(sc_b.get("translated_text") or "").strip()
-                if not sc_trn or sc_trn in ("[REDACT_ONLY]", "[REMOVE_WATERMARK]"):
-                    continue
-                raw_sc_hex = str(sc_b.get("scanned_bg_color") or "#ffffff").lstrip("#")
-                if len(raw_sc_hex) == 6:
-                    try:
-                        sc_bg = (
-                            int(raw_sc_hex[0:2], 16) / 255.0,
-                            int(raw_sc_hex[2:4], 16) / 255.0,
-                            int(raw_sc_hex[4:6], 16) / 255.0,
-                        )
-                    except ValueError:
-                        sc_bg = (1.0, 1.0, 1.0)
-                else:
-                    sc_bg = (1.0, 1.0, 1.0)
-                sc_rect = (pymupdf.Rect(sc_b.get("redact_bbox", sc_b["bbox"])) + (-1.5, -1.5, 1.5, 1.5)) & page.rect
-                if not sc_rect.is_empty:
-                    page.draw_rect(sc_rect, color=sc_bg, fill=sc_bg)
+            # Páginas escaneadas: pinta o papel depois da extração de obstáculos vetoriais (não cria falsas paredes)
+            # e antes de desenhar o PT-BR.
+            _paint_scanned_ocr_paper_fills(page, page_blocks)
             for b in page_blocks:
                 if b.get("erase_vector_drawings"):
                     er = b.get("erase_rect") or [b["bbox"][0] - 6.0, b["bbox"][1] - 4.0, b["bbox"][2] + 6.0, b["bbox"][3] + 4.0]
@@ -783,7 +802,14 @@ def build_translated_pdf(
             only_pages_set=only_pages_set,
         )
         if theme and theme.lower() not in ("default", "white", "none"):
-            apply_reading_theme_to_pdf(doc, theme=theme)
+            # Em build incremental sobre o PDF já compilado, só as páginas restauradas do original precisam do tema
+            # (as demais já o receberam no build anterior; reaplicar empilharia retângulos duplicados).
+            theme_scope = (
+                set(only_pages_set)
+                if (incremental_mode and src_doc_for_incremental is not None and only_pages_set)
+                else None
+            )
+            apply_reading_theme_to_pdf(doc, theme=theme, only_pages=theme_scope)
 
         pymupdf.TOOLS.store_shrink(100)
         tmp_out = output_path.with_name(f".{output_path.stem}_{os.getpid()}.tmp.pdf")

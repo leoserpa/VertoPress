@@ -75,8 +75,9 @@ def certify_project(
     titles_res = synchronize_book_titles(book_id, auto_fix=True)
     index_sort_res = sort_project_index_pt_br(book_id, skip_if_sorted=True)
     toc_qa = audit_toc_bookmarks(book_id)
-    ui_sync_res = sync_prose_figure_ui_coherence(book_id, auto_fix=True)
+    # As regiões das imagens recebem polimento/glossário primeiro; só então a prosa copia o rótulo canônico final.
     img_preflight_fix = audit_project_images(book_id, scan_rendered=False, auto_fix=True)
+    ui_sync_res = sync_prose_figure_ui_coherence(book_id, auto_fix=True)
 
     # Estágio 2: Portão estrito lote a lote (`check-batch` estrito em 100% dos lotes)
     batches_dir = project_dir / "batches"
