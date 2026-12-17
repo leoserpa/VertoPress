@@ -413,10 +413,12 @@ def rerank_tm_candidates(
     source_text: str,
     candidates: Sequence[Tuple[str, str]],
     min_cosine: float = 0.84,
+    embedding_cache: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Reranqueia candidatos da Memória de Tradução `(matched_source, suggested_translation)`
     por similaridade semântica com `source_text`, permitindo reaproveitar paráfrases.
+    Quando `embedding_cache` é fornecido, evita recodificar textos já vistos na mesma sessão.
     """
     if not candidates or not _load_runtime():
         return None
@@ -425,12 +427,35 @@ def rerank_tm_candidates(
         return None
 
     clean_cands = [_clean_for_semantic(c[0]) for c in candidates]
-    q_emb = encode_texts([clean_q], prefix="query: ", batch_size=1)
-    c_embs = encode_texts(clean_cands, prefix="query: ", batch_size=16)
-    if q_emb is None or c_embs is None:
-        return None
+    if embedding_cache is not None:
+        if clean_q in embedding_cache:
+            q_vec = embedding_cache[clean_q]
+        else:
+            q_emb = encode_texts([clean_q], prefix="query: ", batch_size=1)
+            if q_emb is None:
+                return None
+            q_vec = q_emb[0]
+            if len(embedding_cache) < 4096:
+                embedding_cache[clean_q] = q_vec
 
-    sims = np.dot(c_embs, q_emb[0])
+        missing = list(dict.fromkeys(t for t in clean_cands if t not in embedding_cache))
+        if missing:
+            m_embs = encode_texts(missing, prefix="query: ", batch_size=16)
+            if m_embs is None:
+                return None
+            if len(embedding_cache) + len(missing) >= 4096:
+                embedding_cache.clear()
+            for txt, vec in zip(missing, m_embs):
+                embedding_cache[txt] = vec
+        c_embs = np.vstack([embedding_cache[t] for t in clean_cands])
+    else:
+        q_emb = encode_texts([clean_q], prefix="query: ", batch_size=1)
+        c_embs = encode_texts(clean_cands, prefix="query: ", batch_size=16)
+        if q_emb is None or c_embs is None:
+            return None
+        q_vec = q_emb[0]
+
+    sims = np.dot(c_embs, q_vec)
     best_idx = int(np.argmax(sims))
     best_sim = float(sims[best_idx])
     if best_sim < min_cosine:

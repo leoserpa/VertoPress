@@ -2438,19 +2438,41 @@ def extract_pdf_project(
         extraction_health = _compute_extraction_health(doc, all_blocks, skipped_stats, start_p, end_p)
 
     _enrich_blocks_with_context_and_cross_page_stitch(all_blocks)
-    # Injeta até 3 exemplos fuzzy (`tm_examples`, ordem crescente de similaridade) e `tm_hint` (score >= 88%)
+    # Injeta até 3 exemplos fuzzy (`tm_examples`, ordem crescente de similaridade) e `tm_hint` (score >= 88% ou paráfrase semântica)
     if tm_cache:
+        from .tm_store import _merge_semantic_hit
+
         fuzzy_tm = FuzzyTMIndex(tm_cache)
+        allow_sem_tm = not _is_synthetic_test_stem(book_id)
+        sem_queries_used = 0
         for blk in all_blocks:
             if blk.get("translated_text"):
                 continue
             src_txt = (blk.get("source_text") or "").strip()
             if 18 <= len(src_txt) <= 320:
-                examples = fuzzy_tm.lookup_top_k(src_txt, k=3, min_score=80.0)
+                examples = fuzzy_tm.lookup_top_k(src_txt, k=3, min_score=80.0, use_semantic=False)
+                if (
+                    allow_sem_tm
+                    and sem_queries_used < 120
+                    and 24 <= len(src_txt) <= 300
+                    and (not examples or float(examples[-1]["score"]) < 88.0)
+                ):
+                    sem_queries_used += 1
+                    sem_hit = fuzzy_tm.lookup_semantic(
+                        src_txt,
+                        min_lexical_score=88.0,
+                        min_cosine=0.86,
+                        candidate_pool=16,
+                    )
+                    if sem_hit is not None:
+                        examples = _merge_semantic_hit(examples, sem_hit, 3)
                 if examples:
                     blk["tm_examples"] = examples
-                    if float(examples[-1]["score"]) >= 88.0:
-                        blk["tm_hint"] = examples[-1]
+                    best_ex = examples[-1]
+                    if float(best_ex["score"]) >= 88.0 or (
+                        best_ex.get("match_type") == "semantic" and float(best_ex["score"]) >= 86.0
+                    ):
+                        blk["tm_hint"] = best_ex
     candidate_terms = _extract_candidate_terms(all_blocks)
     batches_meta = partition_and_save_batches(all_blocks, batches_dir, candidate_terms)
 

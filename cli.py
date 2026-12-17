@@ -731,8 +731,15 @@ def cmd_sort_index(args: argparse.Namespace) -> None:
 
 
 def cmd_sync_tm(args: argparse.Namespace) -> None:
+    from src.glossary_enforcer import sync_global_glossary
+
     total = sync_global_tm_cache()
-    payload: Dict[str, Any] = {"action": "sync-tm", "global_tm_entries": total}
+    gl_stats = sync_global_glossary()
+    payload: Dict[str, Any] = {
+        "action": "sync-tm",
+        "global_tm_entries": total,
+        "global_glossary": gl_stats,
+    }
     target_book = getattr(args, "book_id", None)
     if target_book:
         from src.tm_store import propagate_book_tm_hints

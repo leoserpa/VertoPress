@@ -5,6 +5,11 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/). Ent
 
 ## [Unreleased]
 
+### Added
+- **Glossário Global Compartilhado (`work/global_glossary.json`) e Busca Semântica na Memória de Tradução com Cache de Embeddings (Wave 15)** (`src/glossary_enforcer.py`, `src/semantic_qa.py`, `src/tm_store.py`, `src/pdf_extractor.py`, `cli.py`, `tests/test_wave15_global_glossary_and_semantic_tm.py`):
+  - **Glossário Global Compartilhado (`sync_global_glossary`)**: `vertopress sync-tm` agora consolida também os termos canônicos, `keep_in_english`, `terms`/`book_terms` e rótulos estruturais recorrentes de todos os projetos reais em `work/*/glossary.json` para `work/global_glossary.json` (com voto majoritário no `canonical_pt_br`, preservando variantes em `allowed_pt_br` e ignorando projetos sintéticos de teste); `build_or_load_glossary` semeia automaticamente todo livro novo real mantendo a precedência livro > global > padrão.
+  - **Paráfrases Semânticas na TM com Cache de Embeddings (`lookup_semantic` + `embedding_cache`)**: `rerank_tm_candidates` suporta `embedding_cache` para evitar recodificação repetida no encoder ONNX; `FuzzyTMIndex.lookup_semantic` aplica pré-filtro rápido `token_set_ratio` antes do reranking ONNX; `lookup_top_k`, `propagate_book_tm_hints` (`origin="book_tm_semantic"`) e `extract_pdf_project` (com orçamento limitado de consultas semânticas) passam a recuperar paráfrases além do match lexical estrito.
+
 ### Fixed
 - **Correções do Open Code Review (Ondas 13–14)** (`src/lang_detector.py`, `src/quality_lab.py`, `src/pdf_extractor.py`, `tests/test_wave14_prompt_coherence_and_auto_style.py`):
   - `detect_mixed_language_prompt_or_box` agora inspeciona também o texto de prosa fora de aspas quando uma linha contém trecho longo entre aspas retas (evitando que inglês fora das aspas passe despercebido).

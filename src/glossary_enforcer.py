@@ -3,6 +3,7 @@ import functools
 import html
 import json
 import re
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -193,18 +194,156 @@ def extract_recurring_structural_labels(
     return [{"source_label": txt, "occurrences": cnt, "canonical_pt_br": None} for txt, cnt in ranked]
 
 
+def sync_global_glossary(work_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """
+    Consolida decisões terminológicas canônicas de todos os projetos reais em
+    `work/*/glossary.json` para `work/global_glossary.json`, ignorando projetos sintéticos de teste.
+    """
+    from .config import WORK_DIR
+    from .tm_store import _atomic_write_json, is_synthetic_test_stem
+
+    base_work = Path(work_dir) if work_dir is not None else WORK_DIR
+    base_work.mkdir(parents=True, exist_ok=True)
+    out_path = base_work / "global_glossary.json"
+
+    enf_canon_counts: Dict[str, Counter] = defaultdict(Counter)
+    enf_allowed: Dict[str, List[str]] = defaultdict(list)
+    enf_forbidden: Dict[str, Dict[str, str]] = defaultdict(dict)
+    keep_set: set[str] = set(DEFAULT_KEEP_IN_ENGLISH)
+    terms_counts: Dict[str, Counter] = defaultdict(Counter)
+    labels_counts: Dict[str, Counter] = defaultdict(Counter)
+    books_scanned = 0
+
+    for gpath in sorted(base_work.glob("*/glossary.json")):
+        book_name = gpath.parent.name
+        if book_name.startswith("_") or is_synthetic_test_stem(book_name):
+            continue
+        try:
+            data = json.loads(gpath.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        books_scanned += 1
+
+        for raw_k, rule in (data.get("enforced_translations") or {}).items():
+            if not isinstance(rule, dict):
+                continue
+            k_norm = str(raw_k or "").strip().lower()
+            if not k_norm:
+                continue
+            canon = str(rule.get("canonical_pt_br") or "").strip()
+            if canon:
+                enf_canon_counts[k_norm][canon] += 1
+                if canon not in enf_allowed[k_norm]:
+                    enf_allowed[k_norm].append(canon)
+            for al in (rule.get("allowed_pt_br") or []):
+                al_s = str(al or "").strip()
+                if al_s and al_s not in enf_allowed[k_norm]:
+                    enf_allowed[k_norm].append(al_s)
+            for fb_k, fb_v in (rule.get("forbidden_pt") or {}).items():
+                fb_ks = str(fb_k or "").strip()
+                fb_vs = str(fb_v or "").strip()
+                if fb_ks and fb_vs:
+                    enf_forbidden[k_norm][fb_ks] = fb_vs
+
+        for kw in (data.get("keep_in_english") or []):
+            kw_s = str(kw or "").strip()
+            if kw_s:
+                keep_set.add(kw_s)
+
+        for tkey in ("terms", "book_terms"):
+            tdict = data.get(tkey)
+            if not isinstance(tdict, dict):
+                continue
+            for tk, tv in tdict.items():
+                if not isinstance(tk, str) or not isinstance(tv, str):
+                    continue
+                tks = tk.strip()
+                tvs = tv.strip()
+                if tks and tvs and len(tks) <= 80 and len(tvs) <= 100:
+                    terms_counts[tks][tvs] += 1
+
+        for item in (data.get("recurring_structural_labels") or []):
+            if not isinstance(item, dict):
+                continue
+            sl = str(item.get("source_label") or "").strip()
+            cp = str(item.get("canonical_pt_br") or "").strip()
+            if sl and cp:
+                labels_counts[sl][cp] += 1
+
+    merged_enforced: Dict[str, Dict[str, Any]] = {}
+    for k_norm in sorted(set(enf_canon_counts.keys()) | set(DEFAULT_ENFORCED_TRANSLATIONS.keys())):
+        counts = enf_canon_counts.get(k_norm)
+        if counts:
+            winner = min(counts.items(), key=lambda kv: (-kv[1], 0 if kv[0] == kv[0].lower() else 1, kv[0]))[0]
+            allowed_list: List[str] = [winner]
+            for cand in enf_allowed.get(k_norm, []):
+                if cand not in allowed_list:
+                    allowed_list.append(cand)
+            allowed_low = {a.lower() for a in allowed_list}
+            forbidden_map = {
+                fk: fv
+                for fk, fv in enf_forbidden.get(k_norm, {}).items()
+                if fk.lower() not in allowed_low and fk != winner
+            }
+            merged_enforced[k_norm] = {
+                "canonical_pt_br": winner,
+                "allowed_pt_br": allowed_list,
+                "forbidden_pt": forbidden_map,
+            }
+        else:
+            merged_enforced[k_norm] = dict(DEFAULT_ENFORCED_TRANSLATIONS[k_norm])
+
+    merged_keep = sorted(keep_set)
+    merged_terms: Dict[str, str] = {}
+    for tk, cnts in sorted(terms_counts.items()):
+        if tk.lower() in merged_enforced or not cnts:
+            continue
+        winner_v = min(cnts.items(), key=lambda kv: (-kv[1], kv[0]))[0]
+        merged_terms[tk] = winner_v
+
+    merged_labels: Dict[str, str] = {}
+    for sl, cnts in sorted(labels_counts.items()):
+        if not cnts:
+            continue
+        merged_labels[sl] = min(cnts.items(), key=lambda kv: (-kv[1], kv[0]))[0]
+
+    payload = {
+        "locale": "pt-BR",
+        "books_scanned": books_scanned,
+        "enforced_translations": merged_enforced,
+        "keep_in_english": merged_keep,
+        "terms": merged_terms,
+        "structural_labels": merged_labels,
+    }
+    _atomic_write_json(out_path, payload)
+    return {
+        "global_glossary_path": str(out_path),
+        "books_scanned": books_scanned,
+        "enforced_translations_count": len(merged_enforced),
+        "keep_in_english_count": len(merged_keep),
+        "terms_count": len(merged_terms),
+        "structural_labels_count": len(merged_labels),
+    }
+
+
 def build_or_load_glossary(
     project_dir: Path,
     candidate_terms: Optional[List[Dict[str, Any]]] = None,
     toc_items: Optional[List[Dict[str, Any]]] = None,
     all_blocks: Optional[List[Dict[str, Any]]] = None,
+    include_global: bool = True,
 ) -> Dict[str, Any]:
     """
     Cria ou atualiza `work/<book_id>/glossary.json` enriquecendo-o com:
-    - Regras terminológicas estruturadas (`enforced_translations` e `keep_in_english`).
+    - Regras terminológicas estruturadas (`enforced_translations` e `keep_in_english`),
+      semeadas opcionalmente por `work/global_glossary.json` para livros reais.
     - Mapa canônico de títulos do Sumário (`canonical_toc_titles`: title_en -> title_pt_br).
     - Candidatos extraídos por frequência no livro (`candidate_book_terms`).
     """
+    from .tm_store import is_synthetic_test_stem
+
     glossary_path = project_dir / "glossary.json"
     glossary: Dict[str, Any] = {}
     if glossary_path.exists():
@@ -212,6 +351,17 @@ def build_or_load_glossary(
             glossary = json.loads(glossary_path.read_text(encoding="utf-8"))
         except Exception:
             glossary = {}
+
+    global_gl: Dict[str, Any] = {}
+    if include_global and not is_synthetic_test_stem(project_dir.name):
+        gg_path = project_dir.parent / "global_glossary.json"
+        if gg_path.is_file():
+            try:
+                loaded_gg = json.loads(gg_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_gg, dict):
+                    global_gl = loaded_gg
+            except Exception:
+                global_gl = {}
 
     glossary.setdefault("locale", "pt-BR")
     glossary.setdefault(
@@ -239,14 +389,27 @@ def build_or_load_glossary(
     )
 
     enforced = glossary.get("enforced_translations") or {}
+    for k, v in (global_gl.get("enforced_translations") or {}).items():
+        if k not in enforced and isinstance(v, dict):
+            enforced[k] = v
     for k, v in DEFAULT_ENFORCED_TRANSLATIONS.items():
         if k not in enforced:
             enforced[k] = v
     glossary["enforced_translations"] = enforced
 
     keep_en = set(glossary.get("keep_in_english") or [])
+    keep_en.update(str(t) for t in (global_gl.get("keep_in_english") or []) if str(t).strip())
     keep_en.update(DEFAULT_KEEP_IN_ENGLISH)
     glossary["keep_in_english"] = sorted(keep_en)
+
+    global_terms = global_gl.get("terms") or {}
+    if isinstance(global_terms, dict) and global_terms:
+        book_terms_dict = dict(glossary.get("terms") or {})
+        for tk, tv in global_terms.items():
+            if tk not in book_terms_dict and isinstance(tv, str) and tv.strip():
+                book_terms_dict[tk] = tv.strip()
+        if book_terms_dict:
+            glossary["terms"] = book_terms_dict
 
     if candidate_terms is not None and "candidate_book_terms" not in glossary:
         glossary["candidate_book_terms"] = candidate_terms
@@ -254,6 +417,15 @@ def build_or_load_glossary(
     if all_blocks is not None and "recurring_structural_labels" not in glossary:
         recurring = extract_recurring_structural_labels(all_blocks)
         if recurring:
+            g_labels_low = {
+                str(k).strip().lower(): str(v).strip()
+                for k, v in (global_gl.get("structural_labels") or {}).items()
+                if str(k).strip() and str(v).strip()
+            }
+            for item in recurring:
+                sl_low = str(item.get("source_label") or "").strip().lower()
+                if item.get("canonical_pt_br") is None and sl_low in g_labels_low:
+                    item["canonical_pt_br"] = g_labels_low[sl_low]
             glossary["recurring_structural_labels"] = recurring
 
     # Sincroniza títulos canônicos do TOC (title_en -> title_pt_br)
