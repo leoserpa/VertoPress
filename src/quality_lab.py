@@ -114,6 +114,7 @@ def append_correction_records(book_id: str, records: Sequence[Dict[str, Any]]) -
                 "chosen": chosen,
                 "origin": str(rec.get("origin") or "manual"),
                 "note": str(rec.get("note") or ""),
+                "mqm_errors": list(rec.get("mqm_errors") or []),
             }, ensure_ascii=False))
         if new_lines:
             with path.open("a", encoding="utf-8") as fh:
@@ -553,17 +554,399 @@ def score_benchmark(
 
 
 # ---------------------------------------------------------------------------
-# 4. Revisão cruzada entre modelos (review_queue.json)
+# 4. Revisão cruzada GEMBA-MQM, Best-of-N (QE + MBR), pesquisa e revisão monolíngue
 # ---------------------------------------------------------------------------
 _REVIEWER_RULES = [
-    "Revise apenas os itens listados; preencha `suggested_translation` somente quando houver melhoria real.",
+    "Anote `error_spans` (GEMBA-MQM: `span`, `category`, `severity`: minor|major|critical) antes de reescrever.",
+    "Preencha `suggested_translation` somente com melhoria real; em trechos críticos, pode listar 2–3 `candidates` para escolha automática (QE + MBR).",
     "Mantenha 100% das tags <c id=...> e <m id=...> com o mesmo id e conteúdo.",
     "Em texto colorido com <b>/<i>/<u>/<s>, a tag <span style=\"color:#HEX\"> deve ser a mais interna.",
     "Português do Brasil editorial: sem lusitanismos, sem calques (eventually -> com o tempo; assuming -> supondo).",
     "Preserve todos os números, sinais e negações; vírgula decimal fora de <c>.",
-    "Respeite `target_char_budget`; frases enxutas e naturais.",
-    "Use `reviewer_note` para explicar a mudança em uma frase.",
+    "Respeite `target_char_budget`; use `reviewer_note` para explicar a mudança em uma frase.",
 ]
+
+_MQM_SEVERITY_WEIGHTS: Dict[str, int] = {"minor": 1, "major": 5, "critical": 25}
+
+_RESEARCH_IDIOMS_AND_COGNATES: Sequence[Tuple[str, re.Pattern, str]] = tuple(
+    (lbl, re.compile(rx_s, re.IGNORECASE), tip)
+    for lbl, rx_s, tip in (
+        ("assuming that", r"\bassuming\s+that\b", "supondo que / partindo do princípio de que (nunca 'assumindo que')"),
+        ("eventually", r"\beventually\b", "com o tempo / ao final / mais tarde (nunca 'eventualmente')"),
+        ("actually", r"\bactually\b", "na verdade / de fato (nunca 'atualmente')"),
+        ("currently", r"\bcurrently\b", "atualmente / no momento"),
+        ("in order to", r"\bin\s+order\s+to\b", "para (nunca 'em ordem para')"),
+        ("out of the box", r"\bout[\s\-]of[\s\-]the[\s\-]box\b", "pronto para uso / de fábrica"),
+        ("under the hood", r"\bunder\s+the\s+hood\b", "por baixo dos panos / internamente"),
+        ("rule of thumb", r"\brule\s+of\s+thumb\b", "regra prática"),
+        ("bottleneck", r"\bbottle[\s\-]?necks?\b", "gargalo(s)"),
+        ("trade-off", r"\btrade[\s\-]?offs?\b", "compromisso(s) / equilíbrio entre custo e benefício"),
+        ("state of the art", r"\bstate[\s\-]of[\s\-]the[\s\-]art\b", "estado da arte / ponta"),
+        ("silver bullet", r"\bsilver\s+bullet\b", "solução mágica / bala de prata"),
+        ("in a nutshell", r"\bin\s+a\s+nutshell\b", "em resumo"),
+        ("at the end of the day", r"\bat\s+the\s+end\s+of\s+the[\s\-]day\b", "no fim das contas"),
+        ("realize", r"\brealiz(?:e|es|ed|ing)\b", "perceber / dar-se conta (atenção ao falso cognato 'realizar')"),
+        ("support", r"\bsupport(?:s|ed|ing)?\b", "oferecer suporte / ser compatível com / sustentar"),
+    )
+)
+_YOU_PRONOUN_RE = re.compile(r"\b(?:you|your|yourself)\b")
+_WE_PRONOUN_RE = re.compile(r"\b(?:we|our|ourselves)\b")
+_HIGH_IMPACT_RE = re.compile(r"\b(?:key\s+lessons?|takeaways?|summary|warning|note|tip)\b")
+
+_TRANSLATIONESE_RE = re.compile(
+    r"\b(?:é mostrado|como é mostrado|como pode ser visto|a fim de|com o objetivo de|"
+    r"é importante notar|é importante observar|devido ao fato|pelo fato de|"
+    r"de maneira a|de modo a|de forma a|assumindo que|eventualmente|em ordem para|no sentido de)\b",
+    re.IGNORECASE,
+)
+
+
+def build_pre_translation_brief(
+    book_id: str,
+    max_terms: int = 25,
+    max_idioms: int = 12,
+    force: bool = False,
+) -> Dict[str, Any]:
+    """
+    Fase de Pesquisa Pré-Tradução + Guia de Estilo por livro (Briakou et al., WMT 2024; TransAgents, TACL 2025):
+    inspeciona os lotes, `glossary.json` e `toc.json` para gerar `work/<book_id>/style_guide.json` com
+    tratamento, tom, política terminológica, falsos cognatos/expressões reais do livro e resumo por lote.
+    """
+    project_dir = WORK_DIR / book_id
+    bdir = project_dir / "batches"
+    if not bdir.is_dir():
+        raise FileNotFoundError(f"Pasta de lotes não encontrada: {bdir}")
+
+    sg_path = project_dir / "style_guide.json"
+    prev_sg: Dict[str, Any] = {}
+    if sg_path.is_file() and not force:
+        try:
+            prev_sg = json.loads(sg_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            prev_sg = {}
+
+    glossary: Dict[str, Any] = {}
+    gl_path = project_dir / "glossary.json"
+    if gl_path.is_file():
+        try:
+            glossary = json.loads(gl_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            glossary = {}
+
+    you_cnt = 0
+    we_cnt = 0
+    idiom_counts: Counter = Counter()
+    idiom_hints: Dict[str, str] = {}
+    chapter_briefs: List[Dict[str, Any]] = []
+
+    for bp in sorted(bdir.glob("batch_*.json")):
+        try:
+            bdata = json.loads(bp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        blks = bdata.get("blocks", [])
+        batch_pages = sorted({int(b.get("page", 0)) for b in blks if b.get("page")})
+        headings: List[str] = []
+        batch_idioms: set = set()
+        high_impact_ids: List[str] = []
+        for b in blks:
+            b_type = str(b.get("type") or "PROSE")
+            if b_type in _SKIP_TYPES or b.get("skip_redact"):
+                continue
+            plain_src = _plain(str(b.get("source_text") or ""))
+            if not plain_src:
+                continue
+            low = plain_src.lower()
+            you_cnt += len(_YOU_PRONOUN_RE.findall(low))
+            we_cnt += len(_WE_PRONOUN_RE.findall(low))
+            role = str((b.get("context_hint") or {}).get("layout_role") or "")
+            if b_type == "HEADING" or role == "heading":
+                headings.append(plain_src[:90])
+                high_impact_ids.append(str(b.get("id") or ""))
+            elif _HIGH_IMPACT_RE.search(low):
+                high_impact_ids.append(str(b.get("id") or ""))
+            for label, rx_pat, pt_tip in _RESEARCH_IDIOMS_AND_COGNATES:
+                hits = len(rx_pat.findall(plain_src))
+                if hits:
+                    idiom_counts[label] += hits
+                    idiom_hints[label] = pt_tip
+                    batch_idioms.add(label)
+        chapter_briefs.append({
+            "batch": bp.name,
+            "pages": batch_pages,
+            "headings": headings[:12],
+            "idioms_found": sorted(batch_idioms),
+            "high_impact_block_ids": [x for x in high_impact_ids if x][:20],
+        })
+
+    if you_cnt >= max(2, int(we_cnt * 0.4)):
+        auto_address = "você (segunda pessoa direta, voz ativa)"
+    elif we_cnt >= 2:
+        auto_address = "nós (primeira pessoa do plural inclusiva, voz ativa)"
+    else:
+        auto_address = "impessoal técnico em voz ativa (evitando passiva pesada)"
+
+    keep_en = list(glossary.get("keep_in_english") or [])[:max_terms]
+    enforced = dict(list((glossary.get("enforced_translations") or {}).items())[:max_terms])
+    idioms_list = [
+        {"en": lbl, "pt_br_guidance": idiom_hints[lbl], "occurrences": int(cnt)}
+        for lbl, cnt in idiom_counts.most_common(max_idioms)
+    ]
+    style_guide = {
+        "book_id": book_id,
+        "created_at": prev_sg.get("created_at") or _now_iso(),
+        "updated_at": _now_iso(),
+        "register": prev_sg.get("register") or "editorial_tecnico_pt_br",
+        "form_of_address": prev_sg.get("form_of_address") or auto_address,
+        "style_rules": prev_sg.get("style_rules") or [
+            "Português do Brasil natural e direto; zero lusitanismos e zero calques do inglês.",
+            "Títulos em Sentence case; vírgula decimal fora de <c>; horários BR (9h53, sem am/pm).",
+            "Preservar 100% das tags <c>/<m> e respeitar target_char_budget e orig_line_count.",
+            "Em blocos de alto impacto (capa, títulos, quadros de lições), preferir frases enxutas e precisas.",
+        ],
+        "terminology_policy": {
+            "keep_in_english": keep_en,
+            "enforced_translations": enforced,
+        },
+        "false_cognates_and_idioms": idioms_list,
+        "chapter_briefs": chapter_briefs,
+    }
+    _atomic_write_json(sg_path, style_guide)
+    return {
+        "book_id": book_id,
+        "style_guide": str(sg_path),
+        "form_of_address": style_guide["form_of_address"],
+        "idioms_detected_count": len(idioms_list),
+        "chapter_briefs_count": len(chapter_briefs),
+    }
+
+
+def export_monolingual_proofread_queue(
+    book_id: str,
+    batch_files: Optional[Sequence[str]] = None,
+    max_items: int = 120,
+) -> Dict[str, Any]:
+    """
+    Etapa 4 de Briakou et al. (WMT 2024): exporta `work/<book_id>/proofread_queue.json` contendo
+    APENAS o texto em português (sem `source_text`), para o revisor ler o texto como obra nativa em PT-BR
+    e eliminar tradutês/calques. Ao aplicar com `apply_review_queue`, os portões bilíngues continuam ativos.
+    """
+    project_dir = WORK_DIR / book_id
+    bdir = project_dir / "batches"
+    target_batches = [Path(b).name for b in batch_files] if batch_files else [p.name for p in sorted(bdir.glob("batch_*.json"))]
+    prioritized: List[Tuple[int, Dict[str, Any]]] = []
+
+    for bname in target_batches:
+        bpath = bdir / bname
+        if not bpath.is_file():
+            continue
+        bdata = json.loads(bpath.read_text(encoding="utf-8"))
+        blocks = bdata.get("blocks", [])
+        for i, blk in enumerate(blocks):
+            b_type = str(blk.get("type") or "PROSE")
+            trn = str(blk.get("translated_text") or "").strip()
+            if b_type in _SKIP_TYPES or blk.get("skip_redact") or not trn or trn in _MARKERS:
+                continue
+            plain_t = _plain(trn)
+            if len(_ALPHA_WORD_RE.findall(plain_t)) < 3:
+                continue
+            hits = _TRANSLATIONESE_RE.findall(plain_t)
+            prio = 0 if hits else (1 if b_type == "HEADING" else 2)
+            prioritized.append((prio, {
+                "item_id": f"{bname}::{blk.get('id')}",
+                "batch": bname,
+                "block_id": blk.get("id"),
+                "page": blk.get("page"),
+                "type": b_type,
+                "signals": sorted({h.lower() for h in hits}),
+                "current_translation": trn,
+                "protected_tokens": blk.get("protected_tokens") or {},
+                "target_char_budget": blk.get("target_char_budget"),
+                "context_before": _plain(str(blocks[i - 1].get("translated_text") or "")) if i > 0 else "",
+                "context_after": _plain(str(blocks[i + 1].get("translated_text") or "")) if i + 1 < len(blocks) else "",
+                "suggested_translation": None,
+                "reviewer_note": "",
+                "status": "pending",
+            }))
+
+    prioritized.sort(key=lambda pair: (pair[0], int(pair[1].get("page") or 0), str(pair[1].get("block_id") or "")))
+    items = [it for _p, it in prioritized[: max(1, int(max_items))]]
+    qpath = project_dir / "proofread_queue.json"
+    _atomic_write_json(qpath, {
+        "book_id": book_id,
+        "created_at": _now_iso(),
+        "monolingual_mode": True,
+        "reviewer_rules": [
+            "Leia apenas o texto em português como um livro técnico escrito originalmente no Brasil.",
+            "Reescreva em `suggested_translation` apenas quando soar traduzido, truncado ou prolixo.",
+            "Nunca altere tags <c>/<m>, números, datas ou sentido das negações (serão validados ao aplicar).",
+        ],
+        "items": items,
+    })
+    return {"book_id": book_id, "proofread_queue": str(qpath), "items_count": len(items)}
+
+
+def rerank_translation_candidates(
+    source_text: str,
+    candidates: Sequence[str],
+    *,
+    protected_tokens: Optional[Dict[str, str]] = None,
+    target_char_budget: Optional[int] = None,
+    use_semantic: bool = True,
+) -> Dict[str, Any]:
+    """
+    Reranking consciente de qualidade (Best-of-N com portões objetivos + consenso MBR via chrF++ +
+    estimativa sem referência ONNX opcional; Freitag et al., EMNLP 2023).
+    Candidatos que passam em todos os portões objetivos sempre vencem candidatos com falha.
+    """
+    from .verifier_linguistics import check_and_fix_pt_br_text, check_negation_invariance
+
+    cleaned_cands: List[Tuple[int, str]] = [
+        (idx, str(c).strip()) for idx, c in enumerate(candidates) if str(c or "").strip()
+    ]
+    if not cleaned_cands:
+        return {"best_translation": "", "best_index": -1, "best_passed_gates": False,
+                "used_semantic_qe": False, "ranked_candidates": []}
+
+    qe_scores: Optional[List[float]] = None
+    used_sem = False
+    if use_semantic:
+        try:
+            from .semantic_qa import judge_translation_pairs, score_translation_pairs
+
+            pairs = [(source_text, txt) for _i, txt in cleaned_cands]
+            sims = score_translation_pairs(pairs)
+            judges = judge_translation_pairs(pairs)
+            if sims and judges and len(sims) == len(cleaned_cands) and len(judges) == len(cleaned_cands):
+                qe_scores = [round(0.40 * float(s) + 0.60 * float(j), 4) for s, j in zip(sims, judges)]
+                used_sem = True
+            elif judges and len(judges) == len(cleaned_cands):
+                qe_scores = [round(float(j), 4) for j in judges]
+                used_sem = True
+            elif sims and len(sims) == len(cleaned_cands):
+                qe_scores = [round(float(s), 4) for s in sims]
+                used_sem = True
+        except Exception:
+            qe_scores = None
+
+    rows: List[Dict[str, Any]] = []
+    for pos, (orig_idx, txt) in enumerate(cleaned_cands):
+        fails = _gate_failures(source_text, txt, protected_tokens)
+        if check_negation_invariance(source_text, txt):
+            fails.append("negation")
+        pt_issues = check_and_fix_pt_br_text(txt, auto_fix=False)[1]
+        calque_hits = len(_TRANSLATIONESE_RE.findall(_plain(txt)))
+        budget_sc = 1.0
+        if target_char_budget and int(target_char_budget) > 0:
+            ratio = len(_plain(txt)) / float(int(target_char_budget))
+            if ratio > 1.05:
+                budget_sc = max(0.0, 1.0 - (ratio - 1.05) / 0.45)
+        rows.append({
+            "index": orig_idx,
+            "translation": txt,
+            "gate_failures": fails,
+            "passed_gates": len(fails) == 0,
+            "pt_pt_issues": len(pt_issues),
+            "calque_hits": calque_hits,
+            "budget_score": round(budget_sc, 4),
+            "qe_score": qe_scores[pos] if qe_scores is not None else None,
+        })
+
+    valid_rows = [r for r in rows if r["passed_gates"]]
+    for r in rows:
+        peers = [p["translation"] for p in valid_rows if p is not r]
+        if peers:
+            mbr = sum(chrf_pp(r["translation"], pt) / 100.0 for pt in peers) / len(peers)
+        else:
+            mbr = 1.0 if r["passed_gates"] else 0.0
+        r["mbr_chrf"] = round(mbr, 4)
+        if used_sem and r["qe_score"] is not None:
+            base = 0.55 * float(r["qe_score"]) + 0.30 * mbr + 0.15 * float(r["budget_score"])
+        else:
+            base = 0.70 * mbr + 0.30 * float(r["budget_score"])
+        r["combined_score"] = round(
+            base - 0.05 * int(r["pt_pt_issues"]) - 0.04 * int(r["calque_hits"]) - float(len(r["gate_failures"])),
+            4,
+        )
+
+    rows.sort(key=lambda r: (r["passed_gates"], r["combined_score"], -r["index"]), reverse=True)
+    best = rows[0]
+    return {
+        "best_translation": best["translation"],
+        "best_index": best["index"],
+        "best_passed_gates": best["passed_gates"],
+        "used_semantic_qe": used_sem,
+        "ranked_candidates": rows,
+    }
+
+
+def summarize_mqm_review_scores(
+    book_id: str,
+    review_path: Optional[Path] = None,
+    save_report: bool = True,
+) -> Dict[str, Any]:
+    """
+    Calcula a pontuação GEMBA-MQM ponderada (`minor=1`, `major=5`, `critical=25`, normalizada por 100 palavras)
+    e o detalhamento por categoria, gravidade e modelo a partir de `review_queue.json`.
+    """
+    project_dir = WORK_DIR / book_id
+    qpath = Path(review_path) if review_path else project_dir / "review_queue.json"
+    if not qpath.is_file():
+        raise FileNotFoundError(f"Fila de revisão não encontrada: {qpath}")
+    queue = json.loads(qpath.read_text(encoding="utf-8"))
+
+    by_sev: Counter = Counter()
+    by_cat: Counter = Counter()
+    total_penalty = 0
+    total_words = 0
+    items_with_errors = 0
+    top_items: List[Dict[str, Any]] = []
+    items = queue.get("items", [])
+
+    for it in items:
+        total_words += max(1, len(_plain(str(it.get("current_translation") or "")).split()))
+        spans = [s for s in (it.get("error_spans") or []) if isinstance(s, dict)]
+        item_pen = 0
+        for sp in spans:
+            sev = str(sp.get("severity") or "minor").strip().lower()
+            if sev not in _MQM_SEVERITY_WEIGHTS:
+                sev = "minor"
+            cat = str(sp.get("category") or "Other").strip() or "Other"
+            by_sev[sev] += 1
+            by_cat[cat] += 1
+            w = _MQM_SEVERITY_WEIGHTS[sev]
+            item_pen += w
+            total_penalty += w
+        if item_pen > 0:
+            items_with_errors += 1
+            top_items.append({
+                "item_id": it.get("item_id"),
+                "block_id": it.get("block_id"),
+                "penalty": item_pen,
+                "errors_count": len(spans),
+            })
+
+    mqm_score = round(max(0.0, 100.0 - (total_penalty / float(max(1, total_words))) * 100.0), 2)
+    report: Dict[str, Any] = {
+        "book_id": book_id,
+        "created_at": _now_iso(),
+        "translator_model": str(queue.get("translator_model") or ""),
+        "reviewer_model": str(queue.get("reviewer_model") or ""),
+        "items_reviewed": len(items),
+        "items_with_errors": items_with_errors,
+        "clean_items": len(items) - items_with_errors,
+        "total_words": total_words,
+        "total_penalty": total_penalty,
+        "mqm_score": mqm_score,
+        "by_severity": {k: int(by_sev.get(k, 0)) for k in ("minor", "major", "critical")},
+        "by_category": dict(by_cat.most_common()),
+        "top_error_items": sorted(top_items, key=lambda x: -x["penalty"])[:15],
+    }
+    if save_report:
+        out_p = project_dir / "mqm_report.json"
+        _atomic_write_json(out_p, report)
+        report["report_path"] = str(out_p)
+    return report
 
 
 def export_review_queue(
@@ -571,6 +954,8 @@ def export_review_queue(
     batch_files: Sequence[str],
     reports: Optional[Dict[str, Dict[str, Any]]] = None,
     max_items: int = 200,
+    translator_model: str = "",
+    reviewer_model: str = "",
 ) -> Dict[str, Any]:
     """
     Gera `work/<book_id>/review_queue.json` com os blocos apontados pela fila MQM do `check-batch`
@@ -618,6 +1003,8 @@ def export_review_queue(
                 "target_char_budget": blk.get("target_char_budget"),
                 "context_before": _plain(str(blocks[i - 1].get("translated_text") or "")) if i > 0 else "",
                 "context_after": _plain(str(blocks[i + 1].get("translated_text") or "")) if i + 1 < len(blocks) else "",
+                "error_spans": [],
+                "candidates": [],
                 "suggested_translation": None,
                 "reviewer_note": "",
                 "status": "pending",
@@ -628,6 +1015,8 @@ def export_review_queue(
     queue = {
         "book_id": book_id,
         "created_at": _now_iso(),
+        "translator_model": translator_model,
+        "reviewer_model": reviewer_model,
         "reviewer_rules": _REVIEWER_RULES,
         "items": items,
     }
@@ -691,13 +1080,15 @@ def apply_review_queue(
     batches_cache: Dict[str, Dict[str, Any]] = {}
     touched: set = set()
 
+    is_monolingual = bool(queue.get("monolingual_mode"))
     for item in queue.get("items", []):
         bname = str(item.get("batch") or "")
         if allowed is not None and bname not in allowed:
             continue
         sugg = str(item.get("suggested_translation") or "").strip()
+        raw_cands = [str(c).strip() for c in (item.get("candidates") or []) if str(c or "").strip()]
         current = str(item.get("current_translation") or "").strip()
-        if not sugg or sugg == current:
+        if not sugg and not raw_cands:
             continue
         if bname not in batches_cache:
             bpath = project_dir / "batches" / bname
@@ -713,7 +1104,31 @@ def apply_review_queue(
             item["status"] = "stale"
             rejected.append({"item_id": item.get("item_id"), "reasons": ["stale_block_changed"]})
             continue
-        reasons = _review_rejection_reasons(item, current, sugg)
+        src_eff = str(item.get("source_text") or blk.get("source_text") or "")
+        item_ctx = {
+            **item,
+            "source_text": src_eff,
+            "protected_tokens": item.get("protected_tokens") or blk.get("protected_tokens") or {},
+            "target_char_budget": item.get("target_char_budget") or blk.get("target_char_budget"),
+        }
+        if not sugg and raw_cands:
+            rr = rerank_translation_candidates(
+                src_eff,
+                [current, *raw_cands],
+                protected_tokens=item_ctx["protected_tokens"],
+                target_char_budget=item_ctx["target_char_budget"],
+                use_semantic=True,
+            )
+            if rr["best_index"] > 0 and rr["best_passed_gates"]:
+                sugg = rr["best_translation"]
+                item["suggested_translation"] = sugg
+                item["selected_via"] = "best_of_n_qe_mbr"
+            else:
+                item["status"] = "kept_current"
+                continue
+        if not sugg or sugg == current:
+            continue
+        reasons = _review_rejection_reasons(item_ctx, current, sugg)
         if reasons:
             item["status"] = "rejected"
             item["rejection_reasons"] = reasons
@@ -726,11 +1141,12 @@ def apply_review_queue(
         corrections.append({
             "block_id": item.get("block_id"),
             "page": item.get("page"),
-            "source_text": item.get("source_text"),
+            "source_text": src_eff,
             "rejected": current,
             "chosen": sugg,
-            "origin": "cross_model_review",
+            "origin": "monolingual_proofread" if is_monolingual else "cross_model_review",
             "note": str(item.get("reviewer_note") or ""),
+            "mqm_errors": list(item.get("error_spans") or []),
         })
 
     for bname in sorted(touched):
@@ -747,6 +1163,12 @@ def apply_review_queue(
             rechecked.append({"batch": bname, "status": rep.get("status"),
                               "mqm_refine_queue_count": rep.get("mqm_refine_queue_count", 0)})
 
+    mqm_summary = (
+        summarize_mqm_review_scores(book_id, review_path=qpath, save_report=True)
+        if any(it.get("error_spans") for it in queue.get("items", []))
+        else None
+    )
+
     return {
         "book_id": book_id,
         "applied_count": len(applied),
@@ -754,6 +1176,7 @@ def apply_review_queue(
         "applied": applied,
         "rejected": rejected,
         "batches_rechecked": rechecked,
+        "mqm_summary": mqm_summary,
     }
 
 
@@ -782,6 +1205,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_c.add_argument("--books", nargs="*", default=None)
     p_c.add_argument("--out", default=None, help="Padrão: work/_benchmarks/corrections_dpo.jsonl")
 
+    p_rb = sub.add_parser("research-brief", help="Gera work/<book_id>/style_guide.json com pesquisa pré-tradução")
+    p_rb.add_argument("book_id")
+    p_rb.add_argument("--force", action="store_true")
+
+    p_pe = sub.add_parser("proofread-export", help="Exporta fila monolíngue PT-BR (proofread_queue.json)")
+    p_pe.add_argument("book_id")
+    p_pe.add_argument("--batches", nargs="*", default=None)
+    p_pe.add_argument("--max", type=int, default=120)
+
+    p_pa = sub.add_parser("proofread-apply", help="Aplica proofread_queue.json com validação de portões bilíngues")
+    p_pa.add_argument("book_id")
+    p_pa.add_argument("--no-recheck", action="store_true")
+
+    p_mq = sub.add_parser("mqm-report", help="Calcula a nota GEMBA-MQM ponderada de review_queue.json")
+    p_mq.add_argument("book_id")
+    p_mq.add_argument("--review", default=None)
+
+    p_rr = sub.add_parser("rerank-candidates", help="Escolhe a melhor tradução entre N candidatos (portões + QE + MBR)")
+    p_rr.add_argument("--source", required=True)
+    p_rr.add_argument("--candidates", nargs="+", required=True)
+    p_rr.add_argument("--budget", type=int, default=None)
+    p_rr.add_argument("--no-semantic", action="store_true")
+
     args = parser.parse_args(list(argv) if argv is not None else None)
     bench_root = WORK_DIR / "_benchmarks"
     if args.cmd == "benchmark-build":
@@ -799,6 +1245,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 1 if res["regression"]["is_regression"] else 0
+    if args.cmd == "research-brief":
+        print(json.dumps(build_pre_translation_brief(args.book_id, force=args.force), indent=2, ensure_ascii=False))
+        return 0
+    if args.cmd == "proofread-export":
+        print(json.dumps(export_monolingual_proofread_queue(args.book_id, args.batches, args.max), indent=2, ensure_ascii=False))
+        return 0
+    if args.cmd == "proofread-apply":
+        res = apply_review_queue(
+            args.book_id,
+            review_path=WORK_DIR / args.book_id / "proofread_queue.json",
+            recheck=not args.no_recheck,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+    if args.cmd == "mqm-report":
+        res = summarize_mqm_review_scores(args.book_id, review_path=Path(args.review) if args.review else None)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+    if args.cmd == "rerank-candidates":
+        res = rerank_translation_candidates(
+            args.source,
+            args.candidates,
+            target_char_budget=args.budget,
+            use_semantic=not args.no_semantic,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
     res = export_corrections_dataset(Path(args.out) if args.out else bench_root / "corrections_dpo.jsonl", args.books)
     print(json.dumps(res, indent=2, ensure_ascii=False))
     return 0

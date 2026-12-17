@@ -136,6 +136,79 @@ class FuzzyTMIndex:
             "score": round(best_score, 1),
         }
 
+    def lookup_top_k(
+        self,
+        source_text: str,
+        k: int = 3,
+        min_score: float = 78.0,
+    ) -> List[Dict[str, Any]]:
+        """
+        Retorna até `k` exemplos fuzzy aprovados da Memória de Tradução (Moslem et al., EAMT 2023),
+        ordenados em ordem CRESCENTE de similaridade (o exemplo mais parecido por último, logo antes
+        do segmento a traduzir, maximizando adaptação em contexto).
+        """
+        k = max(1, int(k))
+        norm_q = normalize_tm_for_fuzzy(source_text)
+        qlen = len(norm_q)
+        if qlen < 12 or qlen > 360:
+            return []
+
+        min_l = max(12, int(qlen * 0.70))
+        max_l = int(qlen * 1.30)
+        b_start, b_end = min_l // 16, max_l // 16
+        candidates: List[Tuple[str, str, str]] = []
+        for bi in range(b_start, b_end + 1):
+            for entry in self.buckets.get(bi, ()):
+                if min_l <= len(entry[0]) <= max_l:
+                    candidates.append(entry)
+        if not candidates:
+            return []
+
+        scored: List[Tuple[float, str, str]] = []
+        if self._rf_process is not None and self._rf_fuzz is not None:
+            norms = [c[0] for c in candidates]
+            hits = self._rf_process.extract(
+                norm_q,
+                norms,
+                scorer=self._rf_fuzz.ratio,
+                limit=max(k * 4, 12),
+                score_cutoff=min_score,
+            )
+            for _m, raw_sc, idx in hits:
+                _nc, m_src, m_trn = candidates[idx]
+                eff_sc = min(float(raw_sc), 99.0) if m_src != source_text else float(raw_sc)
+                if eff_sc >= min_score:
+                    scored.append((round(eff_sc, 1), m_src, m_trn))
+        else:
+            for norm_c, m_src, m_trn in candidates[:400]:
+                raw_sc = SequenceMatcher(None, norm_q, norm_c).ratio() * 100.0
+                eff_sc = min(raw_sc, 99.0) if m_src != source_text else raw_sc
+                if eff_sc >= min_score:
+                    scored.append((round(eff_sc, 1), m_src, m_trn))
+
+        if not scored:
+            return []
+
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        top_hits: List[Dict[str, Any]] = []
+        seen_pairs: set = set()
+        for sc, m_src, m_trn in scored:
+            pk = (m_src, m_trn)
+            if pk in seen_pairs:
+                continue
+            seen_pairs.add(pk)
+            top_hits.append({
+                "matched_source": m_src,
+                "suggested_translation": m_trn,
+                "score": sc,
+            })
+            if len(top_hits) >= k:
+                break
+
+        # Ordem crescente de similaridade (mais parecido imediatamente antes do alvo)
+        top_hits.sort(key=lambda item: (item["score"], item["matched_source"]))
+        return top_hits
+
     def lookup_semantic(
         self,
         source_text: str,
@@ -419,6 +492,7 @@ def propagate_book_tm_hints(
     include_images: bool = True,
     autofill_exact: bool = False,
     min_fuzzy_score: float = 88.0,
+    top_k: int = 3,
 ) -> Dict[str, Any]:
     """
     Memória de Tradução Viva Intra-Livro:
@@ -476,6 +550,7 @@ def propagate_book_tm_hints(
     exact_hints_injected = 0
     exact_autofilled_blocks = 0
     fuzzy_hints_injected = 0
+    tm_examples_injected = 0
     batches_updated = 0
 
     for bp, bdata in loaded_batches:
@@ -507,13 +582,20 @@ def propagate_book_tm_hints(
                     continue
 
             if 14 <= len(src) <= 340:
-                f_hit = fuzzy_idx.lookup(src, min_score=min_fuzzy_score)
-                if f_hit is not None:
-                    prev_sc = float((blk.get("tm_hint") or {}).get("score", 0.0) or 0.0)
-                    if float(f_hit["score"]) >= prev_sc:
-                        blk["tm_hint"] = {**f_hit, "origin": "book_tm_fuzzy"}
-                        fuzzy_hints_injected += 1
+                examples = fuzzy_idx.lookup_top_k(src, k=max(1, top_k), min_score=min(min_fuzzy_score, 78.0))
+                if examples:
+                    tagged_examples = [{**ex, "origin": "book_tm_fuzzy"} for ex in examples]
+                    if blk.get("tm_examples") != tagged_examples:
+                        blk["tm_examples"] = tagged_examples
+                        tm_examples_injected += 1
                         dirty = True
+                    best_hit = examples[-1]
+                    if float(best_hit["score"]) >= min_fuzzy_score:
+                        prev_sc = float((blk.get("tm_hint") or {}).get("score", 0.0) or 0.0)
+                        if float(best_hit["score"]) >= prev_sc:
+                            blk["tm_hint"] = {**best_hit, "origin": "book_tm_fuzzy"}
+                            fuzzy_hints_injected += 1
+                            dirty = True
 
         if dirty:
             _atomic_write_json(bp, bdata)
@@ -558,6 +640,7 @@ def propagate_book_tm_hints(
         "exact_hints_injected": exact_hints_injected,
         "exact_autofilled_blocks": exact_autofilled_blocks,
         "fuzzy_hints_injected": fuzzy_hints_injected,
+        "tm_examples_injected": tm_examples_injected,
         "image_hints_injected": image_hints_injected,
         "image_regions_autofilled": image_regions_autofilled,
     }

@@ -2438,7 +2438,7 @@ def extract_pdf_project(
         extraction_health = _compute_extraction_health(doc, all_blocks, skipped_stats, start_p, end_p)
 
     _enrich_blocks_with_context_and_cross_page_stitch(all_blocks)
-    # Injeta sugestões fuzzy (`tm_hint`) da Memória de Tradução em blocos não traduzidos (score >= 88%)
+    # Injeta até 3 exemplos fuzzy (`tm_examples`, ordem crescente de similaridade) e `tm_hint` (score >= 88%)
     if tm_cache:
         fuzzy_tm = FuzzyTMIndex(tm_cache)
         for blk in all_blocks:
@@ -2446,9 +2446,11 @@ def extract_pdf_project(
                 continue
             src_txt = (blk.get("source_text") or "").strip()
             if 18 <= len(src_txt) <= 320:
-                hint = fuzzy_tm.lookup(src_txt, min_score=88.0)
-                if hint is not None:
-                    blk["tm_hint"] = hint
+                examples = fuzzy_tm.lookup_top_k(src_txt, k=3, min_score=80.0)
+                if examples:
+                    blk["tm_examples"] = examples
+                    if float(examples[-1]["score"]) >= 88.0:
+                        blk["tm_hint"] = examples[-1]
     candidate_terms = _extract_candidate_terms(all_blocks)
     batches_meta = partition_and_save_batches(all_blocks, batches_dir, candidate_terms)
 

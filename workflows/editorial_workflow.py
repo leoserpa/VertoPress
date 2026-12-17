@@ -1,10 +1,11 @@
 """
 Pipeline Multi-Agente de Mesa Editorial Blindada (6 Fases Especializadas) para `run_workflow`:
 Orquestra 6 papéis especializados para evitar 100% dos defeitos visuais, estruturais e terminológicos:
-  1. Terminology & TOC Lead (Glossário e Sumário Interativo)
-  2. Parallel Batch Technical Translators (Tradução de lotes + portão check-batch)
-     2b. Live Book TM Sync (propaga a Memória Viva do livro)
-     2c. Cross-Model Reviewer (segundo modelo revisa só a fila MQM; sugestões passam por portões objetivos)
+  1. Terminology, Pre-Translation Research & Style Guide Lead (Glossário, Sumário e `style_guide.json`)
+  2. Parallel Batch Technical Translators (Tradução de lotes com exemplos `tm_examples` Top-3 + portão check-batch)
+     2b. Live Book TM Sync (propaga a Memória Viva do livro com Top-3 exemplos crescentes)
+     2c. Cross-Model GEMBA-MQM & Best-of-N Reviewer (segundo modelo anota `error_spans` e propõe revisão ou `candidates` para QE + MBR)
+     2d. Monolingual PT-BR Proofreader (leitura apenas do português para eliminar tradutês, com portões bilíngues na aplicação)
   3. Vector Chart & Hybrid Screenshot Inspector (Gráficos Matplotlib em curvas vetoriais + caixas sobre screenshots)
   4. Diagram & Raster Image Specialist (Tipografia Subpixel 2x LANCZOS em imagens rasterizadas)
   5. Structure & Layout Doctor (Autocura estrutural: `doctor --apply`, `harmonize-terms`, `sync-titles`, `check-code-comments`)
@@ -26,21 +27,24 @@ skip_images = bool(args.get("skip_images", False))
 translator_model = args.get("translator_model", "inherit")
 reviewer_model = args.get("reviewer_model", "pro")
 skip_cross_review = bool(args.get("skip_cross_review", False))
+skip_monolingual_proofread = bool(args.get("skip_monolingual_proofread", False))
 
 # ---------------------------------------------------------------------------
-# FASE 1: Editor de Terminologia & Sumário (Terminology & TOC Lead)
+# FASE 1: Pesquisa Pré-Tradução, Guia de Estilo, Glossário & Sumário (Briakou 2024 + TransAgents 2025)
 # ---------------------------------------------------------------------------
-phase("1. Padronização de Glossário & Sumário (Terminology & TOC Lead)")
+phase("1. Pesquisa Pré-Tradução, Guia de Estilo, Glossário & Sumário")
 term_res = await agent(
     prompt=(
-        f"Você é o Editor-Chefe de Terminologia da mesa editorial para o livro '{book_id}'.\n"
-        f"1. Verifique `work/{book_id}/glossary.json` e `work/{book_id}/toc.json`.\n"
-        f"2. Garanta que todas as entradas de `toc.json` possuam `title_pt_br` traduzido em Português do Brasil (PT-BR) natural e conciso.\n"
-        f"3. Garanta que os termos técnicos em `glossary.json` estejam padronizados em PT-BR.\n"
-        f"Retorne um resumo curto confirmando a prontidão do glossário e do sumário."
+        f"Você é o Editor-Chefe de Terminologia e Pesquisa Pré-Tradução da mesa editorial para o livro '{book_id}'.\n"
+        f"1. Execute `.venv/bin/python -m src.quality_lab research-brief {book_id}` para gerar `work/{book_id}/style_guide.json` "
+        f"(tratamento, tom, política terminológica, falsos cognatos/expressões reais do livro e resumo por lote).\n"
+        f"2. Verifique `work/{book_id}/glossary.json`, `work/{book_id}/style_guide.json` e `work/{book_id}/toc.json`.\n"
+        f"3. Garanta que todas as entradas de `toc.json` possuam `title_pt_br` traduzido em Português do Brasil (PT-BR) natural e conciso.\n"
+        f"4. Garanta que os termos técnicos em `glossary.json` estejam padronizados em PT-BR e alinhados ao guia de estilo.\n"
+        f"Retorne um resumo curto confirmando a prontidão do guia de estilo, do glossário e do sumário."
     ),
     schema={"type": "string"},
-    role=f"Terminology Lead ({book_id})",
+    role=f"Terminology Lead & Research ({book_id})",
 )
 log(f"[Fase 1] {term_res}")
 
@@ -54,7 +58,8 @@ if batch_files:
         return agent(
             prompt=(
                 f"Você é o Tradutor Editorial Técnico responsável pelo lote `work/{book_id}/batches/{bfile}`.\n"
-                f"1. Leia `work/{book_id}/glossary.json` e `work/{book_id}/batches/{bfile}` (incluindo `batch_chapter_context`, `batch_keep_in_english`, `batch_glossary_hints` e sugestões `tm_hint`).\n"
+                f"1. Leia `work/{book_id}/style_guide.json`, `work/{book_id}/glossary.json` e `work/{book_id}/batches/{bfile}` "
+                f"(incluindo `batch_chapter_context`, `batch_keep_in_english`, `batch_glossary_hints`, `tm_examples` Top-3 em ordem crescente e `tm_hint`).\n"
                 f"2. Traduza todos os blocos para Português do Brasil (PT-BR) de nível editorial, respeitando:\n"
                 f"   - `target_char_budget`, `orig_line_count` e `cross_page_stitch` (continuidade gramatical na virada de página).\n"
                 f"   - Preservação intocável de `<c id=\"...\">` e `<m id=\"...\">`.\n"
@@ -92,11 +97,11 @@ if batch_files:
                 f"Você é o Revisor Cruzado (segundo modelo, independente do tradutor) do livro '{book_id}'.\n"
                 f"1. Execute `.venv/bin/vertopress check-batch {book_id} {batches_arg} --export-review`.\n"
                 f"2. Abra `work/{book_id}/review_queue.json`. Para cada item, leia `source_text`, `current_translation`, "
-                f"`issues`, `context_before` e `context_after`, siga `reviewer_rules` e preencha `suggested_translation` "
-                f"apenas quando houver melhoria real de precisão, fluência ou terminologia (deixe null se a tradução atual estiver boa). "
+                f"`issues`, `context_before` e `context_after`, siga `reviewer_rules`, preencha `error_spans` no padrão GEMBA-MQM "
+                f"(`span`, `category`, `severity`: minor|major|critical) e preencha `suggested_translation` "
+                f"(ou, em trechos críticos/títulos/quadros, forneça 2 a 3 opções em `candidates` para escolha automática via QE + MBR). "
                 f"Explique cada mudança em `reviewer_note`.\n"
-                f"3. Execute `.venv/bin/vertopress check-batch {book_id} {batches_arg} --apply-review` e confira `rejected` "
-                f"(sugestões recusadas pelos portões objetivos) e `batches_rechecked`.\n"
+                f"3. Execute `.venv/bin/vertopress check-batch {book_id} {batches_arg} --apply-review` e confira `rejected`, `mqm_summary` e `batches_rechecked`.\n"
                 f"Retorne o resumo JSON do apply-review."
             ),
             schema={"type": "string"},
@@ -104,6 +109,24 @@ if batch_files:
             model=reviewer_model,
         )
         log(f"[Fase 2c] {cross_res}")
+
+    # Revisão monolíngue em PT-BR (Etapa 4 de Briakou et al., WMT 2024): lê apenas o português sem o original
+    # para eliminar tradutês e calques; ao aplicar, todos os portões bilíngues (<c>/<m>, números, negação) são exigidos.
+    if not skip_monolingual_proofread:
+        batches_arg = " ".join(batch_files)
+        proof_res = await agent(
+            prompt=(
+                f"Você é o Revisor Monolíngue de Fluência PT-BR do livro '{book_id}'.\n"
+                f"1. Execute `.venv/bin/python -m src.quality_lab proofread-export {book_id} --batches {batches_arg}`.\n"
+                f"2. Leia `work/{book_id}/style_guide.json` e `work/{book_id}/proofread_queue.json` (apenas o texto em português, sem olhar o inglês). "
+                f"Reescreva em `suggested_translation` apenas os blocos que soam traduzidos, passivos ou prolixos, mantendo tags `<c>`/`<m>`, números e orçamento.\n"
+                f"3. Execute `.venv/bin/python -m src.quality_lab proofread-apply {book_id}` e retorne o resumo JSON."
+            ),
+            schema={"type": "string"},
+            role=f"Monolingual PT-BR Proofreader ({book_id})",
+            model=reviewer_model,
+        )
+        log(f"[Fase 2d] {proof_res}")
 
 # ---------------------------------------------------------------------------
 # FASE 3: Inspetor de Gráficos Vetoriais & Capturas Híbridas (Vector Chart & Hybrid Screenshot Inspector)
