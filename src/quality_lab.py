@@ -735,6 +735,8 @@ def export_monolingual_proofread_queue(
     """
     project_dir = WORK_DIR / book_id
     bdir = project_dir / "batches"
+    if not bdir.is_dir():
+        raise FileNotFoundError(f"Pasta de lotes não encontrada: {bdir}")
     target_batches = [Path(b).name for b in batch_files] if batch_files else [p.name for p in sorted(bdir.glob("batch_*.json"))]
     prioritized: List[Tuple[int, Dict[str, Any]]] = []
 

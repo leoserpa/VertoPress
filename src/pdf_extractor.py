@@ -2466,12 +2466,20 @@ def extract_pdf_project(
     inject_batch_glossary_hints(book_id, work_dir=project_dir.parent)
 
     style_guide_generated = False
+    style_guide_error: Optional[str] = None
     try:
         from .quality_lab import build_pre_translation_brief
         build_pre_translation_brief(book_id, work_dir=project_dir.parent)
         style_guide_generated = (project_dir / "style_guide.json").is_file()
-    except Exception:
+    except Exception as exc:
+        import warnings
         style_guide_generated = False
+        style_guide_error = f"{type(exc).__name__}: {exc}"
+        warnings.warn(
+            f"Falha ao gerar style_guide.json para '{book_id}': {style_guide_error}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
     import hashlib
     h_pdf = hashlib.sha256()
@@ -2495,6 +2503,7 @@ def extract_pdf_project(
         "total_batches": len(batches_meta),
         "toc_entries": len(toc_items),
         "style_guide_generated": style_guide_generated,
+        "style_guide_error": style_guide_error,
         "protected_elements_preserved": skipped_stats,
         "locked_math_zones_count": len(locked_math_zones),
         "locked_math_zones": locked_math_zones,

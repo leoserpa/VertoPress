@@ -26,7 +26,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src import config as cfg
-from src import lang_detector, pdf_extractor, verifier, verifier_pdf_scans
+from src import lang_detector, pdf_extractor, quality_lab, verifier, verifier_pdf_scans
 
 
 class Wave14PromptCoherenceAndAutoStyleTests(unittest.TestCase):
@@ -229,6 +229,48 @@ class Wave14PromptCoherenceAndAutoStyleTests(unittest.TestCase):
             self.assertIn(token, skill_txt, f"SKILL.md deve documentar '{token}'")
         for token in ("style_guide.json", "proofread-export", "GEMBA-MQM"):
             self.assertIn(token, agents_txt, f"AGENTS.md deve documentar '{token}'")
+
+    def test_06_mixed_detector_does_not_skip_english_outside_quoted_pt_prose(self):
+        # Achado High do OCR: linha de prosa com trecho longo entre aspas retas PT-BR + inglês fora das aspas
+        prose_with_quote = (
+            '"Nota importante sobre exposição ao risco" '
+            "The model should always return structured JSON output for every financial query."
+        )
+        hit = lang_detector.detect_mixed_language_prompt_or_box(prose_with_quote)
+        self.assertIsNotNone(hit, "Inglês fora das aspas em linha de prosa não pode ser descartado pelo detector")
+        self.assertTrue(hit.get("mixed_language"))
+
+    def test_07_proofread_export_raises_on_missing_book_without_creating_ghost_dir(self):
+        # Achado Medium do OCR: book_id inexistente deve levantar FileNotFoundError e não criar diretório vazio
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_work = Path(tmp)
+            with mock.patch.object(quality_lab, "WORK_DIR", tmp_work):
+                with self.assertRaises(FileNotFoundError):
+                    quality_lab.export_monolingual_proofread_queue("livro_que_nao_existe")
+            self.assertFalse(
+                (tmp_work / "livro_que_nao_existe").exists(),
+                "Não deve criar diretório fantasma em work/ quando o livro não existe",
+            )
+
+    def test_08_extract_records_style_guide_error_when_brief_generation_fails(self):
+        # Achado Medium do OCR: falha ao gerar style_guide.json deve ser registrada em manifest e emitir warning
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src_pdf = tmp_path / "err_guide.pdf"
+            doc = pymupdf.open()
+            page = doc.new_page(width=595, height=842)
+            page.insert_text((72, 100), "Chapter 1: Testing Error Reporting in Extraction.", fontsize=12, fontname="helv")
+            doc.save(str(src_pdf))
+            doc.close()
+
+            work_root = tmp_path / "work"
+            with mock.patch.object(pdf_extractor, "WORK_DIR", work_root), \
+                 mock.patch.object(cfg, "WORK_DIR", work_root), \
+                 mock.patch.object(quality_lab, "build_pre_translation_brief", side_effect=RuntimeError("boom_sg")):
+                with self.assertWarns(RuntimeWarning):
+                    manifest = pdf_extractor.extract_pdf_project(pdf_path=src_pdf, book_id="err_sg_book")
+            self.assertFalse(manifest.get("style_guide_generated"))
+            self.assertIn("boom_sg", str(manifest.get("style_guide_error") or ""))
 
 
 if __name__ == "__main__":

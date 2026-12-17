@@ -5,6 +5,12 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/). Ent
 
 ## [Unreleased]
 
+### Fixed
+- **Correções do Open Code Review (Ondas 13–14)** (`src/lang_detector.py`, `src/quality_lab.py`, `src/pdf_extractor.py`, `tests/test_wave14_prompt_coherence_and_auto_style.py`):
+  - `detect_mixed_language_prompt_or_box` agora inspeciona também o texto de prosa fora de aspas quando uma linha contém trecho longo entre aspas retas (evitando que inglês fora das aspas passe despercebido).
+  - `export_monolingual_proofread_queue` agora valida `batches/` existente e levanta `FileNotFoundError` em `book_id` inexistente em vez de criar um diretório vazio em `work/`.
+  - `extract_pdf_project` agora emite `RuntimeWarning` e grava `style_guide_error` no `manifest.json` caso a geração automática de `style_guide.json` falhe, evitando descartar exceções silenciosamente.
+
 ### Added
 - **Geração automática do `style_guide.json` no `extract`, portão contra prompts/caixas escuras meio traduzidos e atualização do protocolo `SKILL.md` / `AGENTS.md` (Wave 14)** (`src/pdf_extractor.py`, `src/quality_lab.py`, `src/lang_detector.py`, `src/verifier.py`, `src/verifier_pdf_scans.py`, `.agent/skills/book-translator/SKILL.md`, `AGENTS.md`, `tests/test_wave14_prompt_coherence_and_auto_style.py`):
   - **`style_guide.json` gerado de fábrica na extração (`src/pdf_extractor.py`, `src/quality_lab.py`)**: `extract_pdf_project` agora chama `build_pre_translation_brief(book_id, work_dir=...)` automaticamente ao final da extração e registra `style_guide_generated` em `manifest.json`, garantindo que todo livro novo já nasça com o guia de estilo pronto para os tradutores.

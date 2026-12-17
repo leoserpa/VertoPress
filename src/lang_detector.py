@@ -316,11 +316,15 @@ def detect_mixed_language_prompt_or_box(
         if not line:
             continue
         # Extrai strings literais longas de prompt dentro de linhas Python (ex.: `f"Get only the latest news..."`)
+        # sem descartar eventual texto de prosa fora das aspas quando o restante não for código puro.
         str_matches = [m.group(1) or m.group(2) or "" for m in _STRING_LITERAL_RE.finditer(line)]
         if str_matches:
             for sm in str_matches:
                 if len(_WORD_RE.findall(sm)) >= min_words:
                     candidates.append(sm)
+            remainder = _STRING_LITERAL_RE.sub(" ", line).strip()
+            if remainder and not _is_pure_code_line(remainder):
+                candidates.append(remainder)
             continue
         if _is_pure_code_line(line):
             continue
