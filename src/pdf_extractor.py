@@ -2465,6 +2465,14 @@ def extract_pdf_project(
     )
     inject_batch_glossary_hints(book_id, work_dir=project_dir.parent)
 
+    style_guide_generated = False
+    try:
+        from .quality_lab import build_pre_translation_brief
+        build_pre_translation_brief(book_id, work_dir=project_dir.parent)
+        style_guide_generated = (project_dir / "style_guide.json").is_file()
+    except Exception:
+        style_guide_generated = False
+
     import hashlib
     h_pdf = hashlib.sha256()
     with pdf_path.open("rb") as fh:
@@ -2486,6 +2494,7 @@ def extract_pdf_project(
         "total_translatable_blocks": len(all_blocks),
         "total_batches": len(batches_meta),
         "toc_entries": len(toc_items),
+        "style_guide_generated": style_guide_generated,
         "protected_elements_preserved": skipped_stats,
         "locked_math_zones_count": len(locked_math_zones),
         "locked_math_zones": locked_math_zones,

@@ -41,7 +41,24 @@ _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
 _WORD_RE = re.compile(r"[A-Za-zÀ-ÿ]+")
 _CURLY_QUOTE_TITLE_RE = re.compile(r"“[^”]{2,120}”")
-_SEGMENT_SPLIT_RE = re.compile(r"(?:\n+|(?<=[.!?])\s+|\s+(?:—|--)\s+)")
+_SEGMENT_SPLIT_RE = re.compile(r"(?:\n+|(?<=[.!?])\s+|\s*(?:—|--)\s*|;\s+)")
+_FSTRING_PLACEHOLDER_RE = re.compile(r"\{[^{}\n]{1,40}\}")
+_CODE_STMT_RE = re.compile(
+    r"^\s*(?:import|from|def|class|return|raise|for|while|if|elif|else|try|except|finally|with|"
+    r"async\s+def|await|yield|pass|break|continue|const|let|var|function|SELECT|CREATE|ALTER|DROP|INSERT|UPDATE)\b"
+)
+_CODE_ASSIGN_RE = re.compile(r"^\s*[A-Za-z_][A-Za-z0-9_.\[\]]*\s*=\s*")
+_CODE_CALL_ONLY_RE = re.compile(r"^\s*[A-Za-z_][A-Za-z0-9_.]*\s*\([^)]*\)\s*,?\s*$")
+_STRING_LITERAL_RE = re.compile(r"""(?:[fFrRbBuU]{0,2})(?:"([^"\n]{18,})"|'([^'\n]{18,})')""")
+_ASCII_WORD_RE = re.compile(r"^[A-Za-z][A-Za-z'\-/]*$")
+_CODE_OP_RE = re.compile(r"(?:==|!=|=>|::|\[[^\]]*\]\s*=)")
+_NUM_SYM_TOKEN_RE = re.compile(r"[+\-~$\d.,/%]+")
+_PT_UNAMBIGUOUS_BREAKS = _PT_STOPWORDS | frozenset({
+    "de", "da", "do", "das", "dos", "na", "nas", "nos", "um", "uma", "por",
+    "ao", "aos", "ou", "mas", "mais", "menos", "muito", "sugere", "sugerem",
+    "indica", "indicam", "mostra", "mostram", "apresenta", "apresentam",
+    "representa", "permite", "garante", "apenas", "somente", "tambem",
+})
 
 # Palavras funcionais inequívocas do inglês (evita falso positivo em listas de nomes próprios/produtos)
 _EN_SEGMENT_FUNCTION_WORDS = frozenset({
@@ -183,4 +200,152 @@ def detect_residual_english_segments(
         if seg_hit is not None:
             seg_hit["segment_level"] = True
             return seg_hit
+    return None
+
+
+def _is_pure_code_line(line: str) -> bool:
+    """Retorna True se a linha for código executável puro (sem literal longo de prosa/prompt)."""
+    s = line.strip()
+    if not s or " " not in s:
+        return True
+    has_long_prose_str = any(
+        len(_WORD_RE.findall(m.group(1) or m.group(2) or "")) >= 5
+        for m in _STRING_LITERAL_RE.finditer(s)
+    )
+    if _CODE_STMT_RE.match(s) and '"""' not in s and "'''" not in s and not has_long_prose_str:
+        return True
+    if _CODE_ASSIGN_RE.match(s) and '"""' not in s and "'''" not in s and not has_long_prose_str:
+        return True
+    if _CODE_CALL_ONLY_RE.match(s) and not has_long_prose_str:
+        return True
+    if not has_long_prose_str and _CODE_OP_RE.search(s):
+        return True
+    tokens = s.split()
+    code_like_tokens = sum(
+        1 for tok in tokens
+        if "_" in tok or "()" in tok or tok.endswith((");", "){", "]:")) or "::" in tok
+    )
+    if not has_long_prose_str and len(tokens) >= 3 and (code_like_tokens / len(tokens)) >= 0.45:
+        return True
+    return False
+
+
+def _scan_ascii_english_run(
+    seg: str,
+    min_words: int = 6,
+    min_confidence: float = 0.93,
+) -> Optional[Dict[str, Any]]:
+    """
+    Detecta corridas contíguas em inglês (>= min_words palavras ASCII sem stopwords PT-BR
+    e com >= 2 stopwords funcionais EN) embutidas dentro de uma frase que também contém PT-BR.
+    """
+    runs: list[list[str]] = []
+    cur_run: list[str] = []
+    for raw_tok in seg.split():
+        cleaned_tok = raw_tok.strip(" \t\r\n.,;:!?\"'“”‘’()[]{}*`>•-—")
+        if not cleaned_tok:
+            if len(cur_run) >= min_words:
+                runs.append(cur_run)
+            cur_run = []
+            continue
+        # Ignora tokens puramente numéricos/percentuais/símbolos curtos sem quebrar a frase (ex: "(+16%)", "2.49")
+        if _NUM_SYM_TOKEN_RE.fullmatch(cleaned_tok):
+            continue
+        if (
+            _PT_DIACRITICS_RE.search(cleaned_tok)
+            or not _ASCII_WORD_RE.match(cleaned_tok)
+            or cleaned_tok.lower() in _PT_UNAMBIGUOUS_BREAKS
+        ):
+            if len(cur_run) >= min_words:
+                runs.append(cur_run)
+            cur_run = []
+            continue
+        cur_run.append(cleaned_tok)
+    if len(cur_run) >= min_words:
+        runs.append(cur_run)
+
+    for run in runs:
+        en_func_hits = sum(1 for w in run if w.lower() in _EN_SEGMENT_FUNCTION_WORDS)
+        if en_func_hits < 2:
+            continue
+        probe = " ".join(run)
+        hit = detect_residual_english(probe, min_confidence=min_confidence, min_words=min_words)
+        if hit is not None:
+            hit["segment_level"] = True
+            hit["mixed_language"] = True
+            return hit
+    return None
+
+
+def detect_mixed_language_prompt_or_box(
+    text: str,
+    *,
+    require_pt_context: bool = True,
+    strip_protected: bool = True,
+    min_words: int = 5,
+    min_confidence: float = 0.92,
+) -> Optional[Dict[str, Any]]:
+    """
+    Detector cirúrgico de coerência de idioma para prompts, caixas escuras e sentenças mistas EN + PT-BR:
+    - Ignora código executável puro (zero falso positivo em blocos `CODE_BLOCK` intocados ou código com comentário PT-BR).
+    - Quando o bloco já contém português (tradução parcial), verifica cada linha, string literal de prompt
+      e corrida intra-frase em busca de trechos descritivos em inglês deixados sem tradução.
+    """
+    det = _get_detector()
+    if det is None or not text:
+        return None
+
+    pre = str(text)
+    if strip_protected:
+        pre = _PROTECTED_TAG_RE.sub(" ", pre)
+    pre = _BR_TAG_RE.sub("\n", pre)
+    pre = _HTML_TAG_RE.sub(" ", pre)
+    pre = _URL_RE.sub(" ", pre)
+    pre = _FSTRING_PLACEHOLDER_RE.sub(" ", pre)
+    pre = _CURLY_QUOTE_TITLE_RE.sub(" ", pre)
+
+    all_words_low = [w.lower() for w in _WORD_RE.findall(pre)]
+    pt_word_hits = sum(1 for w in all_words_low if w in _PT_STOPWORDS)
+    has_pt = bool(_PT_DIACRITICS_RE.search(pre)) or pt_word_hits >= 2
+    if require_pt_context and not has_pt:
+        return None
+
+    candidates: list[str] = []
+    for raw_line in pre.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        # Extrai strings literais longas de prompt dentro de linhas Python (ex.: `f"Get only the latest news..."`)
+        str_matches = [m.group(1) or m.group(2) or "" for m in _STRING_LITERAL_RE.finditer(line)]
+        if str_matches:
+            for sm in str_matches:
+                if len(_WORD_RE.findall(sm)) >= min_words:
+                    candidates.append(sm)
+            continue
+        if _is_pure_code_line(line):
+            continue
+        candidates.append(line)
+
+    for cand in candidates:
+        for raw_seg in _SEGMENT_SPLIT_RE.split(cand):
+            seg = re.sub(r"\s+", " ", raw_seg).strip(" \t\r\n>•-*#[]()\"'`")
+            if not seg:
+                continue
+            words = _WORD_RE.findall(seg)
+            if len(words) < min_words:
+                continue
+            low_words = [w.lower() for w in words]
+            if not any(w in _EN_SEGMENT_FUNCTION_WORDS for w in low_words):
+                continue
+            has_seg_pt = bool(_PT_DIACRITICS_RE.search(seg)) or any(w in _PT_STOPWORDS for w in low_words)
+            if not has_seg_pt:
+                seg_hit = detect_residual_english(seg, min_confidence=min_confidence, min_words=min_words)
+                if seg_hit is not None:
+                    seg_hit["segment_level"] = True
+                    seg_hit["mixed_language"] = True
+                    return seg_hit
+            elif len(words) >= 9:
+                run_hit = _scan_ascii_english_run(seg, min_words=max(6, min_words), min_confidence=max(0.93, min_confidence))
+                if run_hit is not None:
+                    return run_hit
     return None

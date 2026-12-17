@@ -297,7 +297,11 @@ def verify_single_batch(
       passos em inglês, corrupção matemática ou negrito fantasma extenso.
     """
     from .editorial_polisher import polish_editorial_pt_br
-    from .lang_detector import detect_residual_english, detect_residual_english_segments
+    from .lang_detector import (
+        detect_mixed_language_prompt_or_box,
+        detect_residual_english,
+        detect_residual_english_segments,
+    )
     from .pt_spellchecker import check_pt_br_spelling, extract_glossary_whitelist
 
     project_dir = WORK_DIR / book_id
@@ -504,28 +508,52 @@ def verify_single_batch(
                         "en_confidence": lingua_hit["en_confidence"] if lingua_hit else 1.0,
                     })
 
-        # Detector estatístico (lingua) de inglês residual no bloco inteiro e frase por frase / linha por linha
+        # Detector estatístico (lingua) de inglês residual no bloco inteiro, frase por frase e em prompts/caixas mistas
         b_type_cur = b.get("type") or "PROSE"
         if b_type_cur in ("PROSE", "HEADING", "CAPTION", "DIAGRAM_LABEL"):
             res_en = detect_residual_english_segments(cur, min_confidence=0.92, min_words=5)
+            if res_en is None:
+                res_en = detect_mixed_language_prompt_or_box(cur, require_pt_context=True, min_words=5)
             if res_en is not None:
                 residual_english_warnings.append({
                     "id": bid,
                     "en_confidence": res_en["en_confidence"],
                     "excerpt": res_en["excerpt"],
                     "segment_level": bool(res_en.get("segment_level", False)),
+                    "mixed_language": bool(res_en.get("mixed_language", False)),
                 })
         elif b_type_cur == "CODE_COMMENT":
             clean_cc = re.sub(r"^\s*(?:#+|//+|/\*+|\*+)\s*", "", cur)
             res_en = detect_residual_english_segments(
                 clean_cc, min_confidence=0.94, min_words=5, segment_min_confidence=0.95
             )
+            if res_en is None:
+                res_en = detect_mixed_language_prompt_or_box(clean_cc, require_pt_context=True, min_words=5)
             if res_en is not None:
                 residual_english_warnings.append({
                     "id": bid,
                     "en_confidence": res_en["en_confidence"],
                     "excerpt": res_en["excerpt"],
                     "segment_level": bool(res_en.get("segment_level", False)),
+                    "mixed_language": bool(res_en.get("mixed_language", False)),
+                })
+        elif b_type_cur == "CODE_BLOCK" and cur.strip() != src.strip():
+            # Código puro intocado nunca é bloqueado; se o bloco começou a ser traduzido (ex.: prompt/saída),
+            # exige coerência de idioma (jamais metade PT-BR e metade inglês).
+            res_en = detect_mixed_language_prompt_or_box(
+                cur,
+                require_pt_context=True,
+                strip_protected=False,
+                min_words=5,
+                min_confidence=0.92,
+            )
+            if res_en is not None:
+                residual_english_warnings.append({
+                    "id": bid,
+                    "en_confidence": res_en["en_confidence"],
+                    "excerpt": res_en["excerpt"],
+                    "segment_level": True,
+                    "mixed_language": True,
                 })
 
         if b_type_cur not in ("CODE_COMMENT", "CODE_BLOCK", "MATH_BLOCK", "SKIP"):

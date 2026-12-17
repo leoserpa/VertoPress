@@ -606,13 +606,15 @@ def build_pre_translation_brief(
     max_terms: int = 25,
     max_idioms: int = 12,
     force: bool = False,
+    work_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
     Fase de Pesquisa Pré-Tradução + Guia de Estilo por livro (Briakou et al., WMT 2024; TransAgents, TACL 2025):
     inspeciona os lotes, `glossary.json` e `toc.json` para gerar `work/<book_id>/style_guide.json` com
     tratamento, tom, política terminológica, falsos cognatos/expressões reais do livro e resumo por lote.
     """
-    project_dir = WORK_DIR / book_id
+    base_work = Path(work_dir) if work_dir is not None else WORK_DIR
+    project_dir = base_work / book_id
     bdir = project_dir / "batches"
     if not bdir.is_dir():
         raise FileNotFoundError(f"Pasta de lotes não encontrada: {bdir}")

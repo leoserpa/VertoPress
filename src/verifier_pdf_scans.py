@@ -7,7 +7,7 @@ import pymupdf
 
 from .config import PDF_DICT_TEXT_FLAGS, PDF_EXTRACT_TEXT_FLAGS
 from .font_manager import get_pillow_font_path
-from .lang_detector import detect_residual_english, is_lingua_available
+from .lang_detector import detect_mixed_language_prompt_or_box, detect_residual_english, is_lingua_available
 
 
 def _is_nonempty_pdf(pdf_path: Optional[Path]) -> bool:
@@ -1229,6 +1229,7 @@ def scan_compiled_pdf_for_residual_english(
                     )
 
                     is_en_line = (en_hits >= 2 and pt_hits == 0 and not has_pt_diac and len(words) >= 5)
+                    is_intra_line_mixed = False
                     # Fallback estatístico leve via `lingua` para frases curtas em inglês (3..12 palavras)
                     # dentro de caixas escuras, prompts verdes ou comentários cinza sem diacríticos PT-BR
                     if (
@@ -1246,11 +1247,26 @@ def scan_compiled_pdf_for_residual_english(
                         if len(re.findall(r"[A-Za-z]{2,}", lingua_probe)) >= 3:
                             if detect_residual_english(lingua_probe, min_confidence=0.92, min_words=3) is not None:
                                 is_en_line = True
+                    # Mistura EN + PT-BR na mesma linha dentro de caixa escura/clara/prompt verde
+                    if (
+                        not is_en_line
+                        and use_lingua
+                        and (in_dark or is_green or any(lb.intersects(lr) for lb in light_boxes))
+                        and en_hits >= 2
+                        and (has_pt_diac or pt_hits >= 1)
+                        and len(words) >= 8
+                    ):
+                        if detect_mixed_language_prompt_or_box(probe_txt, require_pt_context=True, min_words=5) is not None:
+                            is_en_line = True
+                            is_intra_line_mixed = True
 
                     # Rastreia mistura de idiomas dentro da mesma caixa escura ou clara
                     for bi, (_, brect) in enumerate(all_boxes):
                         if brect.intersects(lr):
-                            if (pt_hits >= 1 and pt_hits >= en_hits) or has_pt_diac:
+                            if is_intra_line_mixed:
+                                box_has_pt[bi] = True
+                                box_has_en[bi] = True
+                            elif (pt_hits >= 1 and pt_hits >= en_hits) or has_pt_diac:
                                 box_has_pt[bi] = True
                             elif is_en_line:
                                 box_has_en[bi] = True
