@@ -1,8 +1,11 @@
 """Validadores linguísticos e estruturais de texto PT-BR (anti-lusitanismo, HTML, invariância numérica/negação, referências e auto-enxugamento)."""
+import html
+import json
+from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from .config import PT_PT_FORBIDDEN_REGEX, PT_PT_FORBIDDEN_WORDS
+from .config import PT_PT_FORBIDDEN_REGEX, PT_PT_FORBIDDEN_WORDS, WORK_DIR
 
 
 _PROTECTED_INLINE_RE = re.compile(r"<(?:c|m|code)\b[^>]*>.*?</(?:c|m|code)>", re.IGNORECASE | re.DOTALL)
@@ -704,6 +707,18 @@ _TIGHTEN_RULES: List[Tuple[re.Pattern, str, str]] = [
     (re.compile(r"\bcom o objetivo de\b", re.IGNORECASE), "para", "com o objetivo de -> para"),
     (re.compile(r"\ba fim de\b", re.IGNORECASE), "para", "a fim de -> para"),
     (re.compile(r"\bno sentido de\b", re.IGNORECASE), "para", "no sentido de -> para"),
+    (re.compile(r"\bde maneira a\b", re.IGNORECASE), "para", "de maneira a -> para"),
+    (re.compile(r"\bde modo a\b", re.IGNORECASE), "para", "de modo a -> para"),
+    (re.compile(r"\bde forma a\b", re.IGNORECASE), "para", "de forma a -> para"),
+    (re.compile(r"\bcom a finalidade de\b", re.IGNORECASE), "para", "com a finalidade de -> para"),
+    (re.compile(r"\bcom o intuito de\b", re.IGNORECASE), "para", "com o intuito de -> para"),
+    (re.compile(r"\bno que diz respeito ao\b", re.IGNORECASE), "quanto ao", "no que diz respeito ao -> quanto ao"),
+    (re.compile(r"\bno que diz respeito à\b", re.IGNORECASE), "quanto à", "no que diz respeito à -> quanto à"),
+    (re.compile(r"\bno que diz respeito a\b", re.IGNORECASE), "quanto a", "no que diz respeito a -> quanto a"),
+    (re.compile(r"\bé importante notar que\b", re.IGNORECASE), "note que", "é importante notar que -> note que"),
+    (re.compile(r"\bé importante observar que\b", re.IGNORECASE), "observe que", "é importante observar que -> observe que"),
+    (re.compile(r"\bdevido ao fato de que\b", re.IGNORECASE), "porque", "devido ao fato de que -> porque"),
+    (re.compile(r"\bpelo fato de que\b", re.IGNORECASE), "porque", "pelo fato de que -> porque"),
     (re.compile(r"\bComponente de armazenamento:\s*", re.IGNORECASE), "Armazenamento: ", "Componente de armazenamento -> Armazenamento"),
     (re.compile(r"\bcomponentes de interação para\b", re.IGNORECASE), "interação para", "componentes de interação para -> interação para"),
     (re.compile(r"\bpara a continuidade contextual\b", re.IGNORECASE), "p/ continuidade contextual", "para a -> p/"),
@@ -749,6 +764,22 @@ def _norm_ui_label(txt: str) -> str:
     clean = re.sub(r"<[^>]+>", "", txt or "")
     clean = re.sub(r"[^\wÀ-ÿ\s\-]", " ", clean)
     return re.sub(r"\s+", " ", clean).strip().lower()
+
+
+def _are_inflected_ui_variants(a_norm: str, b_norm: str) -> bool:
+    wa = (a_norm or "").split()
+    wb = (b_norm or "").split()
+    if not wa or len(wa) != len(wb):
+        return False
+    for ta, tb in zip(wa, wb):
+        if ta == tb:
+            continue
+        if len(ta) < 5 or len(tb) < 5:
+            return False
+        min_stem = max(4, min(len(ta), len(tb)) - 3)
+        if ta[:min_stem] != tb[:min_stem]:
+            return False
+    return True
 
 
 def check_prose_figure_ui_coherence(
@@ -831,6 +862,7 @@ def check_prose_figure_ui_coherence(
                 tn_words = set(tn.split())
                 if any(
                     (tn_words.issubset(set(imn.split())) or set(imn.split()).issubset(tn_words))
+                    or _are_inflected_ui_variants(tn, imn)
                     for imn in img_norms
                 ):
                     continue
@@ -849,6 +881,130 @@ def check_prose_figure_ui_coherence(
                 })
 
     return warnings
+
+
+def sync_prose_figure_ui_coherence(
+    book_id: str,
+    auto_fix: bool = True,
+) -> Dict[str, Any]:
+    """
+    Sincronizador determinístico Prosa × Figura:
+    Quando um parágrafo instrucional mantém um rótulo de UI curto em inglês (`<b>Yes</b>` ou `"Yes"`)
+    ausente de `keep_in_english`, e a figura correspondente na mesma página (±1) possui tradução única
+    canônica PT-BR no `images_manifest.json` (ex.: `"Sim"`), propaga automaticamente o termo PT-BR para a prosa.
+    """
+    project_dir = WORK_DIR / book_id
+    batches_dir = project_dir / "batches"
+    manifest_path = project_dir / "images" / "images_manifest.json"
+    if not batches_dir.is_dir() or not manifest_path.is_file():
+        return {"synced_ui_terms_count": 0, "synced_items": []}
+
+    try:
+        images_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"synced_ui_terms_count": 0, "synced_items": []}
+
+    keep_in_en: set[str] = set()
+    glossary_path = project_dir / "glossary.json"
+    if glossary_path.is_file():
+        try:
+            gdata = json.loads(glossary_path.read_text(encoding="utf-8"))
+            if isinstance(gdata, dict):
+                keep_in_en = {
+                    _norm_ui_label(str(x))
+                    for x in (gdata.get("keep_in_english") or [])
+                    if isinstance(x, str) and x.strip()
+                }
+        except (OSError, json.JSONDecodeError):
+            keep_in_en = set()
+
+    page_img_labels: Dict[int, Dict[str, List[str]]] = {}
+    for img in images_manifest.get("images", []):
+        if not img.get("has_translatable_text") or img.get("skip_image"):
+            continue
+        pages = [int(p) for p in (img.get("pages") or [])]
+        for reg in img.get("regions", []):
+            if reg.get("skip_region") or reg.get("erase_only"):
+                continue
+            src_r = re.sub(r"<[^>]+>", "", str(reg.get("source_text") or "")).strip()
+            trn_r = re.sub(r"<[^>]+>", "", str(reg.get("translated_text") or "")).strip()
+            if not src_r or not trn_r:
+                continue
+            sn = _norm_ui_label(src_r)
+            tn = _norm_ui_label(trn_r)
+            if not sn or not tn or not (1 <= len(sn.split()) <= 3) or sn == tn:
+                continue
+            for p in pages:
+                page_img_labels.setdefault(p, {}).setdefault(sn, []).append(trn_r)
+
+    if not page_img_labels:
+        return {"synced_ui_terms_count": 0, "synced_items": []}
+
+    synced_items: List[Dict[str, Any]] = []
+    for bpath in sorted(batches_dir.glob("batch_*.json")):
+        try:
+            bdata = json.loads(bpath.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        modified = False
+        for blk in bdata.get("blocks", []):
+            src = str(blk.get("source_text") or "")
+            trn = str(blk.get("translated_text") or "")
+            if not src or not trn or trn in ("[REDACT_ONLY]", "[REMOVE_WATERMARK]"):
+                continue
+            if not _UI_ACTION_CONTEXT_RE.search(trn):
+                continue
+            pnum = int(blk.get("page", 0))
+            nearby: Dict[str, List[str]] = {}
+            for adj_p in (pnum, pnum - 1, pnum + 1):
+                for k, vals in page_img_labels.get(adj_p, {}).items():
+                    nearby.setdefault(k, []).extend(vals)
+            if not nearby:
+                continue
+
+            src_plain_unesc = html.unescape(re.sub(r"<[^>]+>", " ", src))
+            trn_matches = list(_EMPHASIZED_UI_LABEL_RE.finditer(trn))
+            if not trn_matches:
+                continue
+
+            replacements: List[Tuple[int, int, str]] = []
+            for m_tr in trn_matches:
+                t_lbl = (m_tr.group(1) or m_tr.group(2) or m_tr.group(3) or "").strip()
+                tn = _norm_ui_label(t_lbl)
+                if not tn or tn in keep_in_en or tn not in nearby:
+                    continue
+                if re.search(rf"(?<!\w){re.escape(t_lbl)}(?!\w)", src_plain_unesc, re.IGNORECASE) is None:
+                    continue
+                cand_norms = {_norm_ui_label(v): v for v in nearby[tn] if _norm_ui_label(v) and _norm_ui_label(v) != tn}
+                if len(cand_norms) != 1 or len({_norm_ui_label(v) for v in nearby[tn]}) != 1:
+                    continue
+                canon_pt = next(iter(cand_norms.values()))
+                if m_tr.group(1) is not None:
+                    new_wrap = f"<b>{canon_pt}</b>"
+                elif m_tr.group(2) is not None:
+                    new_wrap = f"“{canon_pt}”"
+                else:
+                    new_wrap = f'"{canon_pt}"'
+                replacements.append((m_tr.start(), m_tr.end(), new_wrap))
+                synced_items.append({
+                    "page": pnum,
+                    "block_id": blk.get("id", ""),
+                    "source_ui_term": t_lbl,
+                    "synced_to": canon_pt,
+                })
+
+            if replacements and auto_fix:
+                cur_trn = trn
+                for st, en, rep in sorted(replacements, key=lambda x: x[0], reverse=True):
+                    cur_trn = cur_trn[:st] + rep + cur_trn[en:]
+                if cur_trn != trn:
+                    blk["translated_text"] = cur_trn
+                    modified = True
+
+        if modified and auto_fix:
+            bpath.write_text(json.dumps(bdata, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    return {"synced_ui_terms_count": len(synced_items), "synced_items": synced_items[:30]}
 
 
 _EN_AMPM_TIME_RE = re.compile(r"\b\d{1,2}(?::\d{2})?\s*(?:am|pm|a\.m\.|p\.m\.)\b", re.IGNORECASE)

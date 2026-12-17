@@ -1420,6 +1420,185 @@ def _protect_prompt_inline_code_tokens(
     return "".join(out_parts), protected
 
 
+def _extract_scanned_page_ocr_blocks(
+    page: pymupdf.Page,
+    page_num: int,
+    tm_cache: Dict[str, str],
+) -> List[Dict[str, Any]]:
+    """
+    Fallback automático para páginas escaneadas somente-imagem (sem camada vetorial):
+    detecta páginas dominadas por 1 única imagem raster de página inteira sobre papel claro,
+    extrai regiões de prosa via RapidOCR/Tesseract e converte-as em blocos vetoriais traduzíveis
+    (`is_scanned_ocr_block=True`). Preserva capas gráficas e ilustrações artísticas.
+    """
+    if page.parent is None:
+        return []
+    if len(page.get_text("text", flags=PDF_EXTRACT_TEXT_FLAGS).strip()) >= 10:
+        return []
+    imgs = page.get_images(full=True)
+    if len(imgs) != 1:
+        return []
+    xref = imgs[0][0]
+    rects = page.get_image_rects(xref)
+    if not rects:
+        return []
+    ir = rects[0]
+    pw = float(page.rect.width)
+    ph = float(page.rect.height)
+    if ir.is_empty or pw <= 0 or ph <= 0:
+        return []
+    if ir.width < pw * 0.80 or ir.height < ph * 0.80 or (ir.width * ir.height) / (pw * ph) < 0.75:
+        return []
+
+    try:
+        pix = pymupdf.Pixmap(page.parent, xref)
+        if pix.colorspace is None or pix.colorspace.name not in ("DeviceRGB", "DeviceGray") or (pix.n - pix.alpha) > 3:
+            pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
+        if pix.alpha:
+            pix = pymupdf.Pixmap(pix, 0)
+    except Exception:
+        return []
+
+    import numpy as np
+    from PIL import Image
+    from .image_pipeline import _detect_text_regions_ocr
+
+    mode = "RGB" if pix.n == 3 else "L"
+    pil_img = Image.frombytes(mode, [pix.width, pix.height], pix.samples).convert("RGB")
+    arr = np.asarray(pil_img)
+    if arr.size == 0:
+        return []
+    gray = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+    paper_light_frac = float((gray >= 215.0).mean())
+    if page_num == 1 and len(page.parent) > 1 and paper_light_frac < 0.85:
+        return []
+    if paper_light_frac < 0.70:
+        return []
+
+    raw_regs = _detect_text_regions_ocr(pil_img, is_cover=False)
+    valid_regs = [
+        r for r in raw_regs
+        if not r.get("skip_region")
+        and int(r.get("rotation", 0) or 0) == 0
+        and abs(float(r.get("angle_deg", 0.0) or 0.0)) <= 8.0
+        and (r.get("source_text") or "").strip()
+    ]
+    if not valid_regs:
+        return []
+
+    total_words = sum(
+        len(re.findall(r"[A-Za-z]{2,}", re.sub(r"<[^>]+>", " ", str(r["source_text"]))))
+        for r in valid_regs
+    )
+    if total_words < 6:
+        return []
+    bg_stds = sorted(float(r.get("bg_std", 0.0)) for r in valid_regs)
+    if bg_stds[len(bg_stds) // 2] >= 18.0:
+        return []
+
+    sx = ir.width / float(max(1, pil_img.width))
+    sy = ir.height / float(max(1, pil_img.height))
+    cands: List[Dict[str, Any]] = []
+    for r in valid_regs:
+        rx1, ry1, rx2, ry2 = [float(v) for v in r["bbox"][:4]]
+        bx0 = ir.x0 + rx1 * sx
+        by0 = ir.y0 + ry1 * sy
+        bx1 = ir.x0 + rx2 * sx
+        by1 = ir.y0 + ry2 * sy
+        lcnt = max(1, int(r.get("line_count", 1) or 1))
+        lh_pt = max(6.0, (by1 - by0) / float(lcnt))
+        raw_src = re.sub(r"</?span\b[^>]*>", "", str(r.get("source_text") or "")).strip()
+        raw_src = re.sub(r"\s+", " ", raw_src).strip()
+        if not raw_src:
+            continue
+        cands.append({
+            "bx0": bx0,
+            "by0": by0,
+            "bx1": bx1,
+            "by1": by1,
+            "line_count": lcnt,
+            "lh_pt": lh_pt,
+            "text": raw_src,
+            "bold": bool(r.get("bold", False)),
+            "font_category": str(r.get("font_category") or "sans"),
+            "align": str(r.get("align") or "left"),
+            "bg_color": str(r.get("bg_color") or "#ffffff"),
+            "fg_color": str(r.get("fg_color") or "#141414"),
+        })
+
+    if not cands:
+        return []
+    cands.sort(key=lambda c: (c["by0"], c["bx0"]))
+
+    merged: List[Dict[str, Any]] = [cands[0]]
+    for cur in cands[1:]:
+        prev = merged[-1]
+        lh_p = prev["lh_pt"]
+        lh_c = cur["lh_pt"]
+        same_col = abs(prev["bx0"] - cur["bx0"]) <= 12.0
+        compat_h = 0.75 <= (lh_c / max(1.0, lh_p)) <= 1.25
+        v_gap = cur["by0"] - prev["by1"]
+        prev_plain = re.sub(r"<[^>]+>", "", prev["text"]).strip()
+        prev_is_heading = prev["bold"] or lh_p >= 14.5
+        prev_short_terminal = len(prev_plain) <= 70 and prev_plain.endswith((".", "!", "?", ":"))
+        if (
+            same_col
+            and compat_h
+            and -2.0 <= v_gap <= lh_p * 0.85
+            and prev["bold"] == cur["bold"]
+            and not prev_is_heading
+            and not prev_short_terminal
+        ):
+            prev["bx0"] = min(prev["bx0"], cur["bx0"])
+            prev["by1"] = max(prev["by1"], cur["by1"])
+            prev["bx1"] = max(prev["bx1"], cur["bx1"])
+            prev["line_count"] += cur["line_count"]
+            prev["lh_pt"] = (prev["by1"] - prev["by0"]) / float(max(1, prev["line_count"]))
+            prev["text"] = f"{prev['text']} {cur['text']}".strip()
+        else:
+            merged.append(cur)
+
+    out_blocks: List[Dict[str, Any]] = []
+    for seq, m in enumerate(merged, start=1):
+        norm_src = normalize_extracted_pdf_ligatures(m["text"])
+        rich_text, protected = auto_protect_inline_math_tokens(norm_src, {})
+        rich_text, protected = auto_protect_inline_technical_tokens(rich_text, protected)
+        plain_source = re.sub(r"<[^>]+>", "", rich_text).strip()
+        if not plain_source:
+            continue
+        fsize = round(max(7.5, min(28.0, m["lh_pt"] * 0.78)), 2)
+        b_type = "HEADING" if (fsize >= 14.0 or m["bold"]) and m["line_count"] <= 2 else "PROSE"
+        tm_hit = tm_cache.get(rich_text) or tm_cache.get(plain_source)
+        bbox_r = [round(m["bx0"], 2), round(m["by0"], 2), round(m["bx1"], 2), round(m["by1"], 2)]
+        out_blocks.append({
+            "id": f"p{page_num:03d}_b{seq:03d}",
+            "page": page_num,
+            "type": b_type,
+            "source_text": rich_text,
+            "translated_text": tm_hit,
+            "orig_line_count": m["line_count"],
+            "source_char_count": len(plain_source),
+            "target_char_budget": int(round(len(plain_source) * TARGET_EXPANSION_BUDGET_RATIO)),
+            "bbox": bbox_r,
+            "redact_bbox": list(bbox_r),
+            "font_category": "serif" if m["font_category"] == "serif" else ("mono" if m["font_category"] == "mono" else "sans"),
+            "orig_font_name": "ScannedOCR",
+            "font_size": fsize,
+            "bold": m["bold"],
+            "italic": False,
+            "color": m["fg_color"],
+            "align": m["align"] if m["align"] in ("left", "center", "right") else "left",
+            "line_height": 1.20,
+            "first_line_indent": 0.0,
+            "dir": [1.0, 0.0],
+            "origin": [round(m["bx0"], 2), round(m["by1"], 2)],
+            "protected_tokens": protected,
+            "is_scanned_ocr_block": True,
+            "scanned_bg_color": m["bg_color"],
+        })
+    return out_blocks
+
+
 def _extract_single_page_blocks(
     page: pymupdf.Page,
     page_num: int,
@@ -1968,6 +2147,9 @@ def _extract_single_page_blocks(
                 "markers": markers,
             })
 
+    if not page_blocks and not page_raw_lines:
+        page_blocks = _extract_scanned_page_ocr_blocks(page, page_num, tm_cache)
+
     return page_blocks
 
 
@@ -2183,6 +2365,7 @@ def _compute_extraction_health(
             low_conf_pages.append({"page": pno, "confidence": sc["confidence"], "reasons": sc["reasons"]})
 
     has_health_warning = (math_skipped >= 5 and math_ratio > 0.05) or leaks_count > 0
+    scanned_ocr_pages = sorted({int(b.get("page", 0)) for b in all_blocks if b.get("is_scanned_ocr_block")})
     return {
         "status": "WARNING" if has_health_warning else "HEALTHY",
         "math_block_count": math_skipped,
@@ -2191,6 +2374,7 @@ def _compute_extraction_health(
         "unextracted_prose_leaks_count": leaks_count,
         "unextracted_prose_pages": prose_leak_scan["unextracted_prose_pages"],
         "unextracted_prose_leaks": prose_leak_scan["unextracted_prose_leaks"],
+        "scanned_ocr_pages_count": len(scanned_ocr_pages),
         "low_confidence_pages_count": len(low_conf_pages),
         "low_confidence_pages": low_conf_pages[:30],
         "warnings": warnings,
@@ -2287,6 +2471,7 @@ def extract_pdf_project(
     source_sha256 = h_pdf.hexdigest()
 
     pub_profile = detect_publisher_profile(pdf_path)
+    scanned_ocr_pages = sorted({int(b["page"]) for b in all_blocks if b.get("is_scanned_ocr_block")})
     manifest = {
         "book_id": book_id,
         "source_pdf": str(pdf_path),
@@ -2295,6 +2480,7 @@ def extract_pdf_project(
         "publisher_name": pub_profile["publisher_name"],
         "total_pages": total_pages,
         "extracted_page_range": [start_p, end_p],
+        "scanned_ocr_pages": scanned_ocr_pages,
         "total_translatable_blocks": len(all_blocks),
         "total_batches": len(batches_meta),
         "toc_entries": len(toc_items),

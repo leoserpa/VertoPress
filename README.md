@@ -145,7 +145,7 @@ VertoPress/
 ├── assets/fonts/                  # 32 fontes livres Unicode PT-BR e Matemática embarcadas
 ├── profiles/                      # Perfis editoriais declarativos (Manning, O'Reilly, Apress, Packt, PragProg, No Starch, Wiley, Springer, Academic)
 ├── src/                           # 51 módulos Python do motor de extração, diagramação, ONNX CPU e auditoria
-└── tests/                         # 319 testes automatizados de regressão e Golden Fixtures (unitários e E2E)
+└── tests/                         # 325 testes automatizados de regressão e Golden Fixtures (unitários e E2E)
 ```
 
 ---

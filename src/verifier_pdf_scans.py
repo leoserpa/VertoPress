@@ -276,7 +276,8 @@ def scan_compiled_pdf_for_missing_rendered_blocks(
                     for wx0, wy0, wx1, wy1, wtxt in word_entries
                     if px0 < wx1 and px1 > wx0 and py0 < wy1 and py1 > wy0
                 ]
-                plain_tr = re.sub(r"<[^>]+>", " ", str(b.get("translated_text") or "")).strip()
+                raw_tr_html = re.sub(r"<br\s*/?>", " ", str(b.get("translated_text") or ""), flags=re.IGNORECASE)
+                plain_tr = re.sub(r"<[^>]+>", "", raw_tr_html).strip()
                 plain_tr = plain_tr.replace("\u00ad", "")
 
                 rendered_ok = False
@@ -292,7 +293,9 @@ def scan_compiled_pdf_for_missing_rendered_blocks(
                         joined_hits = " ".join(hit_words).replace("\u00ad", "").replace("-\n", "").replace("- ", "").lower()
                         hit_toks = set(re.findall(r"[A-Za-zÀ-ÿ0-9]{2,}", joined_hits))
                         rendered_ok = any(
-                            (et in hit_toks) or (len(et) >= 4 and et[:4] in joined_hits)
+                            (et in hit_toks)
+                            or (len(et) >= 3 and et in joined_hits)
+                            or (len(et) >= 4 and et[:4] in joined_hits)
                             for et in expected_toks[:8]
                         )
                 if not rendered_ok:

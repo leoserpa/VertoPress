@@ -9,6 +9,7 @@ dos portões aprovam com zero defeitos estruturais ou linguísticos.
 """
 import json
 from pathlib import Path
+import re
 from typing import Any, Dict, List, Optional
 
 from .code_comment_translator import audit_and_fix_code_comments
@@ -25,6 +26,7 @@ from .terminology_harmonizer import analyze_terminology_consistency
 from .title_synchronizer import audit_toc_bookmarks, synchronize_book_titles
 from .tm_store import _atomic_write_json
 from .verifier import audit_project_quality, verify_single_batch
+from .verifier_linguistics import sync_prose_figure_ui_coherence
 
 
 def _resolve_existing_compiled_pdf(project_dir: Path, source_pdf: Path) -> Optional[Path]:
@@ -73,6 +75,8 @@ def certify_project(
     titles_res = synchronize_book_titles(book_id, auto_fix=True)
     index_sort_res = sort_project_index_pt_br(book_id, skip_if_sorted=True)
     toc_qa = audit_toc_bookmarks(book_id)
+    ui_sync_res = sync_prose_figure_ui_coherence(book_id, auto_fix=True)
+    img_preflight_fix = audit_project_images(book_id, scan_rendered=False, auto_fix=True)
 
     # Estágio 2: Portão estrito lote a lote (`check-batch` estrito em 100% dos lotes)
     batches_dir = project_dir / "batches"
@@ -185,6 +189,62 @@ def certify_project(
         + int(titles_res.get("toc_json_updates_count", 0))
     )
 
+    sim_section = audit_res.get("typesetting_simulation", {})
+    sqa_section = audit_res.get("semantic_and_layout_qa", {})
+    affected_pages_set: set[int] = set()
+    for p in residual_scan.get("extractable_pages", []):
+        if isinstance(p, int) or (isinstance(p, str) and p.isdigit()):
+            affected_pages_set.add(int(p))
+    for p in (cqa.get("residual_english", {}) or {}).get("mixed_box_pages", []):
+        if isinstance(p, int) or (isinstance(p, str) and p.isdigit()):
+            affected_pages_set.add(int(p))
+    for item in (
+        img_qa.get("mixed_english", [])
+        + img_qa.get("rendered_english", [])
+        + img_qa.get("number_mismatches", [])
+        + img_qa.get("duplicate_words", [])
+        + img_qa.get("span_markup", [])
+        + img_qa.get("ui_widget_loss", [])
+        + render_res.get("collision_alerts", [])
+    ):
+        for p in item.get("pages", []) or []:
+            if isinstance(p, int):
+                affected_pages_set.add(p)
+    for key in (
+        "glyph_overlaps_sample",
+        "vector_text_overlaps_sample",
+        "stroke_crossings_sample",
+        "margin_overflows_sample",
+        "broken_running_headers_sample",
+        "untranslated_headings_sample",
+        "lost_math_symbols_sample",
+        "math_zone_pixel_damages_sample",
+        "emptied_colored_boxes_sample",
+    ):
+        for item in cqa.get(key, []) or []:
+            if isinstance(item, dict) and item.get("page"):
+                affected_pages_set.add(int(item["page"]))
+    for oc in sim_section.get("sample_over_compressed", []) or []:
+        if oc.get("page") and float(oc.get("scale", 1.0)) < 0.72:
+            affected_pages_set.add(int(oc["page"]))
+    for pf in sqa_section.get("prose_figure_coherence_sample", []) or []:
+        if isinstance(pf, dict) and pf.get("page"):
+            affected_pages_set.add(int(pf["page"]))
+    for mqm in all_mqm_items:
+        bid_m = re.match(r"^p(\d+)_", str(mqm.get("block_id") or ""))
+        if bid_m:
+            affected_pages_set.add(int(bid_m.group(1)))
+
+    affected_pages = sorted(p for p in affected_pages_set if p > 0)
+    recommended_commands: List[str] = []
+    if extractable_blocks_count > 0:
+        recommended_commands.append(f"vertopress fix-residual {book_id} --extract")
+    if int(img_qa.get("hard_errors_count", 0)) > 0 or int(render_res.get("collision_alerts_count", 0)) > 0:
+        recommended_commands.append(f"vertopress render-images {book_id}")
+    if affected_pages:
+        pages_csv = ",".join(str(p) for p in affected_pages[:40])
+        recommended_commands.append(f"vertopress patch-pages {book_id} --pages {pages_csv}")
+
     report: Dict[str, Any] = {
         "action": "certify",
         "book_id": book_id,
@@ -219,12 +279,16 @@ def certify_project(
             "terminology_harmonized_image_regions": terms_res.get("harmonized_image_regions_count", 0),
             "code_comments_fixed": code_comments_fixed,
             "titles_synchronized": titles_synchronized,
+            "ui_terms_synced": ui_sync_res.get("synced_ui_terms_count", 0),
+            "image_regions_auto_fixed": img_preflight_fix.get("auto_fixed_regions_count", 0),
             "index_sort_status": index_sort_res.get("status", "NO_INDEX_PAGES_FOUND"),
         },
         "repair_queue": {
             "failed_batches": failed_batches,
             "mqm_refine_queue_count": total_mqm_items_count,
             "mqm_refine_queue": all_mqm_items[:150],
+            "over_compressed_count": sim_section.get("over_compressed_count", 0),
+            "over_compressed_blocks": sim_section.get("sample_over_compressed", []),
             "untranslated_toc_bookmarks_count": untranslated_toc_cnt,
             "untranslated_toc_bookmarks": toc_qa.get("untranslated_bookmarks", [])[:40],
             "index_qa": index_qa,
@@ -235,6 +299,13 @@ def certify_project(
             "image_collision_alerts": render_res.get("collision_alerts", [])[:25],
             "image_mixed_english": img_qa.get("mixed_english", [])[:20],
             "image_rendered_english": img_qa.get("rendered_english", [])[:20],
+            "image_number_mismatches": img_qa.get("number_mismatches", [])[:20],
+            "image_duplicate_words": img_qa.get("duplicate_words", [])[:20],
+            "image_span_markup": img_qa.get("span_markup", [])[:20],
+            "image_ui_widget_loss": img_qa.get("ui_widget_loss", [])[:20],
+            "prose_figure_coherence_warnings": sqa_section.get("prose_figure_coherence_sample", []),
+            "affected_pages": affected_pages,
+            "recommended_commands": recommended_commands,
             "compiled_pdf_defects": {
                 "glyph_overlaps_count": cqa.get("glyph_overlaps_count", 0),
                 "vector_text_overlaps_count": cqa.get("vector_text_overlaps_count", 0),
@@ -249,6 +320,23 @@ def certify_project(
             },
         },
     }
+
+    repair_pack_file = project_dir / "repair_pack.json"
+    if status != "CERTIFIED":
+        _atomic_write_json(
+            repair_pack_file,
+            {
+                "book_id": book_id,
+                "status": status,
+                "blocking_gates": blocking_gates,
+                "repair_queue": report["repair_queue"],
+            },
+        )
+        report["repair_pack_path"] = str(repair_pack_file)
+    else:
+        if repair_pack_file.is_file():
+            repair_pack_file.unlink()
+        report["repair_pack_path"] = None
 
     report_path = project_dir / "certification_report.json"
     _atomic_write_json(report_path, report)

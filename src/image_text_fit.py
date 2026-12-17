@@ -83,6 +83,38 @@ def _compute_barrier_safe_bounds(
                 return True
         return False
 
+    # Recuo automático de margem interna diante de ícone/widget/barra preservado nas laterais da própria bbox
+    if use_pixel_scan and bg_arr is not None and (x2 - x1) >= 80 and ry2 > ry1:
+        side_band = max(12, int((x2 - x1) * 0.28))
+        sub_px_l = erased_img_np[ry1:ry2, x1 : min(x2, x1 + side_band)].astype(np.float32)
+        obs_cols_l = (np.linalg.norm(sub_px_l - bg_arr, axis=2) > 30.0).sum(axis=0) >= 4
+        left_hits = np.where(obs_cols_l)[0]
+        if left_hits.size > 0:
+            last_l_abs = x1 + int(left_hits[-1])
+            clean_after_hi = min(x2, last_l_abs + 46)
+            if clean_after_hi > last_l_abs + 1:
+                sub_after = erased_img_np[ry1:ry2, last_l_abs + 1 : clean_after_hi].astype(np.float32)
+                clean_after = int(np.sum((np.linalg.norm(sub_after - bg_arr, axis=2) > 30.0).sum(axis=0) < 4))
+                if clean_after >= 40 and (x2 - (last_l_abs + 6)) >= 30:
+                    x1 = last_l_abs + 6
+                    if explicit_align == "center" and not container_box:
+                        explicit_align = "left"
+
+        right_start_abs = max(x1 + 40, x2 - max(12, int((x2 - x1) * 0.28)))
+        if right_start_abs < x2:
+            sub_px_r = erased_img_np[ry1:ry2, right_start_abs:x2].astype(np.float32)
+            obs_cols_r = (np.linalg.norm(sub_px_r - bg_arr, axis=2) > 30.0).sum(axis=0) >= 4
+            right_hits = np.where(obs_cols_r)[0]
+            if right_hits.size > 0:
+                first_r_abs = right_start_abs + int(right_hits[0])
+                pre_lo = max(x1, first_r_abs - 45)
+                if first_r_abs > pre_lo:
+                    sub_pre = erased_img_np[ry1:ry2, pre_lo:first_r_abs].astype(np.float32)
+                    clean_pre = int(np.sum((np.linalg.norm(sub_pre - bg_arr, axis=2) > 30.0).sum(axis=0) < 4))
+                    if clean_pre >= 40 and (first_r_abs - 6 - x1) >= 30:
+                        x2 = first_r_abs - 6
+        box_w = max(10, x2 - x1)
+
     # Modo ancorado pelo contorno real da caixa fechada (`container_box`)
     if container_box and len(container_box) == 4:
         cbx1, cby1, cbx2, cby2 = [int(v) for v in container_box]

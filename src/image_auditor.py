@@ -384,6 +384,14 @@ def is_suspicious_center_align(reg: Dict[str, Any], img_width: int) -> bool:
     bb = reg.get("bbox")
     if not bb or len(bb) < 4 or img_width <= 0:
         return False
+    cb = reg.get("container_box")
+    if isinstance(cb, (list, tuple)) and len(cb) == 4:
+        cx1, _cy1, cx2, _cy2 = [float(v) for v in cb]
+        cb_w = cx2 - cx1
+        if 0 < cb_w < float(img_width) * 0.55 and float(bb[0]) >= cx1 - 6.0 and float(bb[2]) <= cx2 + 6.0:
+            l_in = (float(bb[0]) - cx1) / cb_w
+            r_in = (cx2 - float(bb[2])) / cb_w
+            return cb_w >= 260.0 and l_in < 0.08 and (r_in - l_in) > 0.28
     left_margin = float(bb[0]) / float(img_width)
     right_margin = float(img_width - bb[2]) / float(img_width)
     return left_margin < 0.15 and abs(left_margin - right_margin) > 0.08
@@ -647,6 +655,7 @@ def audit_project_images(
     scan_rendered: bool = True,
     max_ocr_images: Optional[int] = None,
     ocr_engine: str = "auto",
+    auto_fix: bool = False,
 ) -> Dict[str, Any]:
     """
     Portão editorial `check-images` para diagramas rasterizados de um projeto em `work/<book_id>/images/`.
@@ -700,6 +709,32 @@ def audit_project_images(
         except (OSError, json.JSONDecodeError):
             gl_data = None
     spell_wl = extract_glossary_whitelist(gl_data)
+
+    auto_fixed_regions_count = 0
+    if auto_fix:
+        manifest_dirty = False
+        for img in images:
+            img_w_fix = int(img.get("width", 0) or 0)
+            for reg in img.get("regions", []):
+                if reg.get("skip_region"):
+                    continue
+                if is_suspicious_center_align(reg, img_w_fix):
+                    reg["align"] = "left"
+                    auto_fixed_regions_count += 1
+                    manifest_dirty = True
+                tr_r = str(reg.get("translated_text") or "")
+                src_r = str(reg.get("source_text") or "")
+                if tr_r.strip():
+                    pol_r, _ = polish_editorial_pt_br(tr_r, source_text=src_r, apply_curly_quotes=False)
+                    gl_r, _ = enforce_glossary_on_block(src_r, pol_r, gl_data or {}, auto_fix=True)
+                    if gl_r != tr_r:
+                        reg["translated_text"] = gl_r
+                        auto_fixed_regions_count += 1
+                        manifest_dirty = True
+        if manifest_dirty:
+            from .tm_store import _atomic_write_json
+
+            _atomic_write_json(manifest_path, manifest)
 
     for img in images:
         xref = int(img.get("xref", 0))
@@ -864,6 +899,7 @@ def audit_project_images(
         "status": "PASSED" if hard_errors_count == 0 else "FAILED",
         "total_images": len(images),
         "ocr_engine_used": ocr_engine_used,
+        "auto_fixed_regions_count": auto_fixed_regions_count,
         "hard_errors_count": hard_errors_count,
         "warnings_count": warnings_count,
         "counts": {

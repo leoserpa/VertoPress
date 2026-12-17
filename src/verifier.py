@@ -619,6 +619,33 @@ def verify_single_batch(
         min_prose_scale=0.88,
         source_pdf=src_pdf_path,
     )
+    if auto_fix and sim.get("over_compressed_blocks"):
+        oc_map = {
+            oc["id"]: int(oc["recommended_max_chars"])
+            for oc in sim["over_compressed_blocks"]
+            if oc.get("id") and oc.get("recommended_max_chars")
+        }
+        sim_modified = False
+        for blk in blocks:
+            bid_oc = blk.get("id")
+            if bid_oc not in oc_map or blk.get("type") == "CODE_COMMENT":
+                continue
+            cur_oc = str(blk.get("translated_text") or "")
+            if cur_oc in ("", "[REMOVE_WATERMARK]", "[REDACT_ONLY]"):
+                continue
+            tight_oc, oc_applied = auto_tighten_over_compressed_text(cur_oc, max_chars=oc_map[bid_oc])
+            if oc_applied and tight_oc != cur_oc:
+                blk["translated_text"] = tight_oc
+                typography_fixes.append({"id": bid_oc, "issues": oc_applied})
+                sim_modified = True
+        if sim_modified:
+            b_path.write_text(json.dumps(bdata, indent=2, ensure_ascii=False), encoding="utf-8")
+            sim = simulate_project_typesetting(
+                blocks,
+                min_diagram_scale=0.85,
+                min_prose_scale=0.88,
+                source_pdf=src_pdf_path,
+            )
 
     from .semantic_qa import audit_batch_semantics
 

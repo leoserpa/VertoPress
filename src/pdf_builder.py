@@ -658,6 +658,29 @@ def build_translated_pdf(
                 if partial_img_rects and any(pb_r.intersects(ir) for ir in partial_img_rects):
                     pb["_in_raster_image"] = True
             equalize_sibling_box_scales(page_blocks, all_page_bboxes, page.rect, archive, vector_obstacles=vec_obstacles)
+            # Para páginas escaneadas vetorizadas via OCR fallback, cobre o inglês raster original com a cor do papel
+            # depois da extração de obstáculos vetoriais (não cria falsas paredes) e antes de desenhar o PT-BR.
+            for sc_b in page_blocks:
+                if not sc_b.get("is_scanned_ocr_block") or sc_b.get("skip_redact"):
+                    continue
+                sc_trn = str(sc_b.get("translated_text") or "").strip()
+                if not sc_trn or sc_trn in ("[REDACT_ONLY]", "[REMOVE_WATERMARK]"):
+                    continue
+                raw_sc_hex = str(sc_b.get("scanned_bg_color") or "#ffffff").lstrip("#")
+                if len(raw_sc_hex) == 6:
+                    try:
+                        sc_bg = (
+                            int(raw_sc_hex[0:2], 16) / 255.0,
+                            int(raw_sc_hex[2:4], 16) / 255.0,
+                            int(raw_sc_hex[4:6], 16) / 255.0,
+                        )
+                    except ValueError:
+                        sc_bg = (1.0, 1.0, 1.0)
+                else:
+                    sc_bg = (1.0, 1.0, 1.0)
+                sc_rect = (pymupdf.Rect(sc_b.get("redact_bbox", sc_b["bbox"])) + (-1.5, -1.5, 1.5, 1.5)) & page.rect
+                if not sc_rect.is_empty:
+                    page.draw_rect(sc_rect, color=sc_bg, fill=sc_bg)
             for b in page_blocks:
                 if b.get("erase_vector_drawings"):
                     er = b.get("erase_rect") or [b["bbox"][0] - 6.0, b["bbox"][1] - 4.0, b["bbox"][2] + 6.0, b["bbox"][3] + 4.0]

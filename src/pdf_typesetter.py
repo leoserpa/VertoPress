@@ -35,11 +35,16 @@ def measure_htmlbox_fit(
     css: str = "",
     scale_low: float = 0.0,
     archive: Optional[pymupdf.Archive] = None,
+    body_margin_px: int = 1,
 ) -> Tuple[float, float]:
     """Mede `(spare_height, scale)` com a mesma geometria de `Page.insert_htmlbox`, sem criar PDF/XObject."""
     r = pymupdf.Rect(rect)
     temp_rect = pymupdf.Rect(0, 0, r.width, r.height)
-    mycss = "body {margin:1px;}" + (css or "")
+    mycss = (
+        "body {margin:0px !important;}" + (css or "")
+        if body_margin_px == 0
+        else f"body {{margin:{int(body_margin_px)}px;}}" + (css or "")
+    )
     story = pymupdf.Story(html=text, user_css=mycss, archive=archive)
     rect_scale_max = None if scale_low == 0 else 1.0 / scale_low
     fit = story.fit_scale(
@@ -60,6 +65,112 @@ def measure_htmlbox_fit(
         return (-1.0, scale)
     spare_height = max((fit.rect.y1 - filled.y1) * scale, 0.0)
     return (spare_height, scale)
+
+
+def _parse_hex_rgb_01(color_hex: str) -> Tuple[float, float, float]:
+    h = (color_hex or "#000000").lstrip("#")
+    if len(h) != 6:
+        return (0.0, 0.0, 0.0)
+    try:
+        return (int(h[0:2], 16) / 255.0, int(h[2:4], 16) / 255.0, int(h[4:6], 16) / 255.0)
+    except ValueError:
+        return (0.0, 0.0, 0.0)
+
+
+def _fallback_zero_drop_direct_text(
+    page: pymupdf.Page,
+    block: Dict[str, Any],
+    html_content: str,
+    target_rect: pymupdf.Rect,
+    cat: str,
+    fsize: float,
+    color: str,
+    measure_only: bool,
+) -> Dict[str, Any]:
+    """Renderização direta Zero-Drop via `page.insert_text` quando `insert_htmlbox` não cabe mesmo em micro-escala."""
+    plain = html.unescape(re.sub(r"<[^>]+>", "", html_content)).replace("\u00ad", " ").strip()
+    plain = re.sub(r"\s+", " ", plain).strip()
+    if not plain:
+        return {"id": block["id"], "tier": 3, "scale": 1.0, "condensed": False}
+
+    use_cat = "mono" if cat in ("mono", "code") else cat
+    use_cond = use_cat in ("serif", "sans")
+    is_bold = bool(block.get("bold", False))
+    font_file = get_pillow_font_path(category=use_cat, bold=is_bold, condensed=use_cond)
+    font_obj = pymupdf.Font(fontfile=font_file)
+    rgb = _parse_hex_rgb_01(color)
+
+    avail_w = max(4.0, target_rect.width - 0.4)
+    avail_h = max(3.5, target_rect.height - 0.2)
+    align = block.get("align", "left")
+
+    chosen_sz = max(2.6, min(fsize, avail_h * 0.88))
+    chosen_lines = [plain]
+    step = 0.25
+    max_try_sz = min(fsize, avail_h * 0.90)
+    sz = max_try_sz
+    fitted = False
+    while sz >= 2.6:
+        if font_obj.text_length(plain, fontsize=sz) <= avail_w:
+            chosen_sz = sz
+            chosen_lines = [plain]
+            fitted = True
+            break
+        words = plain.split()
+        if len(words) >= 2 and avail_h >= sz * 2.15:
+            lines: List[str] = []
+            cur = words[0]
+            for w in words[1:]:
+                cand = f"{cur} {w}"
+                if font_obj.text_length(cand, fontsize=sz) <= avail_w:
+                    cur = cand
+                else:
+                    lines.append(cur)
+                    cur = w
+            lines.append(cur)
+            if len(lines) * (sz * 1.08) <= avail_h and all(
+                font_obj.text_length(ln, fontsize=sz) <= avail_w for ln in lines
+            ):
+                chosen_sz = sz
+                chosen_lines = lines
+                fitted = True
+                break
+        sz -= step
+
+    if not fitted:
+        w_1pt = max(0.5, font_obj.text_length(plain, fontsize=1.0))
+        chosen_sz = max(2.4, min(max_try_sz, avail_w / w_1pt))
+        chosen_lines = [plain]
+
+    if not measure_only:
+        fname = f"F_ZD_{'B' if is_bold else 'R'}_{use_cat}"
+        lh_px = chosen_sz * 1.08
+        total_txt_h = len(chosen_lines) * lh_px
+        start_y = target_rect.y0 + max(chosen_sz * 0.82, (avail_h - total_txt_h) * 0.5 + chosen_sz * 0.82)
+        for idx_l, ln_txt in enumerate(chosen_lines):
+            tw = font_obj.text_length(ln_txt, fontsize=chosen_sz)
+            if align == "center":
+                lx = target_rect.x0 + max(0.0, (target_rect.width - tw) * 0.5)
+            elif align == "right":
+                lx = target_rect.x1 - tw - 0.2
+            else:
+                lx = target_rect.x0 + 0.1
+            ly = min(target_rect.y1 - 0.3, start_y + idx_l * lh_px)
+            page.insert_text(
+                pymupdf.Point(lx, ly),
+                ln_txt,
+                fontsize=chosen_sz,
+                fontname=fname,
+                fontfile=font_file,
+                color=rgb,
+            )
+
+    return {
+        "id": block["id"],
+        "tier": 3,
+        "scale": round(min(1.0, chosen_sz / max(fsize, 0.1)), 3),
+        "condensed": use_cond,
+    }
 
 
 def typeset_block_on_page(
@@ -288,10 +399,11 @@ def typeset_block_on_page(
             archive=archive,
             scale_low=0.0,
         )
-        for _ in range(8):
+        min_fsize = max(2.8, min(5.5, fsize * 0.50))
+        for _ in range(12):
             if spare_f >= 0:
                 break
-            next_fsize = max(5.5, eff_fsize * 0.90)
+            next_fsize = max(min_fsize, eff_fsize * 0.90)
             if next_fsize >= eff_fsize - 1e-6:
                 break
             eff_fsize = next_fsize
@@ -300,7 +412,7 @@ def typeset_block_on_page(
                 font_size=eff_fsize,
                 color_hex=color,
                 align=align,
-                line_height=max(1.04, lh - 0.10),
+                line_height=max(1.02, lh - 0.10),
                 condensed=True,
                 first_line_indent=indent,
             ) + pill_css
@@ -311,11 +423,29 @@ def typeset_block_on_page(
                 archive=archive,
                 scale_low=0.0,
             )
-        if not measure_only:
-            page.insert_htmlbox(
+        use_margin_px = 1
+        if spare_f < 0:
+            spare_z, scale_z = measure_htmlbox_fit(
                 target_rect,
                 html_content,
                 css=css_fit,
+                archive=archive,
+                scale_low=0.0,
+                body_margin_px=0,
+            )
+            if spare_z >= 0:
+                spare_f, scale_f = spare_z, scale_z
+                use_margin_px = 0
+        if spare_f < 0:
+            return _fallback_zero_drop_direct_text(
+                page, block, html_content, target_rect, cat, fsize, color, measure_only
+            )
+        if not measure_only:
+            place_css = "body {margin:0px !important;}" + css_fit if use_margin_px == 0 else css_fit
+            page.insert_htmlbox(
+                target_rect,
+                html_content,
+                css=place_css,
                 archive=archive,
                 scale_low=0.0,
             )
@@ -332,10 +462,11 @@ def typeset_block_on_page(
         archive=archive,
         scale_low=0.0,
     )
-    for _ in range(8):
+    min_fsize_m = max(2.8, min(5.5, fsize * 0.50))
+    for _ in range(12):
         if spare_m >= 0:
             break
-        next_fsize_m = max(5.5, eff_fsize_m * 0.90)
+        next_fsize_m = max(min_fsize_m, eff_fsize_m * 0.90)
         if next_fsize_m >= eff_fsize_m - 1e-6:
             break
         eff_fsize_m = next_fsize_m
@@ -344,7 +475,7 @@ def typeset_block_on_page(
             font_size=eff_fsize_m,
             color_hex=color,
             align=align,
-            line_height=max(1.04, lh - 0.08),
+            line_height=max(1.02, lh - 0.08),
             condensed=False,
             first_line_indent=indent,
             orig_font_name=orig_font_name,
@@ -356,11 +487,29 @@ def typeset_block_on_page(
             archive=archive,
             scale_low=0.0,
         )
-    if not measure_only:
-        page.insert_htmlbox(
+    use_margin_px_m = 1
+    if spare_m < 0:
+        spare_mz, scale_mz = measure_htmlbox_fit(
             target_rect,
             html_content,
             css=css_fit_m,
+            archive=archive,
+            scale_low=0.0,
+            body_margin_px=0,
+        )
+        if spare_mz >= 0:
+            spare_m, scale_m = spare_mz, scale_mz
+            use_margin_px_m = 0
+    if spare_m < 0:
+        return _fallback_zero_drop_direct_text(
+            page, block, html_content, target_rect, cat, fsize, color, measure_only
+        )
+    if not measure_only:
+        place_css_m = "body {margin:0px !important;}" + css_fit_m if use_margin_px_m == 0 else css_fit_m
+        page.insert_htmlbox(
+            target_rect,
+            html_content,
+            css=place_css_m,
             archive=archive,
             scale_low=0.0,
         )
@@ -403,7 +552,15 @@ def equalize_sibling_box_scales(
         and int(b.get("orig_line_count", 1)) <= 12
         and _is_valid_box(b)
     ]
-    if len(diag_eligible) < 2 and len(table_eligible) < 2:
+    display_eligible = [
+        b for b in page_blocks
+        if b.get("type") in ("PROSE", "HEADING")
+        and float(b.get("font_size", 0.0)) >= 18.0
+        and int(b.get("orig_line_count", 1)) == 1
+        and not b.get("toc_entry")
+        and _is_valid_box(b)
+    ]
+    if len(diag_eligible) < 2 and len(table_eligible) < 2 and len(display_eligible) < 2:
         return 0
 
     # 1. Agrupa `DIAGRAM_LABEL` irmãos por mesma faixa Y central (±6pt), mesma altura (±6pt), categoria e font_size (±0.4pt)
@@ -470,6 +627,40 @@ def equalize_sibling_box_scales(
         if len(cur_cluster) >= 2 and (max(xs) - min(xs)) >= 15.0:
             sibling_groups.append(("table", cur_cluster))
 
+    # 3. Títulos display empilhados (ex.: capas e aberturas de capítulo com fonte >= 18pt em linhas separadas)
+    if len(display_eligible) >= 2:
+        ordered_disp = sorted(display_eligible, key=lambda b: (float(b["bbox"][1]), float(b["bbox"][0])))
+        cur_stack: List[Dict[str, Any]] = [ordered_disp[0]]
+        for nxt in ordered_disp[1:]:
+            prev = cur_stack[-1]
+            px0, py0, px1, py1 = [float(v) for v in prev["bbox"]]
+            nx0, ny0, nx1, ny1 = [float(v) for v in nxt["bbox"]]
+            pfs = float(prev.get("font_size", 18.0))
+            nfs = float(nxt.get("font_size", 18.0))
+            same_style = (
+                abs(pfs - nfs) <= 1.2
+                and str(prev.get("font_category", "sans")) == str(nxt.get("font_category", "sans"))
+                and bool(prev.get("bold", False)) == bool(nxt.get("bold", False))
+            )
+            anchor_ok = (
+                abs(px0 - nx0) <= 8.0
+                or abs(px1 - nx1) <= 8.0
+                or abs(((px0 + px1) * 0.5) - ((nx0 + nx1) * 0.5)) <= 12.0
+            )
+            v_gap = ny0 - py1
+            step_ok = (
+                ny0 > py0 + max(8.0, pfs * 0.45)
+                and -max(12.0, pfs * 0.30) <= v_gap <= max(18.0, pfs * 0.65)
+            )
+            if same_style and anchor_ok and step_ok:
+                cur_stack.append(nxt)
+            else:
+                if len(cur_stack) >= 2:
+                    sibling_groups.append(("display_stack", cur_stack))
+                cur_stack = [nxt]
+        if len(cur_stack) >= 2:
+            sibling_groups.append(("display_stack", cur_stack))
+
     if not sibling_groups:
         return 0
 
@@ -493,6 +684,14 @@ def equalize_sibling_box_scales(
                 # Guarda contra outlier: nivela a tabela no piso comum limitado a >= 78% do tamanho original
                 floor_eff = max(min_eff, orig_fs * 0.78)
                 if (max_eff - floor_eff) >= 0.35:
+                    common_fs = round(floor_eff, 2)
+                    for b in grp:
+                        b["font_size"] = common_fs
+                        b["_sibling_scale_equalized"] = True
+                    equalized_groups += 1
+            elif g_kind == "display_stack":
+                floor_eff = max(min_eff, orig_fs * 0.62)
+                if (max_eff - floor_eff) >= 0.60:
                     common_fs = round(floor_eff, 2)
                     for b in grp:
                         b["font_size"] = common_fs
@@ -539,8 +738,9 @@ def _simulate_pages_chunk(
                 pw, ph = spage.rect.width, spage.rect.height
                 vec_obs = extract_page_vector_obstacles(spage)
             page = scratch_doc.new_page(width=pw, height=ph)
-            geom_blocks = [b for b in pblocks if b.get("bbox")]
+            geom_blocks = [dict(b) for b in pblocks if b.get("bbox")]
             all_bboxes = [b["bbox"] for b in geom_blocks]
+            equalize_sibling_box_scales(geom_blocks, all_bboxes, page.rect, archive, vector_obstacles=vec_obs)
             for b in geom_blocks:
                 trn = b.get("translated_text")
                 if not trn or not str(trn).strip() or trn in ("[REMOVE_WATERMARK]", "[REDACT_ONLY]"):

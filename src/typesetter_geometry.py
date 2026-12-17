@@ -440,11 +440,15 @@ def compute_smart_target_rect(
     target_x0 = x0
     target_x1 = x1 + 4.0
 
-    page_content_right = max(
-        page_rect.x1 - 60.0,
-        max((o[2] for o in all_page_bboxes), default=page_rect.x1 - 48.0) + 6.0,
+    in_margin_x1s = [o[2] for o in all_page_bboxes if o[2] <= page_rect.x1 - 24.0]
+    ref_max_x1 = (
+        max(in_margin_x1s)
+        if in_margin_x1s
+        else max((o[2] for o in all_page_bboxes), default=page_rect.x1 - 48.0)
     )
-    right_limit = min(page_rect.x1 - 36.0, max(x1 + 4.0, page_content_right))
+    page_content_right = max(page_rect.x1 - 60.0, ref_max_x1 + 6.0)
+    clamped_orig_x1 = min(x1, page_rect.x1 - 36.0) if x1 > page_rect.x1 - 24.0 else x1
+    right_limit = min(page_rect.x1 - 36.0, max(clamped_orig_x1 + 4.0, page_content_right))
     has_right_peer = False
     for other in all_page_bboxes:
         if other == block["bbox"]:
@@ -495,10 +499,10 @@ def compute_smart_target_rect(
 
     # Verifica barreiras vetoriais e blocos vizinhos à esquerda e à direita na mesma faixa vertical Y
     max_diagram_expand = 72.0 if (has_bottom_peer and is_single_line_orig and align == "left") else 55.0
-    free_left_vec = 95.0
-    free_right_vec = 95.0
-    peer_shared_left = 95.0
-    peer_shared_right = 95.0
+    free_left_vec = max(95.0, x0 - (page_rect.x0 + 36.0))
+    free_right_vec = max(95.0, (page_rect.x1 - 36.0) - min(x1, page_rect.x1 - 36.0))
+    peer_shared_left = free_left_vec
+    peer_shared_right = free_right_vec
     has_vec_left_wall = False
     has_vec_right_wall = False
     for other in all_page_bboxes:
@@ -550,6 +554,29 @@ def compute_smart_target_rect(
         align = "right"
         block["align"] = "right"
         rule_align_right_bounds = (max(page_rect.x0 + 36.0, x0 - min(free_left_vec, 200.0)), x1 + 1.0)
+    else:
+        body_right_x1s = sorted(
+            o[2] for o in all_page_bboxes
+            if (o[2] - o[0]) >= 200.0 and o[2] <= page_rect.x1 - 24.0
+        )
+        body_right_margin = (
+            body_right_x1s[int(len(body_right_x1s) * 0.75)]
+            if body_right_x1s
+            else (page_rect.x1 - 54.0)
+        )
+        is_flush_right_running_header = (
+            is_single_line_orig
+            and font_size <= 11.0
+            and not has_right_peer
+            and x0 >= page_rect.width * 0.45
+            and (y0 >= page_rect.height - 70.0 or y1 <= 75.0)
+            and b_type in ("PROSE", "HEADING")
+            and (abs(x1 - body_right_margin) <= 10.0 or x1 >= page_rect.width * 0.78)
+        )
+        if is_flush_right_running_header:
+            align = "right"
+            block["align"] = "right"
+            rule_align_right_bounds = (max(page_rect.x0 + 36.0, x0 - min(free_left_vec, 220.0)), x1 + 1.0)
 
     # Títulos display de abertura de capítulo/seção/sumário alinhados à direita (ex: Manning 30pt em x1 >= 440pt)
     if font_size >= 18.0 and x0 > 180.0 and x1 >= page_rect.width * 0.78 and not has_right_peer:
@@ -671,11 +698,20 @@ def compute_smart_target_rect(
             # jamais devem expandir +14pt para a direita, evitando invadir setas e ícones vetoriais!
             target_x1 = min(right_limit, x1 + 2.0)
         elif is_single_line_orig and not has_right_peer:
+            plain_trn_chk = str(block.get("translated_text") or "")
+            if font_size >= 16.0:
+                max_single_exp = max(140.0, font_size * 5.2)
+            elif x0 <= page_rect.width * 0.28 and (
+                " • " in plain_trn_chk or b_type == "HEADING" or (x1 - x0) >= 135.0
+            ):
+                max_single_exp = 220.0
+            else:
+                max_single_exp = 95.0
             if has_vec_right_wall:
                 vec_right_cap = x1 + free_right_vec
-                target_x1 = max(x1, min(right_limit, vec_right_cap, x1 + 95.0))
+                target_x1 = max(x1, min(right_limit, vec_right_cap, x1 + max_single_exp))
             else:
-                target_x1 = max(x1 + 2.0, min(right_limit, x1 + 95.0))
+                target_x1 = max(x1 + 2.0, min(right_limit, x1 + max_single_exp))
         elif has_right_peer:
             # Em célula de tabela com outra coluna à direita, usa até o corredor seguro (ox0 - 18pt)
             target_x1 = max(x1 + 2.0, right_limit)
@@ -699,8 +735,16 @@ def compute_smart_target_rect(
                 target_x0 = max(safe_left_margin, x0 - min(free_left_vec, 18.0))
     elif align == "center":
         sym_exp = min(free_left_vec, free_right_vec, peer_shared_left, peer_shared_right, 85.0 if is_single_line_orig else 18.0)
-        target_x0 = max(page_rect.x0 + 2.0, x0 - sym_exp)
-        target_x1 = min(page_rect.x1 - 2.0, x1 + sym_exp)
+        safe_side = (
+            max(16.0, min(x0, max(2.0, page_rect.x1 - x1), 36.0))
+            if (x0 >= 24.0 and (page_rect.x1 - x1) >= 24.0)
+            else 2.0
+        )
+        target_x0 = max(page_rect.x0 + safe_side, x0 - sym_exp)
+        target_x1 = min(page_rect.x1 - safe_side, x1 + sym_exp)
+    elif align == "justify":
+        if x0 < right_limit - 30.0:
+            target_x1 = min(target_x1, right_limit)
 
     # Trava dura de coluna de tabela detectada por PyMuPDF.find_tables():
     # 1. Se o texto original estava centralizado dentro da célula da tabela (folga >= 4pt em ambos os lados
@@ -788,11 +832,20 @@ def parse_toc_entry_parts(
     has_explicit_toc = bool(block.get("toc_entry"))
 
     if not has_src_dots and not has_explicit_toc:
+        if block.get("align") == "center" or fsize >= 16.5:
+            return None
         if not has_em_space and (target_rect.width < 180.0 or target_rect.x1 < page_width * 0.72):
             return None
         # Sem pontilhado no original nem marcação explícita: exige tabulação larga (\u2002/\u2003)
         # ou folga geométrica >= 24pt dentro da própria bbox original (prova de alinhamento à direita)
         if not has_em_space:
+            if re.fullmatch(
+                r"(?:part|parte|chapter|cap[íi]tulo|section|se[çc][ãa]o|appendix|ap[êe]ndice|"
+                r"stage|etapa|step|passo|phase|fase|level|n[íi]vel|module|m[óo]dulo|unit|unidade|volume|book|livro)",
+                plain_title.strip(),
+                re.IGNORECASE,
+            ):
+                return None
             if orig_lcnt > 1:
                 return None
             src_plain = html.unescape(re.sub(r"<[^>]+>", "", src_txt)).strip()

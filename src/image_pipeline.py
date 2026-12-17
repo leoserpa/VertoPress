@@ -636,11 +636,27 @@ def extract_pdf_images(
     images_dir = project_dir / "images"
     images_dir.mkdir(parents=True, exist_ok=True)
 
+    scanned_ocr_pages: set[int] = set()
+    manifest_json_path = project_dir / "manifest.json"
+    if manifest_json_path.is_file():
+        try:
+            m_data = json.loads(manifest_json_path.read_text(encoding="utf-8"))
+            scanned_ocr_pages = {int(p) for p in (m_data.get("scanned_ocr_pages") or [])}
+        except (OSError, json.JSONDecodeError):
+            scanned_ocr_pages = set()
+
     doc = pymupdf.open(str(pdf_path))
     try:
         total_pages = len(doc)
         start_p = page_range[0] if page_range else 1
         end_p = min(page_range[1], total_pages) if page_range else total_pages
+
+        xref_all_pages: Dict[int, List[int]] = {}
+        if scanned_ocr_pages:
+            for pi in range(start_p - 1, end_p):
+                pn = pi + 1
+                for im_i in doc[pi].get_images(full=True):
+                    xref_all_pages.setdefault(im_i[0], []).append(pn)
 
         seen_xrefs: Dict[int, Dict[str, Any]] = {}
 
@@ -677,6 +693,29 @@ def extract_pdf_images(
                     pil_img = Image.alpha_composite(white_bg, rgba).convert("RGB")
                     pil_img.save(str(orig_path))
 
+                import hashlib
+                img_sha256 = hashlib.sha256(orig_path.read_bytes()).hexdigest() if orig_path.exists() else None
+
+                if scanned_ocr_pages and all(
+                    p in scanned_ocr_pages for p in xref_all_pages.get(xref, [page_num])
+                ):
+                    seen_xrefs[xref] = {
+                        "xref": xref,
+                        "pages": list(dict.fromkeys(xref_all_pages.get(xref, [page_num]))),
+                        "is_cover_candidate": False,
+                        "image_kind": "scanned_page_vectorized",
+                        "skip_image": True,
+                        "width": pix.width,
+                        "height": pix.height,
+                        "original_file": orig_filename,
+                        "image_sha256": img_sha256,
+                        "translated_file": None,
+                        "proof_file": None,
+                        "has_translatable_text": False,
+                        "regions": [],
+                    }
+                    continue
+
                 is_cover = (page_num == 1 and pix.width >= 300 and pix.height >= 300)
                 ocr_meta: Dict[str, Any] = {}
                 regions = _detect_text_regions_ocr(pil_img, is_cover=is_cover, out_meta=ocr_meta)
@@ -696,8 +735,6 @@ def extract_pdf_images(
                             regions, (pix.width, pix.height), img_rects_on_page[0], p_span_rects
                         )
 
-                import hashlib
-                img_sha256 = hashlib.sha256(orig_path.read_bytes()).hexdigest() if orig_path.exists() else None
                 seen_xrefs[xref] = {
                     "xref": xref,
                     "pages": [page_num],
