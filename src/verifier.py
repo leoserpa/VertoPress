@@ -223,7 +223,7 @@ def verify_project(
                 _save_page_comparison(pil_o, pil_t, pnum, out_file)
                 proof_pages_files.append(str(out_file))
 
-    # Detector automático de costura entre páginas (com persistência em disco!), vazamento de inglês, links internos, colisões geométricas e glifos apagados
+    # Detector automático de costura entre páginas (com persistência em disco!), consistência terminológica entre capítulos, vazamento de inglês, links internos, colisões geométricas e glifos apagados
     cross_page_stitch_warnings = check_cross_page_stitch_continuity(all_blocks_flat, auto_fix=auto_fix_pt_br)
     if auto_fix_pt_br and cross_page_stitch_warnings:
         dirty_stitch_ids = {
@@ -237,6 +237,15 @@ def verify_project(
             for bp_stitch, bd_stitch in loaded_batches:
                 if any(b.get("id") in dirty_stitch_ids for b in bd_stitch.get("blocks", [])):
                     bp_stitch.write_text(json.dumps(bd_stitch, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    from .terminology_harmonizer import audit_cross_chapter_terminology
+
+    cross_chapter_terminology = audit_cross_chapter_terminology(
+        book_id,
+        blocks=all_blocks_flat,
+        glossary=glossary,
+        work_dir=WORK_DIR,
+    )
     english_leak_warnings: List[Dict[str, Any]] = []
     layout_collisions = {"callout_badge_collisions": [], "block_bbox_overlaps": []}
     missing_rendered_blocks: List[Dict[str, Any]] = []
@@ -267,6 +276,7 @@ def verify_project(
         "negation_invariance_warnings": negation_warnings,
         "cross_reference_warnings": cross_reference_warnings,
         "cross_page_stitch_warnings": cross_page_stitch_warnings,
+        "cross_chapter_terminology": cross_chapter_terminology,
         "tightened_blocks": tightened_blocks,
         "layout_collisions": layout_collisions,
         "missing_rendered_blocks": missing_rendered_blocks,
@@ -305,9 +315,11 @@ def verify_single_batch(
         detect_residual_english_segments,
     )
     from .pt_spellchecker import check_pt_br_spelling, extract_glossary_whitelist
+    from .quality_lab import check_correction_regressions, extract_correction_guard_rules
 
     project_dir = WORK_DIR / book_id
     glossary = build_or_load_glossary(project_dir) if project_dir.exists() else {}
+    correction_guards = extract_correction_guard_rules(book_id, work_dir=WORK_DIR, include_global=True)
     spell_whitelist = extract_glossary_whitelist(glossary)
     b_path = Path(batch_file)
     if not b_path.exists():
@@ -336,6 +348,7 @@ def verify_single_batch(
     omission_warnings: List[Dict[str, Any]] = []
     acronym_warnings: List[Dict[str, Any]] = []
     glossary_compliance_warnings: List[Dict[str, Any]] = []
+    correction_regression_warnings: List[Dict[str, Any]] = []
     toc_corrupted_warnings: List[Dict[str, Any]] = []
     typography_fixes: List[Dict[str, Any]] = []
     over_budget_blocks: List[Dict[str, Any]] = []
@@ -584,6 +597,9 @@ def verify_single_batch(
             gl_comp_w = check_active_glossary_compliance(src, cur, glossary)
             if gl_comp_w:
                 glossary_compliance_warnings.append({"id": bid, "issues": gl_comp_w})
+            corr_reg_w = check_correction_regressions(src, cur, correction_guards)
+            if corr_reg_w:
+                correction_regression_warnings.append({"id": bid, "issues": corr_reg_w})
 
         if b_type_cur not in ("CODE_BLOCK", "MATH_BLOCK", "SKIP"):
             num_w = check_numeric_invariance(src, cur)
@@ -701,6 +717,10 @@ def verify_single_batch(
         w for w in phantom_style_warnings
         if any(iss.get("kind") == "phantom_bold_added" and iss.get("severity") == "high" for iss in w.get("issues", []))
     ]
+    critical_correction_regressions = [
+        w for w in correction_regression_warnings
+        if any(iss.get("severity") == "critical" for iss in w.get("issues", []))
+    ]
 
     # Fila cirúrgica de refinamento em taxonomia MQM (TEaR NAACL 2024 / GEMBA-MQM):
     # aponta somente os blocos que precisam de correção e a categoria exata do defeito.
@@ -787,6 +807,14 @@ def verify_single_batch(
                 "mqm_category": "Terminology/Inconsistency",
                 "detail": iss.get("message", ""),
             })
+    for w in correction_regression_warnings:
+        for iss in w.get("issues", []):
+            mqm_refine_queue.append({
+                "block_id": w["id"],
+                "severity": str(iss.get("severity") or "major"),
+                "mqm_category": str(iss.get("mqm_category") or "Terminology/CorrectionRegression"),
+                "detail": iss.get("message", ""),
+            })
     for oc in sim.get("over_compressed_blocks", []):
         oc_sc = float(oc.get("scale", 1.0))
         if oc_sc < 0.78:
@@ -835,6 +863,8 @@ def verify_single_batch(
             blocking_reasons.append(f"omission_truncation={len(high_omissions)}")
         if severe_judge_semantic:
             blocking_reasons.append(f"semantic_qa_severe={len(severe_judge_semantic)}")
+        if critical_correction_regressions:
+            blocking_reasons.append(f"correction_regression={len(critical_correction_regressions)}")
 
     status = "PASSED" if not blocking_reasons else "FAILED"
     book_tm_entries = 0
@@ -881,6 +911,8 @@ def verify_single_batch(
         "acronym_warnings": acronym_warnings[:15],
         "glossary_compliance_warnings_count": len(glossary_compliance_warnings),
         "glossary_compliance_warnings": glossary_compliance_warnings[:15],
+        "correction_regression_warnings_count": len(correction_regression_warnings),
+        "correction_regression_warnings": correction_regression_warnings[:15],
         "cross_page_stitch_warnings_count": len(stitch_warnings),
         "cross_page_stitch_warnings": stitch_warnings[:15],
         "semantic_qa_warnings_count": len(semantic_qa_warnings),
@@ -1094,6 +1126,12 @@ def audit_project_quality(
     score -= min(25.0, compiled_qa.get("math_zone_pixel_damages_count", 0) * 5.0)
     score -= min(25.0, compiled_qa.get("emptied_colored_boxes_count", 0) * 10.0)
     score -= min(15.0, compiled_qa.get("horizontal_alignment_drifts_count", 0) * 3.0)
+    cross_chap_rep = ver.get("cross_chapter_terminology") or {}
+    cross_chap_drifts = list(cross_chap_rep.get("variant_drifts") or []) + list(
+        cross_chap_rep.get("keep_in_english_drifts") or []
+    )
+    cross_chap_cnt = int(cross_chap_rep.get("total_drifts_count", len(cross_chap_drifts)))
+    score -= min(10.0, cross_chap_cnt * 2.0)
     score -= min(15.0, severe_compressed_cnt * 2.5)
     if img_hard_errors > 0 or img_status != "PASSED":
         score -= min(25.0, max(5.0, img_hard_errors * 4.0))
@@ -1147,6 +1185,8 @@ def audit_project_quality(
             "cross_reference_warnings_count": len(ver.get("cross_reference_warnings", [])),
             "prose_figure_coherence_warnings_count": len(prose_fig_warnings),
             "prose_figure_coherence_sample": prose_fig_warnings[:15],
+            "cross_chapter_terminology_drifts_count": cross_chap_cnt,
+            "cross_chapter_terminology_drifts_sample": cross_chap_drifts[:15],
             "auto_tightened_blocks_count": len(ver.get("tightened_blocks", [])),
         },
         "image_quality_qa": {

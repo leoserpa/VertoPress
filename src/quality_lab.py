@@ -23,6 +23,8 @@ from __future__ import annotations
 import argparse
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
+from difflib import SequenceMatcher
+import functools
 import html
 import json
 from pathlib import Path
@@ -38,11 +40,39 @@ _MARKERS = ("[REMOVE_WATERMARK]", "[REDACT_ONLY]")
 _SKIP_TYPES = frozenset({"CODE", "CODE_BLOCK", "CODE_BLOCK_LOCKED", "MATH_BLOCK", "PAGE_NUM"})
 _TAG_RE = re.compile(r"<[^>]+>")
 _PROT_TAG_RE = re.compile(r"<(c|m)\s+id=[\"']([^\"']+)[\"']\s*>(.*?)</\1>", re.IGNORECASE | re.DOTALL)
+_PROT_STRIP_RE = re.compile(r"<(?:c|m|code)\b[^>]*>.*?</(?:c|m|code)>", re.IGNORECASE | re.DOTALL)
 _ALPHA_WORD_RE = re.compile(r"[A-Za-zÀ-ÿ]{2,}")
+_GUARD_TOKEN_RE = re.compile(r"[A-Za-zÀ-ÿ0-9]+(?:-[A-Za-zÀ-ÿ0-9]+)*")
+_GUARD_STOPWORDS_PT = frozenset({
+    "a", "as", "o", "os", "um", "uma", "uns", "umas", "de", "do", "da", "dos", "das",
+    "em", "no", "na", "nos", "nas", "por", "pelo", "pela", "pelos", "pelas", "para",
+    "com", "sem", "sob", "sobre", "entre", "ate", "até", "ao", "aos", "à", "às",
+    "e", "ou", "mas", "que", "se", "como", "mais", "menos", "muito", "muita", "cada",
+    "este", "esta", "estes", "estas", "esse", "essa", "esses", "essas", "isso", "isto",
+    "aquele", "aquela", "ele", "ela", "eles", "elas", "seu", "sua", "seus", "suas",
+    "nosso", "nossa", "nossos", "nossas", "ser", "estar", "ter", "foi", "são", "é",
+    "não", "sim", "já", "também", "apenas", "quando", "onde", "qual", "quais",
+})
 
 
 def _plain(text: str) -> str:
     return " ".join(html.unescape(_TAG_RE.sub(" ", text or "")).split()).strip()
+
+
+def _plain_unprotected(text: str) -> str:
+    stripped = _PROT_STRIP_RE.sub(" ", text or "")
+    return _plain(stripped)
+
+
+def _norm_segment_key(text: str) -> str:
+    return _plain(text).lower()
+
+
+@functools.lru_cache(maxsize=512)
+def _compile_guard_phrase_re(phrase: str) -> re.Pattern:
+    tokens = [re.escape(t) for t in phrase.strip().split() if t]
+    pat = r"(?<![A-Za-zÀ-ÿ0-9_])" + r"\s+".join(tokens) + r"(?![A-Za-zÀ-ÿ0-9_])"
+    return re.compile(pat, re.IGNORECASE)
 
 
 def _now_iso() -> str:
@@ -169,6 +199,332 @@ def export_corrections_dataset(
             })
     count = _write_jsonl(Path(out_path), pairs)
     return {"out_path": str(out_path), "pairs_count": count, "books": books, "origins": dict(origins)}
+
+
+_GUARD_STOPWORDS_EN = frozenset({
+    "a", "an", "the", "and", "or", "but", "for", "nor", "on", "at", "to", "from", "by",
+    "in", "of", "with", "without", "as", "is", "are", "was", "were", "be", "been", "being",
+    "this", "that", "these", "those", "it", "its", "we", "you", "they", "their", "our",
+    "can", "may", "will", "should", "must", "use", "using", "used", "into", "over", "each",
+    "every", "all", "any", "not", "only", "when", "where", "which", "who", "how", "more",
+})
+
+
+def _extract_en_content_cues(source_text: str) -> set:
+    plain_src = _plain_unprotected(source_text)
+    return {
+        t.lower()
+        for t in _GUARD_TOKEN_RE.findall(plain_src)
+        if len(t) >= 4 and not t.isdigit() and t.lower() not in _GUARD_STOPWORDS_EN
+    }
+
+
+def _is_content_phrase(tokens: Sequence[str], *, min_chars: int = 4) -> bool:
+    if not tokens or len(tokens) > 5:
+        return False
+    joined = " ".join(tokens).strip()
+    if len(joined) < min_chars:
+        return False
+    content_toks = [
+        t for t in tokens
+        if t.lower() not in _GUARD_STOPWORDS_PT and not t.isdigit() and len(t) >= 3
+    ]
+    return bool(content_toks)
+
+
+def _is_trivial_inflection_pair(bad_toks: Sequence[str], good_toks: Sequence[str]) -> bool:
+    if len(bad_toks) != len(good_toks):
+        return False
+    b_low = [t.lower() for t in bad_toks]
+    g_low = [t.lower() for t in good_toks]
+    if b_low == g_low:
+        return True
+    if len(b_low) == 1 and len(b_low[0]) >= 4 and len(g_low[0]) >= 4:
+        if b_low[0].rstrip("s") == g_low[0].rstrip("s"):
+            return True
+        if b_low[0][:-1] == g_low[0][:-1] and b_low[0][-1] in "oa" and g_low[0][-1] in "oa":
+            return True
+    return False
+
+
+def extract_correction_guard_rules(
+    book_id: Optional[str] = None,
+    *,
+    work_dir: Optional[Path] = None,
+    include_global: bool = True,
+    min_phrase_occurrences: int = 2,
+) -> Dict[str, Any]:
+    """
+    Constrói regras determinísticas de guarda contra regressões a partir do histórico
+    `work/<book_id>/corrections.jsonl` (e opcionalmente de outros livros reais em `work/`):
+    - `exact_regressions`: mapeia `source_text` normalizado -> traduções `rejected` que não
+      podem reaparecer (respeitando reversões/escolhas mais recentes).
+    - `phrase_guards`: frases explicitamente anotadas em `mqm_errors` (`Terminology` /
+      `Accuracy/Mistranslation`, `major`/`critical`) ou substituições recorrentes (`>= 2`
+      ocorrências em blocos distintos).
+    """
+    from .tm_store import is_synthetic_test_stem
+
+    base_dir = Path(work_dir) if work_dir is not None else WORK_DIR
+    ordered_books: List[str] = []
+    if include_global and base_dir.is_dir():
+        for p in sorted(base_dir.iterdir()):
+            if (
+                p.is_dir()
+                and not p.name.startswith("_")
+                and p.name != book_id
+                and not is_synthetic_test_stem(p.name)
+                and (p / "corrections.jsonl").is_file()
+            ):
+                ordered_books.append(p.name)
+    if book_id and (base_dir / book_id / "corrections.jsonl").is_file():
+        ordered_books.append(book_id)
+
+    exact_rejected_by_src: Dict[str, Dict[str, Dict[str, str]]] = defaultdict(dict)
+    latest_chosen_by_src: Dict[str, str] = {}
+    mqm_phrase_rules: Dict[str, Dict[str, Any]] = {}
+    diff_phrase_hits: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    all_chosen_phrases_low: set = set()
+
+    for bk in ordered_books:
+        records = _read_jsonl(base_dir / bk / "corrections.jsonl")
+        for idx, rec in enumerate(records):
+            src_raw = str(rec.get("source_text") or "").strip()
+            rej_raw = str(rec.get("rejected") or "").strip()
+            cho_raw = str(rec.get("chosen") or "").strip()
+            if not rej_raw or not cho_raw or rej_raw in _MARKERS or cho_raw in _MARKERS:
+                continue
+
+            src_norm = _norm_segment_key(src_raw)
+            rej_norm = _norm_segment_key(rej_raw)
+            cho_norm = _norm_segment_key(cho_raw)
+            origin = str(rec.get("origin") or "manual")
+            blk_key = (bk, str(rec.get("block_id") or f"row_{idx}"))
+
+            if len(src_norm) >= 8 and rej_norm and cho_norm and rej_norm != cho_norm:
+                latest_chosen_by_src[src_norm] = cho_norm
+                # Se uma correção posterior reverteu/escolheu uma frase antes rejeitada, ela deixa de ser rejeitada
+                exact_rejected_by_src[src_norm].pop(cho_norm, None)
+                exact_rejected_by_src[src_norm][rej_norm] = {
+                    "rejected_norm": rej_norm,
+                    "rejected": rej_raw,
+                    "chosen": cho_raw,
+                    "chosen_norm": cho_norm,
+                    "book_id": bk,
+                    "origin": origin,
+                }
+
+            rej_unprot = _plain_unprotected(rej_raw)
+            cho_unprot = _plain_unprotected(cho_raw)
+            if not rej_unprot or not cho_unprot or rej_unprot.lower() == cho_unprot.lower():
+                continue
+
+            rej_toks = _GUARD_TOKEN_RE.findall(rej_unprot)
+            cho_toks = _GUARD_TOKEN_RE.findall(cho_unprot)
+            rej_low = [t.lower() for t in rej_toks]
+            cho_low = [t.lower() for t in cho_toks]
+            matcher = SequenceMatcher(None, rej_low, cho_low)
+            opcodes = matcher.get_opcodes()
+
+            # 1) Spans explícitos anotados via GEMBA-MQM (Terminology / Mistranslation, major/critical)
+            for err in (rec.get("mqm_errors") or []):
+                if not isinstance(err, dict):
+                    continue
+                cat = str(err.get("category") or "").strip().lower()
+                sev = str(err.get("severity") or "").strip().lower()
+                if sev not in ("major", "critical"):
+                    continue
+                if not (cat.startswith("terminology") or cat == "accuracy/mistranslation"):
+                    continue
+                span_txt = _plain_unprotected(str(err.get("span") or ""))
+                span_toks = _GUARD_TOKEN_RE.findall(span_txt)
+                if not _is_content_phrase(span_toks, min_chars=4):
+                    continue
+                span_rx = _compile_guard_phrase_re(span_txt)
+                if not span_rx.search(rej_unprot) or span_rx.search(cho_unprot):
+                    continue
+                # Infere a substituição correspondente a partir do diff local
+                inferred_good = ""
+                span_low = span_txt.lower()
+                for tag, i1, i2, j1, j2 in opcodes:
+                    if tag != "replace":
+                        continue
+                    b_seg = " ".join(rej_toks[i1:i2])
+                    g_seg = " ".join(cho_toks[j1:j2])
+                    if b_seg and g_seg and (span_low in b_seg.lower() or b_seg.lower() in span_low):
+                        inferred_good = g_seg
+                        break
+                mqm_phrase_rules[span_low] = {
+                    "bad_phrase": span_txt,
+                    "good_phrase": inferred_good,
+                    "count": int(mqm_phrase_rules.get(span_low, {}).get("count", 0)) + 1,
+                    "origin": "mqm_span",
+                    "category": str(err.get("category") or "Terminology/Inconsistency"),
+                    "book_id": bk,
+                }
+                if inferred_good:
+                    all_chosen_phrases_low.add(inferred_good.lower())
+
+            # 2) Substituições recorrentes de frase/termo (1..4 palavras) entre rejected -> chosen
+            for tag, i1, i2, j1, j2 in opcodes:
+                if tag != "replace":
+                    continue
+                bad_seg_toks = rej_toks[i1:i2]
+                good_seg_toks = cho_toks[j1:j2]
+                if not (1 <= len(bad_seg_toks) <= 4 and 1 <= len(good_seg_toks) <= 4):
+                    continue
+                if not _is_content_phrase(bad_seg_toks, min_chars=5):
+                    continue
+                if not _is_content_phrase(good_seg_toks, min_chars=3):
+                    continue
+                if _is_trivial_inflection_pair(bad_seg_toks, good_seg_toks):
+                    continue
+                bad_str = " ".join(bad_seg_toks)
+                good_str = " ".join(good_seg_toks)
+                pair_key = (bad_str.lower(), good_str.lower())
+                all_chosen_phrases_low.add(good_str.lower())
+                entry = diff_phrase_hits.setdefault(
+                    pair_key,
+                    {
+                        "bad_phrase": bad_str,
+                        "good_phrase": good_str,
+                        "blocks": set(),
+                        "book_id": bk,
+                        "cue_sets": [],
+                    },
+                )
+                if blk_key not in entry["blocks"]:
+                    entry["blocks"].add(blk_key)
+                    cues = _extract_en_content_cues(src_raw)
+                    if cues:
+                        entry["cue_sets"].append(cues)
+
+    exact_regressions: Dict[str, List[Dict[str, str]]] = {}
+    for src_norm, rej_map in exact_rejected_by_src.items():
+        latest_c = latest_chosen_by_src.get(src_norm, "")
+        valid = [v for k, v in rej_map.items() if k != latest_c]
+        if valid:
+            for v in valid:
+                v["latest_chosen_norm"] = latest_c
+            exact_regressions[src_norm] = valid
+
+    phrase_guards: List[Dict[str, Any]] = []
+    seen_bad_low: set = set()
+    for bad_low, rule in sorted(mqm_phrase_rules.items()):
+        if bad_low in all_chosen_phrases_low:
+            continue
+        seen_bad_low.add(bad_low)
+        phrase_guards.append(rule)
+
+    min_occ = max(2, int(min_phrase_occurrences))
+    for (bad_low, _good_low), entry in sorted(
+        diff_phrase_hits.items(),
+        key=lambda item: (-len(item[1]["blocks"]), item[0]),
+    ):
+        cnt = len(entry["blocks"])
+        if cnt < min_occ or bad_low in seen_bad_low or bad_low in all_chosen_phrases_low:
+            continue
+        seen_bad_low.add(bad_low)
+        source_cues: List[str] = []
+        # Para substituições recorrentes de 1 única palavra (ex.: 'robusto' -> 'resiliente'),
+        # exige pistas léxicas compartilhadas no inglês de origem para evitar falsos positivos em outros contextos.
+        if len(entry["bad_phrase"].split()) == 1 and entry["cue_sets"]:
+            shared_cues = set.intersection(*entry["cue_sets"])
+            if not shared_cues:
+                cue_freq: Counter = Counter()
+                for cs in entry["cue_sets"]:
+                    cue_freq.update(cs)
+                shared_cues = {w for w, c in cue_freq.items() if c >= min_occ}
+            source_cues = sorted(shared_cues)[:8]
+            if not source_cues:
+                continue
+        phrase_guards.append({
+            "bad_phrase": entry["bad_phrase"],
+            "good_phrase": entry["good_phrase"],
+            "count": cnt,
+            "origin": "recurring_diff",
+            "category": "Terminology/CorrectionRegression",
+            "book_id": entry["book_id"],
+            "source_cues": source_cues,
+        })
+
+    return {
+        "books_scanned": ordered_books,
+        "exact_regressions": exact_regressions,
+        "phrase_guards": phrase_guards,
+    }
+
+
+def check_correction_regressions(
+    source_text: str,
+    translated_text: str,
+    guard_rules: Optional[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """
+    Verifica se `translated_text` reincide em uma tradução previamente rejeitada em
+    `corrections.jsonl` (regressão exata do mesmo segmento ou frase proibida recorrente/MQM,
+    ignorando código protegido `<c>`/`<m>`/`<code>`).
+    """
+    if not guard_rules or not translated_text:
+        return []
+    trn_s = translated_text.strip()
+    if not trn_s or trn_s in _MARKERS:
+        return []
+
+    findings: List[Dict[str, Any]] = []
+    exact_map = guard_rules.get("exact_regressions") or {}
+    src_norm = _norm_segment_key(source_text)
+    if src_norm and src_norm in exact_map:
+        trn_norm = _norm_segment_key(trn_s)
+        for item in exact_map[src_norm]:
+            if trn_norm == item.get("rejected_norm") and trn_norm != item.get("latest_chosen_norm"):
+                findings.append({
+                    "kind": "exact_segment_regression",
+                    "severity": "critical",
+                    "mqm_category": "Accuracy/Regression",
+                    "rejected": item.get("rejected", ""),
+                    "chosen": item.get("chosen", ""),
+                    "origin": item.get("origin", "manual"),
+                    "message": (
+                        "Regressão exata de tradução já corrigida anteriormente "
+                        f"(preferir: '{str(item.get('chosen', ''))[:90]}')"
+                    ),
+                })
+                return findings
+
+    phrase_guards = guard_rules.get("phrase_guards") or []
+    if not phrase_guards:
+        return findings
+
+    clean_trn = _plain_unprotected(trn_s)
+    if not clean_trn:
+        return findings
+    clean_src_low = _plain_unprotected(source_text).lower()
+
+    for rule in phrase_guards:
+        bad_p = str(rule.get("bad_phrase") or "").strip()
+        if not bad_p:
+            continue
+        if not _compile_guard_phrase_re(bad_p).search(clean_trn):
+            continue
+        cues = rule.get("source_cues") or []
+        if cues and not any(_compile_guard_phrase_re(str(c)).search(clean_src_low) for c in cues):
+            continue
+        good_p = str(rule.get("good_phrase") or "").strip()
+        if good_p and _compile_guard_phrase_re(good_p).search(clean_trn):
+            continue
+        hint = f" (preferir '{good_p}')" if good_p else ""
+        findings.append({
+            "kind": "phrase_regression",
+            "severity": "major",
+            "mqm_category": "Terminology/CorrectionRegression",
+            "bad_phrase": bad_p,
+            "good_phrase": good_p,
+            "origin": rule.get("origin", "recurring_diff"),
+            "message": f"Trecho '{bad_p}' já foi rejeitado no histórico de correções{hint}",
+        })
+
+    return findings
 
 
 # ---------------------------------------------------------------------------

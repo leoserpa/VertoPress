@@ -306,6 +306,8 @@ def certify_project(
             "image_span_markup": img_qa.get("span_markup", [])[:20],
             "image_ui_widget_loss": img_qa.get("ui_widget_loss", [])[:20],
             "prose_figure_coherence_warnings": sqa_section.get("prose_figure_coherence_sample", []),
+            "cross_chapter_terminology_drifts_count": sqa_section.get("cross_chapter_terminology_drifts_count", 0),
+            "cross_chapter_terminology_drifts": sqa_section.get("cross_chapter_terminology_drifts_sample", []),
             "affected_pages": affected_pages,
             "recommended_commands": recommended_commands,
             "compiled_pdf_defects": {
