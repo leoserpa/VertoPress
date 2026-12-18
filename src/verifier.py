@@ -41,6 +41,7 @@ from .verifier_pdf_scans import (
     scan_compiled_pdf_for_emptied_colored_boxes,
     scan_compiled_pdf_for_glyph_overlaps,
     scan_compiled_pdf_for_heading_and_header_defects,
+    scan_compiled_pdf_for_horizontal_alignment_drift,
     scan_compiled_pdf_for_layout_collisions,
     scan_compiled_pdf_for_margin_overflows,
     scan_compiled_pdf_for_missing_rendered_blocks,
@@ -968,6 +969,7 @@ def audit_project_quality(
         "untranslated_headings_count": 0,
         "lost_math_symbols_count": 0,
         "math_zone_pixel_damages_count": 0,
+        "horizontal_alignment_drifts_count": 0,
         "mixed_box_pages_count": 0,
         "residual_english_pages_count": 0,
         "residual_english_alert": False,
@@ -980,6 +982,7 @@ def audit_project_quality(
         "untranslated_headings_sample": [],
         "lost_math_symbols_sample": [],
         "math_zone_pixel_damages_sample": [],
+        "horizontal_alignment_drifts_sample": [],
     }
     if strict_compiled_pdf and compiled_pdf is not None and compiled_pdf.exists():
         start_p = int(manifest.get("extracted_page_range", [1, 1])[0])
@@ -1018,6 +1021,7 @@ def audit_project_quality(
             else []
         )
         ecb = scan_compiled_pdf_for_emptied_colored_boxes(source_pdf, compiled_pdf, start_page=start_p, end_page=end_p) if source_pdf.exists() else []
+        h_drift = scan_compiled_pdf_for_horizontal_alignment_drift(compiled_pdf, all_blocks, start_page=start_p, end_page=end_p)
         res_en = scan_compiled_pdf_for_residual_english(compiled_pdf, start_page=start_p, end_page=end_p)
         from .visual_qa_onnx import audit_pdf_visual_anomalies
 
@@ -1042,6 +1046,7 @@ def audit_project_quality(
             "lost_math_symbols_count": len(lm),
             "math_zone_pixel_damages_count": len(mpd),
             "emptied_colored_boxes_count": len(ecb),
+            "horizontal_alignment_drifts_count": len(h_drift),
             "mixed_box_pages_count": mixed_cnt,
             "residual_english_pages_count": res_pages_cnt,
             "residual_english_alert": bool(mixed_cnt > 0),
@@ -1059,6 +1064,7 @@ def audit_project_quality(
             "lost_math_symbols_sample": lm[:15],
             "math_zone_pixel_damages_sample": mpd[:15],
             "emptied_colored_boxes_sample": ecb[:15],
+            "horizontal_alignment_drifts_sample": h_drift[:15],
         }
 
     total_b = max(1, ver["total_blocks"])
@@ -1087,6 +1093,7 @@ def audit_project_quality(
     score -= min(25.0, compiled_qa["lost_math_symbols_count"] * 5.0)
     score -= min(25.0, compiled_qa.get("math_zone_pixel_damages_count", 0) * 5.0)
     score -= min(25.0, compiled_qa.get("emptied_colored_boxes_count", 0) * 10.0)
+    score -= min(15.0, compiled_qa.get("horizontal_alignment_drifts_count", 0) * 3.0)
     score -= min(15.0, severe_compressed_cnt * 2.5)
     if img_hard_errors > 0 or img_status != "PASSED":
         score -= min(25.0, max(5.0, img_hard_errors * 4.0))
@@ -1102,6 +1109,7 @@ def audit_project_quality(
         or compiled_qa["lost_math_symbols_count"] > 0
         or compiled_qa.get("math_zone_pixel_damages_count", 0) > 0
         or compiled_qa.get("emptied_colored_boxes_count", 0) > 0
+        or compiled_qa.get("horizontal_alignment_drifts_count", 0) > 0
         or (fail_on_mixed_boxes and compiled_qa.get("mixed_box_pages_count", 0) > 0)
     )
     layout_hard_fail = (callout_cols > 0 or bbox_overlaps > 0)

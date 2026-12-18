@@ -1307,6 +1307,174 @@ def scan_compiled_pdf_for_residual_english(
     }
 
 
+_ALIGN_AUDIT_SYM_CHARS = ("•", "◦", "▪", "■", "▸", "‣", "◆", "◇", "○", "●", "□")
+_ALIGN_AUDIT_NUM_LEAD_RE = re.compile(r"^(?:\d{1,2}[.)]|[a-z]\)|\(\d{1,2}\)|\([a-z]\))\s+\S")
+_ALIGN_AUDIT_MARKER_ONLY_RE = re.compile(r"^(?:[•◦▪■▸‣◆◇○●□]|\d{1,2}[.)]|[a-z]\)|\(\d{1,2}\)|\([a-z]\))$")
+
+
+def scan_compiled_pdf_for_horizontal_alignment_drift(
+    compiled_pdf_path: Path,
+    all_blocks: Optional[List[Dict[str, Any]]] = None,
+    *,
+    start_page: int = 1,
+    end_page: Optional[int] = None,
+    max_drift_pt: float = 6.5,
+) -> List[Dict[str, Any]]:
+    """
+    Audita o PDF compilado verificando se itens de lista (marcadores simbólicos ou
+    numerados com `hanging_indent`) sofreram desvio horizontal (`|x0_real - x0_orig| > max_drift_pt`)
+    no marcador ou perda de recuo deslocado nas linhas de continuação.
+    """
+    compiled_pdf_path = Path(compiled_pdf_path)
+    if not compiled_pdf_path.is_file() or not all_blocks:
+        return []
+
+    by_page: Dict[int, List[Dict[str, Any]]] = {}
+    for b in all_blocks:
+        pno = int(b.get("page", 0) or 0)
+        if pno < start_page or (end_page is not None and pno > end_page):
+            continue
+        by_page.setdefault(pno, []).append(b)
+
+    if not by_page:
+        return []
+
+    drifts: List[Dict[str, Any]] = []
+    with pymupdf.open(str(compiled_pdf_path)) as doc:
+        total_pages = len(doc)
+        for pno, pblocks in sorted(by_page.items()):
+            if pno < 1 or pno > total_pages:
+                continue
+
+            # Filtra somente itens de lista elegíveis para auditoria de alinhamento horizontal
+            candidates: List[Dict[str, Any]] = []
+            for b in pblocks:
+                if b.get("type", "PROSE") not in ("PROSE", "LIST_ITEM"):
+                    continue
+                if b.get("align", "left") not in ("left", "justify"):
+                    continue
+                if (
+                    b.get("toc_entry")
+                    or b.get("merged_bullet_prose")
+                    or b.get("is_scanned_ocr_block")
+                    or b.get("skip_redact")
+                    or b.get("vector_fraction")
+                    or b.get("circular_arc")
+                    or b.get("table_col_bounds")
+                ):
+                    continue
+                bdir = b.get("dir")
+                if isinstance(bdir, (list, tuple)) and len(bdir) == 2:
+                    if abs(float(bdir[0]) - 1.0) > 0.1 or abs(float(bdir[1])) > 0.1:
+                        continue
+                trn = str(b.get("translated_text") or "").strip()
+                if trn in ("", "[REDACT_ONLY]", "[REMOVE_WATERMARK]"):
+                    continue
+                if float(b.get("first_line_indent") or 0.0) > 2.0:
+                    continue
+                bbox = b.get("bbox") or [0.0, 0.0, 0.0, 0.0]
+                if len(bbox) != 4 or (float(bbox[2]) - float(bbox[0])) < 70.0:
+                    continue
+                fsize = float(b.get("font_size") or 10.0)
+                if fsize > 13.0:
+                    continue
+                plain = re.sub(r"<[^>]+>", "", trn).lstrip()
+                hang_pt = float(b.get("hanging_indent") or 0.0)
+                is_sym = plain.startswith(_ALIGN_AUDIT_SYM_CHARS)
+                is_num = (not is_sym) and hang_pt >= 6.0 and bool(_ALIGN_AUDIT_NUM_LEAD_RE.match(plain))
+                if is_sym or is_num:
+                    candidates.append(b)
+
+            if not candidates:
+                continue
+
+            page = doc[pno - 1]
+            pdict = page.get_text("dict", flags=PDF_EXTRACT_TEXT_FLAGS)
+            page_lines: List[Tuple[float, float, float, float, str]] = []
+            for blk in pdict.get("blocks", []):
+                if blk.get("type") != 0:
+                    continue
+                for ln in blk.get("lines", []):
+                    txt = "".join(sp.get("text", "") for sp in ln.get("spans", [])).strip()
+                    if not txt:
+                        continue
+                    lx0, ly0, lx1, ly1 = [float(v) for v in ln.get("bbox", (0, 0, 0, 0))]
+                    page_lines.append((lx0, ly0, lx1, ly1, txt))
+
+            if not page_lines:
+                continue
+
+            for b in candidates:
+                x0, y0, x1, y1 = [float(v) for v in b["bbox"]]
+                fsize = float(b.get("font_size") or 10.0)
+                hang_pt = float(b.get("hanging_indent") or 0.0)
+                # Limite vertical superior/inferior respeitando vizinhos na mesma coluna
+                y_upper = y0 - 3.5
+                y_lower = y1 + 5.0
+                for ob in pblocks:
+                    if ob.get("id") == b.get("id"):
+                        continue
+                    obb = ob.get("bbox")
+                    if not obb or len(obb) != 4:
+                        continue
+                    ox0, oy0, ox1, oy1 = [float(v) for v in obb]
+                    if min(x1, ox1) - max(x0, ox0) < 12.0:
+                        continue
+                    if oy0 >= y1 - 1.5:
+                        y_lower = min(y_lower, oy0 - 1.0)
+                    if oy1 <= y0 + 1.5:
+                        y_upper = max(y_upper, oy1 + 1.0)
+
+                x_max_start = min(x1 + 10.0, x0 + max(hang_pt, 24.0) + 36.0)
+                matched = [
+                    ln for ln in page_lines
+                    if (y_upper <= (ln[1] + ln[3]) * 0.5 <= y_lower)
+                    and (x0 - 12.0 <= ln[0] <= x_max_start)
+                    and ln[2] > x0 - 2.0
+                ]
+                if not matched:
+                    continue
+
+                min_y0 = min(ln[1] for ln in matched)
+                y_tol = max(4.5, fsize * 0.45)
+                top_lines = [ln for ln in matched if abs(ln[1] - min_y0) <= y_tol]
+                actual_marker_x0 = min(ln[0] for ln in top_lines)
+                marker_drift = actual_marker_x0 - x0
+                if abs(marker_drift) > max_drift_pt:
+                    drifts.append({
+                        "page": pno,
+                        "block_id": b.get("id", ""),
+                        "kind": "list_marker_x0_drift",
+                        "expected_x0": round(x0, 2),
+                        "actual_x0": round(actual_marker_x0, 2),
+                        "drift_pt": round(marker_drift, 2),
+                    })
+                    continue
+
+                if hang_pt >= 6.0:
+                    expected_text_x0 = x0 + hang_pt
+                    cont_lines = [
+                        ln for ln in matched
+                        if ln[1] > min_y0 + max(5.5, fsize * 0.55)
+                        and not _ALIGN_AUDIT_MARKER_ONLY_RE.match(ln[4])
+                        and not ln[4].startswith(_ALIGN_AUDIT_SYM_CHARS)
+                        and not _ALIGN_AUDIT_NUM_LEAD_RE.match(ln[4])
+                    ]
+                    for cl in cont_lines:
+                        if (expected_text_x0 - cl[0]) > max_drift_pt and cl[0] <= x0 + hang_pt * 0.45:
+                            drifts.append({
+                                "page": pno,
+                                "block_id": b.get("id", ""),
+                                "kind": "list_hanging_continuation_drift",
+                                "expected_x0": round(expected_text_x0, 2),
+                                "actual_x0": round(cl[0], 2),
+                                "drift_pt": round(cl[0] - expected_text_x0, 2),
+                            })
+                            break
+
+    return drifts
+
+
 def _save_page_comparison(orig_pil: Image.Image, trans_pil: Image.Image, page_num: int, out_path: Path) -> None:
     w, h = orig_pil.size
     header_h = 38

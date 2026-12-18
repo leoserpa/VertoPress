@@ -29,7 +29,11 @@ from .typesetter_special import (
 
 
 _HANGING_BULLET_SEG_RE = re.compile(
-    r"^\s*((?:<span\b[^>]*>\s*[•◦▪■▸‣◆◇○●□]\s*</span>|[•◦▪■▸‣◆◇○●□]))(?:[\s\u00a0\u2002\u2003]+)(.+)$",
+    r"^\s*(?P<marker>(?:<span\b[^>]*>\s*[•◦▪■▸‣◆◇○●□]\s*</span>|[•◦▪■▸‣◆◇○●□]))(?:[\s\u00a0\u2002\u2003]+)(?P<body>.+)$",
+    re.DOTALL | re.IGNORECASE,
+)
+_HANGING_NUMBERED_SEG_RE = re.compile(
+    r"^\s*(?P<marker>(?:<(?P<tag>b|span)\b[^>]*>\s*(?:<span\b[^>]*>\s*)?(?:\d{1,2}[.)]|(?-i:[a-z])\)|\(\d{1,2}\)|\((?-i:[a-z])\))\s*(?:</span>\s*)?</(?P=tag)>|(?:\d{1,2}[.)]|(?-i:[a-z])\)|\(\d{1,2}\)|\((?-i:[a-z])\))))(?:[\s\u00a0\u2002\u2003]+)(?P<body>.+)$",
     re.DOTALL | re.IGNORECASE,
 )
 
@@ -51,11 +55,17 @@ def _is_whole_wrapped_tag(text: str, tag: str) -> bool:
     return depth == 0
 
 
-def _format_hanging_bullet_html(base_html: str, hang_pt: float) -> Optional[str]:
+def _format_hanging_bullet_html(
+    base_html: str,
+    hang_pt: float,
+    *,
+    allow_numbered: bool = False,
+) -> Optional[str]:
     """
-    Converte `<p>• texto...</p>` em tabela HTML `vp-list` sem bordas para renderizar
-    recuo deslocado verdadeiro (`hanging indent`) no PyMuPDF mantendo o glifo na coluna
-    esquerda e todas as linhas do texto alinhadas na coluna direita.
+    Converte `<p>• texto...</p>` (ou listas numeradas/alfabéticas com `hanging_indent`
+    medido) em tabela HTML `vp-list` sem bordas para renderizar recuo deslocado verdadeiro
+    (`hanging indent`) no PyMuPDF mantendo o marcador na coluna esquerda e todas as linhas
+    do texto alinhadas na coluna direita.
     """
     inner = (base_html or "").strip()
     if inner.startswith("<p>") and inner.endswith("</p>"):
@@ -78,15 +88,24 @@ def _format_hanging_bullet_html(base_html: str, hang_pt: float) -> Optional[str]
     segments = re.split(r"<br\s*/?>", inner, flags=re.IGNORECASE)
     if not segments:
         return None
-    first_m = _HANGING_BULLET_SEG_RE.match(segments[0])
+
+    def _match_seg(seg_txt: str) -> Optional[re.Match]:
+        m_b = _HANGING_BULLET_SEG_RE.match(seg_txt)
+        if m_b is not None:
+            return m_b
+        if allow_numbered:
+            return _HANGING_NUMBERED_SEG_RE.match(seg_txt)
+        return None
+
+    first_m = _match_seg(segments[0])
     if not first_m:
         return None
 
-    rows: List[Tuple[str, str]] = [(first_m.group(1), first_m.group(2))]
+    rows: List[Tuple[str, str]] = [(first_m.group("marker"), first_m.group("body"))]
     for seg in segments[1:]:
-        m_sub = _HANGING_BULLET_SEG_RE.match(seg)
+        m_sub = _match_seg(seg)
         if m_sub:
-            rows.append((m_sub.group(1), m_sub.group(2)))
+            rows.append((m_sub.group("marker"), m_sub.group("body")))
         else:
             prev_bul, prev_body = rows[-1]
             rows[-1] = (prev_bul, f"{prev_body}<br/>{seg}")
@@ -405,6 +424,7 @@ def typeset_block_on_page(
     raw_html_content = html_content
     is_hanging_bullet = False
     base_hang_pt = float(block.get("hanging_indent") or 0.0)
+    allow_numbered_hang = (base_hang_pt >= 6.0 and fsize <= 12.5)
     if (
         block.get("type", "PROSE") in ("PROSE", "LIST_ITEM")
         and not block.get("toc_entry")
@@ -412,7 +432,11 @@ def typeset_block_on_page(
         and align in ("left", "justify")
     ):
         eff_base_hang = base_hang_pt if base_hang_pt >= 6.0 else round(max(10.0, min(18.0, fsize * 1.35)), 2)
-        table_html = _format_hanging_bullet_html(raw_html_content, eff_base_hang)
+        table_html = _format_hanging_bullet_html(
+            raw_html_content,
+            eff_base_hang,
+            allow_numbered=allow_numbered_hang,
+        )
         if table_html is not None:
             is_hanging_bullet = True
             base_hang_pt = eff_base_hang
@@ -432,7 +456,11 @@ def typeset_block_on_page(
             return (cur_html, 0.0, base_scale)
         cur_s = base_scale
         for _ in range(2):
-            comp_html = _format_hanging_bullet_html(raw_html_content, base_hang_pt / cur_s)
+            comp_html = _format_hanging_bullet_html(
+                raw_html_content,
+                base_hang_pt / cur_s,
+                allow_numbered=allow_numbered_hang,
+            )
             if not comp_html:
                 break
             c_spare, c_scale = measure_htmlbox_fit(

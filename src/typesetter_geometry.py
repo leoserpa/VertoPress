@@ -17,6 +17,7 @@ NON_WHITELIST_TAG_RE = re.compile(
     r"<(?!/?(?:b|i|u|s|del|br|sup|sub|c|m|code|span|p)\b)([^>]+)>"
 )
 _TOC_LEADER_DOTS_RE = re.compile(r"^(.*?\S)(\s*(?:\.\s*){4,})(\s*(?:\d{1,4}|[ivxlcdmIVXLCDM]{1,6})\s*)$")
+_NUMBERED_LIST_LEAD_RE = re.compile(r"^(?:\d{1,2}[.)]|[a-z]\)|\(\d{1,2}\)|\([a-z]\))\s+\S")
 
 
 def rebalance_toc_leader_dots(
@@ -640,7 +641,13 @@ def compute_smart_target_rect(
                     break
 
     _plain_lead = re.sub(r"<[^>]+>", "", str(block.get("translated_text") or block.get("source_text") or "")).lstrip()
-    _starts_with_bullet = _plain_lead.startswith(("•", "◦", "▪", "■", "▸", "‣", "◆", "◇", "○", "●", "□")) and not block.get("toc_entry")
+    _starts_with_bullet = (
+        not block.get("toc_entry")
+        and (
+            _plain_lead.startswith(("•", "◦", "▪", "■", "▸", "‣", "◆", "◇", "○", "●", "□"))
+            or (font_size <= 12.5 and bool(_NUMBERED_LIST_LEAD_RE.match(_plain_lead)))
+        )
+    )
 
     # Corrige automaticamente parágrafos largos de corpo (width > 280pt, font_size <= 11.5pt) que tenham sido
     # classificados anteriormente como 'center' devido ao recuo de 1ª linha em parágrafo de fim de página

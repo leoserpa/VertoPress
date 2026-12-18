@@ -27,6 +27,8 @@ _MID_BLOCK_SPAN_BULLET_RE = re.compile(
 )
 _BULLET_LEAD_CHARS = ("•", "◦", "▪", "■", "▸", "‣", "◆", "◇", "○", "●", "□")
 _SINGLE_BULLET_GLYPHS = {"•", "◦", "▪", "■", "▸", "‣", "◆", "◇", "○", "●", "□", "¡", "\uf0a1", "\uf0b7"}
+_NUMBERED_LIST_MARKER_RE = re.compile(r"^(?:\d{1,2}[.)]|[a-z]\)|\(\d{1,2}\)|\([a-z]\))$")
+_NUMBERED_LIST_LEAD_RE = re.compile(r"^(?:\d{1,2}[.)]|[a-z]\)|\(\d{1,2}\)|\([a-z]\))\s+\S")
 
 
 def _strip_tags(text: str) -> str:
@@ -298,10 +300,14 @@ def diagnose_and_heal_project_layout(
                 orig_lines = int(b.get("orig_line_count", 1))
                 fsize = float(b.get("font_size", 10.0))
 
+                _plain_trn_lead = _strip_tags(trn).lstrip()
                 _is_bullet_item = (
                     pno not in toc_pages
                     and not b.get("toc_entry")
-                    and _strip_tags(trn).lstrip().startswith(_BULLET_LEAD_CHARS)
+                    and (
+                        _plain_trn_lead.startswith(_BULLET_LEAD_CHARS)
+                        or (fsize <= 12.5 and bool(_NUMBERED_LIST_LEAD_RE.match(_plain_trn_lead)))
+                    )
                 )
 
                 # 1. Parágrafos de corpo ou itens ancorados à esquerda classificados como 'center'
@@ -388,8 +394,13 @@ def diagnose_and_heal_project_layout(
                             top_row = sorted([sp for sp in sp_list if abs(sp[1] - min_y0) <= y_tol], key=lambda sp: sp[0])
                             rest_rows = [sp for sp in sp_list if abs(sp[1] - min_y0) > y_tol]
 
+                    _top_tok = top_row[0][2] if top_row else ""
+                    _top_is_sym = _top_tok in _SINGLE_BULLET_GLYPHS
+                    _top_is_num = (not _top_is_sym) and fsize <= 12.5 and bool(_NUMBERED_LIST_MARKER_RE.match(_top_tok))
+                    _top_is_list_marker = _top_is_sym or _top_is_num
+
                     # Caso especial legado: bloco em que bullet (x0 ~ 87pt) e parágrafo flush-left (x0 ~ 72pt) foram fundidos
-                    if top_row and top_row[0][2] in _SINGLE_BULLET_GLYPHS and 6.0 <= (top_row[0][0] - x0) <= 32.0:
+                    if top_row and _top_is_list_marker and 6.0 <= (top_row[0][0] - x0) <= 32.0:
                         target_merged_indent = round(top_row[0][0] - x0, 2)
                         if not b.get("merged_bullet_prose") or abs(cur_indent - target_merged_indent) > 0.3 or want_left:
                             bullet_alignment_fixes.append({
@@ -412,13 +423,15 @@ def diagnose_and_heal_project_layout(
                     else:
                         want_reset_indent = cur_indent > 0.5 and not b.get("merged_bullet_prose")
                         measured_hang: Optional[float] = None
-                        if top_row and abs(top_row[0][0] - x0) <= 4.5 and top_row[0][2] in _SINGLE_BULLET_GLYPHS:
+                        if top_row and abs(top_row[0][0] - x0) <= 4.5 and _top_is_list_marker:
                             cand_h = (
                                 (top_row[1][0] - x0)
                                 if len(top_row) >= 2
                                 else (min(sp[0] for sp in rest_rows) - x0 if rest_rows else 0.0)
                             )
-                            if 6.0 <= cand_h <= 32.0:
+                            min_h = 8.0 if _top_is_num else 6.0
+                            max_h = 36.0 if _top_is_num else 32.0
+                            if min_h <= cand_h <= max_h:
                                 measured_hang = round(cand_h, 2)
                         if want_left or want_reset_indent or measured_hang is not None:
                             bullet_alignment_fixes.append({

@@ -87,6 +87,11 @@ from .vector_math_detector import (
     detect_vector_outlined_equations_on_page,
 )
 
+_LIST_BULLET_GLYPHS = {"•", "◦", "▪", "■", "▸", "‣", "◆", "◇", "○", "●", "□", "¡", "\uf0a1", "\uf0b7"}
+_LIST_SYM_LEAD_RE = re.compile(r"^\s*[•◦▪■▸‣◆◇○●□¡\uf0a1\uf0b7]\s+\S")
+_LIST_NUM_MARKER_RE = re.compile(r"^(?:\d{1,2}[.)]|[a-z]\)|\(\d{1,2}\)|\([a-z]\))$")
+_LIST_NUM_LEAD_RE = re.compile(r"^\s*(?:\d{1,2}[.)]|[a-z]\)|\(\d{1,2}\)|\([a-z]\))\s+\S")
+
 
 def _extract_math_block_prose_labels(
     group: List[Dict[str, Any]],
@@ -2103,29 +2108,39 @@ def _extract_single_page_blocks(
 
         hanging_indent = 0.0
         if b_type in ("PROSE", "LIST_ITEM") and not is_toc_entry_block:
-            _bullet_glyphs = {"•", "◦", "▪", "■", "▸", "‣", "◆", "◇", "○", "●", "□", "¡", "\uf0a1", "\uf0b7"}
             non_ws_g0 = sorted(
                 [sp for sp in group[0].get("spans", []) if (sp.get("text") or "").strip()],
                 key=lambda sp: float(sp["bbox"][0]),
             )
-            if non_ws_g0 and non_ws_g0[0]["text"].strip() in _bullet_glyphs:
+            g0_tok = non_ws_g0[0]["text"].strip() if non_ws_g0 else ""
+            is_sym_tok = g0_tok in _LIST_BULLET_GLYPHS
+            is_num_tok = (not is_sym_tok) and float(dom_line["size"]) <= 12.5 and bool(_LIST_NUM_MARKER_RE.match(g0_tok))
+            if non_ws_g0 and (is_sym_tok or is_num_tok):
                 if len(non_ws_g0) >= 2:
                     cand_h = float(non_ws_g0[1]["bbox"][0]) - float(render_x0)
                 elif len(group) >= 2:
                     cand_h = float(group[1]["bbox"][0]) - float(render_x0)
                 else:
                     cand_h = 0.0
-                if 6.0 <= cand_h <= 32.0:
+                min_h = 8.0 if is_num_tok else 6.0
+                max_h = 36.0 if is_num_tok else 32.0
+                if min_h <= cand_h <= max_h:
                     hanging_indent = round(cand_h, 2)
                     first_indent = 0.0
-            elif (
-                len(group) >= 2
-                and re.match(r"^\s*[•◦▪■▸‣◆◇○●□¡\uf0a1\uf0b7]\s+\S", plain_source)
-            ):
-                cand_h = float(group[1]["bbox"][0]) - float(render_x0)
-                if 6.0 <= cand_h <= 32.0:
-                    hanging_indent = round(cand_h, 2)
-                    first_indent = 0.0
+            elif len(group) >= 2:
+                is_sym_lead = bool(_LIST_SYM_LEAD_RE.match(plain_source))
+                is_num_lead = (
+                    (not is_sym_lead)
+                    and float(dom_line["size"]) <= 12.5
+                    and bool(_LIST_NUM_LEAD_RE.match(plain_source))
+                )
+                if is_sym_lead or is_num_lead:
+                    cand_h = float(group[1]["bbox"][0]) - float(render_x0)
+                    min_h = 8.0 if is_num_lead else 6.0
+                    max_h = 36.0 if is_num_lead else 32.0
+                    if min_h <= cand_h <= max_h:
+                        hanging_indent = round(cand_h, 2)
+                        first_indent = 0.0
 
         blk_entry: Dict[str, Any] = {
             "id": f"p{page_num:03d}_b{seq:03d}",

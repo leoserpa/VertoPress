@@ -221,6 +221,7 @@ def certify_project(
         "lost_math_symbols_sample",
         "math_zone_pixel_damages_sample",
         "emptied_colored_boxes_sample",
+        "horizontal_alignment_drifts_sample",
     ):
         for item in cqa.get(key, []) or []:
             if isinstance(item, dict) and item.get("page"):
@@ -312,6 +313,7 @@ def certify_project(
                 "vector_text_overlaps_count": cqa.get("vector_text_overlaps_count", 0),
                 "stroke_crossings_count": cqa.get("stroke_crossings_count", 0),
                 "margin_overflows_count": cqa.get("margin_overflows_count", 0),
+                "horizontal_alignment_drifts_count": cqa.get("horizontal_alignment_drifts_count", 0),
                 "broken_running_headers_count": cqa.get("broken_running_headers_count", 0),
                 "untranslated_headings_count": cqa.get("untranslated_headings_count", 0),
                 "lost_math_symbols_count": cqa.get("lost_math_symbols_count", 0),
