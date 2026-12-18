@@ -28,6 +28,81 @@ from .typesetter_special import (
 )
 
 
+_HANGING_BULLET_SEG_RE = re.compile(
+    r"^\s*((?:<span\b[^>]*>\s*[•◦▪■▸‣◆◇○●□]\s*</span>|[•◦▪■▸‣◆◇○●□]))(?:[\s\u00a0\u2002\u2003]+)(.+)$",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def _is_whole_wrapped_tag(text: str, tag: str) -> bool:
+    """Retorna True somente se `<tag>...</tag>` envolve todo o conteúdo sem fechar antes do final."""
+    open_tok = f"<{tag}>"
+    close_tok = f"</{tag}>"
+    if not (text.startswith(open_tok) and text.endswith(close_tok)):
+        return False
+    depth = 0
+    for m in re.finditer(rf"</?{tag}>", text, flags=re.IGNORECASE):
+        if m.group(0).startswith("</"):
+            depth -= 1
+            if depth == 0 and m.end() < len(text):
+                return False
+        else:
+            depth += 1
+    return depth == 0
+
+
+def _format_hanging_bullet_html(base_html: str, hang_pt: float) -> Optional[str]:
+    """
+    Converte `<p>• texto...</p>` em tabela HTML `vp-list` sem bordas para renderizar
+    recuo deslocado verdadeiro (`hanging indent`) no PyMuPDF mantendo o glifo na coluna
+    esquerda e todas as linhas do texto alinhadas na coluna direita.
+    """
+    inner = (base_html or "").strip()
+    if inner.startswith("<p>") and inner.endswith("</p>"):
+        inner = inner[3:-4].strip()
+    else:
+        return None
+
+    wrap_tags: List[str] = []
+    for _ in range(2):
+        unwrapped = False
+        for tag in ("b", "i"):
+            if _is_whole_wrapped_tag(inner, tag):
+                inner = inner[len(tag) + 2:-(len(tag) + 3)].strip()
+                wrap_tags.append(tag)
+                unwrapped = True
+                break
+        if not unwrapped:
+            break
+
+    segments = re.split(r"<br\s*/?>", inner, flags=re.IGNORECASE)
+    if not segments:
+        return None
+    first_m = _HANGING_BULLET_SEG_RE.match(segments[0])
+    if not first_m:
+        return None
+
+    rows: List[Tuple[str, str]] = [(first_m.group(1), first_m.group(2))]
+    for seg in segments[1:]:
+        m_sub = _HANGING_BULLET_SEG_RE.match(seg)
+        if m_sub:
+            rows.append((m_sub.group(1), m_sub.group(2)))
+        else:
+            prev_bul, prev_body = rows[-1]
+            rows[-1] = (prev_bul, f"{prev_body}<br/>{seg}")
+
+    col_w = max(6.0, float(hang_pt))
+    html_rows: List[str] = []
+    for bul, body in rows:
+        for tag in reversed(wrap_tags):
+            bul = f"<{tag}>{bul}</{tag}>"
+            body = f"<{tag}>{body}</{tag}>"
+        html_rows.append(
+            f'<tr><td class="vp-bul" style="width:{col_w:.2f}pt">{bul}</td><td class="vp-bbody">{body}</td></tr>'
+        )
+    return f'<table class="vp-list">{"".join(html_rows)}</table>'
+
+
 def measure_htmlbox_fit(
     rect: pymupdf.Rect,
     text: str,
@@ -59,9 +134,9 @@ def measure_htmlbox_fit(
     if scale < scale_low:
         raise AssertionError(f"{scale_low=} {scale=}")
     filled = pymupdf.Rect(fit.filled)
-    # Guarda contra bug do MuPDF Story.fit_scale onde big_enough=True mas filled.y1 excede fit.rect.y1
-    # (o que trunca silenciosamente a última linha dentro do clip do retângulo no insert_htmlbox!)
-    if filled.y1 > fit.rect.y1 + 0.5:
+    # Guarda contra bug do MuPDF Story.fit_scale onde big_enough=True mas filled excede fit.rect
+    # (o que trunca silenciosamente a última linha ou estoura tokens inquebráveis na borda direita!)
+    if filled.y1 > fit.rect.y1 + 0.5 or filled.x1 > fit.rect.x1 + 0.5:
         return (-1.0, scale)
     spare_height = max((fit.rect.y1 - filled.y1) * scale, 0.0)
     return (spare_height, scale)
@@ -327,6 +402,55 @@ def typeset_block_on_page(
     if orig_lcnt in (2, 3) and lh > 1.16 and target_rect.height < (fsize * lh * orig_lcnt + 2.0):
         lh = 1.15
 
+    raw_html_content = html_content
+    is_hanging_bullet = False
+    base_hang_pt = float(block.get("hanging_indent") or 0.0)
+    if (
+        block.get("type", "PROSE") in ("PROSE", "LIST_ITEM")
+        and not block.get("toc_entry")
+        and not block.get("merged_bullet_prose")
+        and align in ("left", "justify")
+    ):
+        eff_base_hang = base_hang_pt if base_hang_pt >= 6.0 else round(max(10.0, min(18.0, fsize * 1.35)), 2)
+        table_html = _format_hanging_bullet_html(raw_html_content, eff_base_hang)
+        if table_html is not None:
+            is_hanging_bullet = True
+            base_hang_pt = eff_base_hang
+            indent = 0.0
+            html_content = table_html
+
+    def _compensate_hanging_html(
+        rect_use: pymupdf.Rect,
+        css_use: str,
+        scale_low_use: float,
+        base_scale: float,
+        margin_px: int = 1,
+    ) -> Tuple[str, float, float]:
+        """Compensa a redução proporcional (`fit_scale`) para preservar a largura física de `hanging_indent`."""
+        cur_html = html_content
+        if not is_hanging_bullet or base_scale >= 0.99 or base_scale < 0.40:
+            return (cur_html, 0.0, base_scale)
+        cur_s = base_scale
+        for _ in range(2):
+            comp_html = _format_hanging_bullet_html(raw_html_content, base_hang_pt / cur_s)
+            if not comp_html:
+                break
+            c_spare, c_scale = measure_htmlbox_fit(
+                rect_use,
+                comp_html,
+                css=css_use,
+                archive=archive,
+                scale_low=scale_low_use,
+                body_margin_px=margin_px,
+            )
+            if c_spare < 0:
+                break
+            cur_html = comp_html
+            if abs(c_scale - cur_s) < 0.015:
+                return (cur_html, c_spare, c_scale)
+            cur_s = max(0.40, c_scale)
+        return (cur_html, 0.0, cur_s)
+
     def _safe_place(
         rect_use: pymupdf.Rect,
         css_use: str,
@@ -342,11 +466,18 @@ def typeset_block_on_page(
         )
         if m_spare < 0:
             return (m_spare, m_scale)
+        place_html = html_content
+        if is_hanging_bullet and 0.40 <= m_scale < 0.99:
+            place_html, c_spare, c_scale = _compensate_hanging_html(
+                rect_use, css_use, scale_low_use, m_scale, margin_px=1
+            )
+            if c_spare >= 0:
+                m_scale = c_scale
         if measure_only:
             return (m_spare, m_scale)
         return page.insert_htmlbox(
             rect_use,
-            html_content,
+            place_html,
             css=css_use,
             archive=archive,
             scale_low=scale_low_use,
@@ -438,13 +569,18 @@ def typeset_block_on_page(
                 use_margin_px = 0
         if spare_f < 0:
             return _fallback_zero_drop_direct_text(
-                page, block, html_content, target_rect, cat, fsize, color, measure_only
+                page, block, raw_html_content, target_rect, cat, fsize, color, measure_only
             )
         if not measure_only:
             place_css = "body {margin:0px !important;}" + css_fit if use_margin_px == 0 else css_fit
+            place_html_3 = html_content
+            if is_hanging_bullet and 0.40 <= scale_f < 0.99:
+                place_html_3, _, _ = _compensate_hanging_html(
+                    target_rect, css_fit, 0.0, scale_f, margin_px=use_margin_px
+                )
             page.insert_htmlbox(
                 target_rect,
-                html_content,
+                place_html_3,
                 css=place_css,
                 archive=archive,
                 scale_low=0.0,
@@ -502,13 +638,18 @@ def typeset_block_on_page(
             use_margin_px_m = 0
     if spare_m < 0:
         return _fallback_zero_drop_direct_text(
-            page, block, html_content, target_rect, cat, fsize, color, measure_only
+            page, block, raw_html_content, target_rect, cat, fsize, color, measure_only
         )
     if not measure_only:
         place_css_m = "body {margin:0px !important;}" + css_fit_m if use_margin_px_m == 0 else css_fit_m
+        place_html_m = html_content
+        if is_hanging_bullet and 0.40 <= scale_m < 0.99:
+            place_html_m, _, _ = _compensate_hanging_html(
+                target_rect, css_fit_m, 0.0, scale_m, margin_px=use_margin_px_m
+            )
         page.insert_htmlbox(
             target_rect,
-            html_content,
+            place_html_m,
             css=place_css_m,
             archive=archive,
             scale_low=0.0,

@@ -540,6 +540,15 @@ def compute_smart_target_rect(
                         right_limit = min(right_limit, max(x1, obs.x0 - 2.5))
 
     rule_align_right_bounds: Optional[Tuple[float, float]] = None
+    body_right_x1s = sorted(
+        o[2] for o in all_page_bboxes
+        if (o[2] - o[0]) >= 200.0 and o[2] <= page_rect.x1 - 24.0
+    )
+    body_right_margin = (
+        body_right_x1s[int(len(body_right_x1s) * 0.75)]
+        if body_right_x1s
+        else (page_rect.x1 - 54.0)
+    )
     # Rodapés/cabeçalhos correntes à direita antes de separador '| <num_página>' (padrão O'Reilly: 'Preface | xv', 'The ANN Problem | 71'):
     # Mantém a extremidade direita ancorada em x1+1pt (sem invadir a barra '|') e expande livremente para a esquerda!
     is_right_running_bar = (
@@ -555,15 +564,6 @@ def compute_smart_target_rect(
         block["align"] = "right"
         rule_align_right_bounds = (max(page_rect.x0 + 36.0, x0 - min(free_left_vec, 200.0)), x1 + 1.0)
     else:
-        body_right_x1s = sorted(
-            o[2] for o in all_page_bboxes
-            if (o[2] - o[0]) >= 200.0 and o[2] <= page_rect.x1 - 24.0
-        )
-        body_right_margin = (
-            body_right_x1s[int(len(body_right_x1s) * 0.75)]
-            if body_right_x1s
-            else (page_rect.x1 - 54.0)
-        )
         is_flush_right_running_header = (
             is_single_line_orig
             and font_size <= 11.0
@@ -639,13 +639,21 @@ def compute_smart_target_rect(
                         rule_align_right_bounds = (obs.x0, obs.x1)
                     break
 
+    _plain_lead = re.sub(r"<[^>]+>", "", str(block.get("translated_text") or block.get("source_text") or "")).lstrip()
+    _starts_with_bullet = _plain_lead.startswith(("•", "◦", "▪", "■", "▸", "‣", "◆", "◇", "○", "●", "□")) and not block.get("toc_entry")
+
     # Corrige automaticamente parágrafos largos de corpo (width > 280pt, font_size <= 11.5pt) que tenham sido
     # classificados anteriormente como 'center' devido ao recuo de 1ª linha em parágrafo de fim de página
     if b_type == "PROSE" and align == "center" and (x1 - x0) > 280.0 and orig_lines >= 2 and font_size <= 11.5:
-        align = "justify"
-        block["align"] = "justify"
-        if float(block.get("first_line_indent", 0.0)) < 4.0:
-            block["first_line_indent"] = 12.0
+        if _starts_with_bullet:
+            align = "left"
+            block["align"] = "left"
+            block["first_line_indent"] = 0.0
+        else:
+            align = "justify"
+            block["align"] = "justify"
+            if float(block.get("first_line_indent", 0.0)) < 4.0:
+                block["first_line_indent"] = 12.0
 
     # Se o bloco está sobreposto a uma captura de tela / imagem raster parcial (ex: caixas brancas de chamada na Fig. A.5 Pág. 279),
     # jamais expande horizontalmente além da caixa original (+1.5pt) para não estourar para fora da caixa branca na imagem!
@@ -715,6 +723,8 @@ def compute_smart_target_rect(
         elif has_right_peer:
             # Em célula de tabela com outra coluna à direita, usa até o corredor seguro (ox0 - 18pt)
             target_x1 = max(x1 + 2.0, right_limit)
+        elif _starts_with_bullet and not has_right_peer and not has_vec_right_wall and (x1 - x0) >= 200.0:
+            target_x1 = max(x1 + 2.0, min(right_limit, max(x1 + 14.0, body_right_margin)))
         else:
             target_x1 = max(x1 + 2.0, min(right_limit, x1 + 14.0))
     elif align == "right":

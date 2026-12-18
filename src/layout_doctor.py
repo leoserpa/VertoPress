@@ -25,6 +25,8 @@ _MID_BLOCK_SPAN_BULLET_RE = re.compile(
     r'(?<!^)(?<!<br>)\s+(<span\s+style="color:#[0-9a-fA-F]+">\s*[■\uf0a1\uf0b7•]\s*</span>)',
     re.IGNORECASE,
 )
+_BULLET_LEAD_CHARS = ("•", "◦", "▪", "■", "▸", "‣", "◆", "◇", "○", "●", "□")
+_SINGLE_BULLET_GLYPHS = {"•", "◦", "▪", "■", "▸", "‣", "◆", "◇", "○", "●", "□", "¡", "\uf0a1", "\uf0b7"}
 
 
 def _strip_tags(text: str) -> str:
@@ -101,6 +103,7 @@ def diagnose_and_heal_project_layout(
                 src_doc = None
 
     centered_prose_fixes: List[Dict[str, Any]] = []
+    bullet_alignment_fixes: List[Dict[str, Any]] = []
     mid_block_bullet_fixes: List[Dict[str, Any]] = []
     toc_page_number_fixes: List[Dict[str, Any]] = []
     duplicate_split_tail_fixes: List[Dict[str, Any]] = []
@@ -295,6 +298,12 @@ def diagnose_and_heal_project_layout(
                 orig_lines = int(b.get("orig_line_count", 1))
                 fsize = float(b.get("font_size", 10.0))
 
+                _is_bullet_item = (
+                    pno not in toc_pages
+                    and not b.get("toc_entry")
+                    and _strip_tags(trn).lstrip().startswith(_BULLET_LEAD_CHARS)
+                )
+
                 # 1. Parágrafos de corpo ou itens ancorados à esquerda classificados como 'center'
                 if btype in ("PROSE", "LIST_ITEM") and b.get("align") == "center":
                     page_center = 261.0
@@ -303,53 +312,134 @@ def diagnose_and_heal_project_layout(
                     block_center = (x0 + x1) / 2.0
                     is_wide_body = bw > 250.0 and orig_lines >= 2 and fsize <= 11.5
                     is_left_anchored = x0 < 140.0 and abs(block_center - page_center) > 25.0
-                    if is_wide_body or is_left_anchored:
-                        new_align = "justify" if is_wide_body else "left"
-                        measured_indent = float(b.get("first_line_indent", 0.0))
-                        if is_wide_body and measured_indent < 4.0 and src_doc is not None and 1 <= pno <= len(src_doc):
-                            spage = src_doc[pno - 1]
-                            td = spage.get_text("dict", clip=pymupdf.Rect(x0 - 2, y0 - 2, x1 + 2, y1 + 2), flags=PDF_DICT_TEXT_FLAGS)
-                            line_x0s = [
-                                float(ln["bbox"][0])
-                                for blk in td.get("blocks", []) if blk.get("type") == 0
-                                for ln in blk.get("lines", []) if "".join(s.get("text", "") for s in ln.get("spans", [])).strip()
-                            ]
-                            if len(line_x0s) >= 2 and (line_x0s[0] - min(line_x0s[1:])) >= 6.0:
-                                measured_indent = round(line_x0s[0] - min(line_x0s[1:]), 1)
-                            else:
-                                measured_indent = 0.0
-                        centered_prose_fixes.append({
-                            "id": bid,
-                            "page": pno,
-                            "old_align": "center",
-                            "new_align": new_align,
-                            "first_line_indent": measured_indent,
-                        })
+                    if is_wide_body or is_left_anchored or _is_bullet_item:
+                        if _is_bullet_item:
+                            new_align = "left"
+                            measured_indent = 0.0
+                            bullet_alignment_fixes.append({
+                                "id": bid,
+                                "page": pno,
+                                "old_align": "center",
+                                "new_align": "left",
+                                "old_first_line_indent": float(b.get("first_line_indent") or 0.0),
+                                "new_first_line_indent": 0.0,
+                                "reason": "bullet_center_misclassification",
+                            })
+                        else:
+                            new_align = "justify" if is_wide_body else "left"
+                            measured_indent = float(b.get("first_line_indent", 0.0))
+                            if is_wide_body and measured_indent < 4.0 and src_doc is not None and 1 <= pno <= len(src_doc):
+                                spage = src_doc[pno - 1]
+                                td = spage.get_text("dict", clip=pymupdf.Rect(x0 - 2, y0 - 2, x1 + 2, y1 + 2), flags=PDF_DICT_TEXT_FLAGS)
+                                line_x0s = [
+                                    float(ln["bbox"][0])
+                                    for blk in td.get("blocks", []) if blk.get("type") == 0
+                                    for ln in blk.get("lines", []) if "".join(s.get("text", "") for s in ln.get("spans", [])).strip()
+                                ]
+                                if len(line_x0s) >= 2 and (line_x0s[0] - min(line_x0s[1:])) >= 6.0:
+                                    measured_indent = round(line_x0s[0] - min(line_x0s[1:]), 1)
+                                else:
+                                    measured_indent = 0.0
+                            centered_prose_fixes.append({
+                                "id": bid,
+                                "page": pno,
+                                "old_align": "center",
+                                "new_align": new_align,
+                                "first_line_indent": measured_indent,
+                            })
                         if auto_fix:
                             b["align"] = new_align
                             b["first_line_indent"] = measured_indent
                             modified = True
                             affected_pages.add(pno)
 
-                # 1b. Bullets justificados com múltiplos tokens `<c>` (nomes de pacotes) criam rios de espaço: usar alinhamento à esquerda
-                if (
-                    pno not in toc_pages
-                    and btype in ("PROSE", "LIST_ITEM")
-                    and b.get("align") == "justify"
-                    and _strip_tags(trn).lstrip().startswith(("•", "◦", "▪", "■"))
-                    and (trn.count("<c ") >= 2 or src.count("<c ") >= 2)
-                ):
-                    centered_prose_fixes.append({
-                        "id": bid,
-                        "page": pno,
-                        "old_align": "justify",
-                        "new_align": "left",
-                        "reason": "bullet_code_list_stretch",
-                    })
-                    if auto_fix:
-                        b["align"] = "left"
-                        modified = True
-                        affected_pages.add(pno)
+                # 1b. Autocura de alinhamento, first_line_indent e hanging_indent em itens com marcador (bullets)
+                if btype in ("PROSE", "LIST_ITEM") and _is_bullet_item:
+                    cur_align = b.get("align", "left")
+                    cur_indent = float(b.get("first_line_indent") or 0.0)
+                    cur_hang = float(b.get("hanging_indent") or 0.0)
+                    want_left = (
+                        cur_align == "justify"
+                        and (
+                            trn.count("<c ") >= 2
+                            or src.count("<c ") >= 2
+                            or (
+                                src_doc is not None
+                                and 1 <= pno <= len(src_doc)
+                                and (orig_lines <= 2 or x1 < float(src_doc[pno - 1].rect.width) - 86.0)
+                            )
+                        )
+                    )
+                    top_row = []
+                    rest_rows = []
+                    if cur_hang < 6.0 and not b.get("merged_bullet_prose") and src_doc is not None and 1 <= pno <= len(src_doc):
+                        spage = src_doc[pno - 1]
+                        td = spage.get_text("dict", clip=pymupdf.Rect(x0 - 2, y0 - 2, x1 + 2, y1 + 2), flags=PDF_DICT_TEXT_FLAGS)
+                        sp_list = [
+                            (float(sp["bbox"][0]), float(sp["bbox"][1]), (sp.get("text") or "").strip())
+                            for blk in td.get("blocks", []) if blk.get("type") == 0
+                            for ln in blk.get("lines", [])
+                            for sp in ln.get("spans", [])
+                            if (sp.get("text") or "").strip()
+                        ]
+                        if sp_list:
+                            min_y0 = min(sp[1] for sp in sp_list)
+                            y_tol = max(4.5, fsize * 0.45)
+                            top_row = sorted([sp for sp in sp_list if abs(sp[1] - min_y0) <= y_tol], key=lambda sp: sp[0])
+                            rest_rows = [sp for sp in sp_list if abs(sp[1] - min_y0) > y_tol]
+
+                    # Caso especial legado: bloco em que bullet (x0 ~ 87pt) e parágrafo flush-left (x0 ~ 72pt) foram fundidos
+                    if top_row and top_row[0][2] in _SINGLE_BULLET_GLYPHS and 6.0 <= (top_row[0][0] - x0) <= 32.0:
+                        target_merged_indent = round(top_row[0][0] - x0, 2)
+                        if not b.get("merged_bullet_prose") or abs(cur_indent - target_merged_indent) > 0.3 or want_left:
+                            bullet_alignment_fixes.append({
+                                "id": bid,
+                                "page": pno,
+                                "old_align": cur_align,
+                                "new_align": "left" if want_left else cur_align,
+                                "old_first_line_indent": cur_indent,
+                                "new_first_line_indent": target_merged_indent,
+                                "reason": "legacy_merged_bullet_prose",
+                            })
+                            if auto_fix:
+                                b["merged_bullet_prose"] = True
+                                b["first_line_indent"] = target_merged_indent
+                                b.pop("hanging_indent", None)
+                                if want_left:
+                                    b["align"] = "left"
+                                modified = True
+                                affected_pages.add(pno)
+                    else:
+                        want_reset_indent = cur_indent > 0.5 and not b.get("merged_bullet_prose")
+                        measured_hang: Optional[float] = None
+                        if top_row and abs(top_row[0][0] - x0) <= 4.5 and top_row[0][2] in _SINGLE_BULLET_GLYPHS:
+                            cand_h = (
+                                (top_row[1][0] - x0)
+                                if len(top_row) >= 2
+                                else (min(sp[0] for sp in rest_rows) - x0 if rest_rows else 0.0)
+                            )
+                            if 6.0 <= cand_h <= 32.0:
+                                measured_hang = round(cand_h, 2)
+                        if want_left or want_reset_indent or measured_hang is not None:
+                            bullet_alignment_fixes.append({
+                                "id": bid,
+                                "page": pno,
+                                "old_align": cur_align,
+                                "new_align": "left" if want_left else cur_align,
+                                "old_first_line_indent": cur_indent,
+                                "new_first_line_indent": 0.0 if want_reset_indent else cur_indent,
+                                "hanging_indent": measured_hang if measured_hang is not None else cur_hang,
+                                "reason": "bullet_hanging_indent_heal",
+                            })
+                            if auto_fix:
+                                if want_left:
+                                    b["align"] = "left"
+                                if want_reset_indent:
+                                    b["first_line_indent"] = 0.0
+                                if measured_hang is not None:
+                                    b["hanging_indent"] = measured_hang
+                                modified = True
+                                affected_pages.add(pno)
 
                 # 2. Marcadores de lista (<span style="color:...">■</span>, \n• ou • inline) fundidos no meio do bloco sem <br>
                 if pno not in toc_pages and btype in ("PROSE", "LIST_ITEM"):
@@ -676,6 +766,7 @@ def diagnose_and_heal_project_layout(
 
     total_issues = (
         len(centered_prose_fixes)
+        + len(bullet_alignment_fixes)
         + len(mid_block_bullet_fixes)
         + len(toc_page_number_fixes)
         + len(duplicate_split_tail_fixes)
@@ -705,6 +796,7 @@ def diagnose_and_heal_project_layout(
         "untranslated_image_regions_count": len(untranslated_img_regs),
         "untranslated_image_regions": untranslated_img_regs,
         "centered_prose_fixes": centered_prose_fixes,
+        "bullet_alignment_fixes": bullet_alignment_fixes,
         "mid_block_bullet_fixes": mid_block_bullet_fixes,
         "toc_page_number_fixes": toc_page_number_fixes,
         "duplicate_split_tail_fixes": duplicate_split_tail_fixes,

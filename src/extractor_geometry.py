@@ -272,6 +272,16 @@ def _segment_block_into_logical_paragraphs(
         elif BULLET_START_RE.match(curr["text"]) or _has_vector_bullet_to_left(curr_bbox, v_bullets):
             split = True
         elif (
+            groups
+            and groups[-1]
+            and (
+                BULLET_START_RE.match(groups[-1][0]["text"])
+                or _has_vector_bullet_to_left(groups[-1][0]["bbox"], v_bullets)
+            )
+            and curr_bbox[0] <= groups[-1][0]["bbox"][0] - 8.0
+        ):
+            split = True
+        elif (
             _NUMBERED_TOC_ROW_RE.match(curr["text"])
             and _NUMBERED_TOC_ROW_RE.match(prev_s)
             and not prev_s.endswith((".", ",", ";"))
@@ -436,6 +446,8 @@ def _detect_alignment(
     if dom_fsize >= 18.0 and x0 > (page_left_margin + 80.0) and x1 >= 440.0:
         return ("right", 0.0)
 
+    is_bullet_block = bool(lines and BULLET_START_RE.match((lines[0].get("text") or "").lstrip()))
+
     if len(lines) == 1:
         if in_diagram and width < 180 and vector_regions:
             enclosing = [
@@ -452,6 +464,7 @@ def _detect_alignment(
                     return ("center", 0.0)
         if (
             not in_diagram
+            and not is_bullet_block
             and page_width is not None
             and page_width >= 200.0
             and len(full_text) >= 4
@@ -470,9 +483,12 @@ def _detect_alignment(
                 return ("center", 0.0)
         return ("left", 0.0)
 
-    first_indent = max(0.0, lines[0]["bbox"][0] - min(ln["bbox"][0] for ln in lines[1:]))
-    if first_indent < 4.0:
+    if is_bullet_block:
         first_indent = 0.0
+    else:
+        first_indent = max(0.0, lines[0]["bbox"][0] - min(ln["bbox"][0] for ln in lines[1:]))
+        if first_indent < 4.0:
+            first_indent = 0.0
 
     right_gaps_all = [x1 - ln["bbox"][2] for ln in lines]
     left_gaps_all = [ln["bbox"][0] - x0 for ln in lines]
@@ -490,7 +506,8 @@ def _detect_alignment(
     line_sym_diffs = [abs((ln["bbox"][0] - x0) - (x1 - ln["bbox"][2])) for ln in lines]
     is_first_line_indented_prose = (first_indent >= 6.0 and max((ln["bbox"][0] - x0) for ln in lines[1:]) < 3.5)
     if (
-        not is_first_line_indented_prose
+        not is_bullet_block
+        and not is_first_line_indented_prose
         and max(centers_diff) < 6.0
         and max(left_gaps_all) > 8.0
         and max(line_sym_diffs) < 6.0
@@ -521,8 +538,16 @@ def _detect_alignment(
             or (not all_spans and all(bool(ln.get("bold")) for ln in lines))
         )
     )
+    can_justify_bullet = (
+        not is_bullet_block
+        or (
+            len(lines) >= 3
+            and (page_width is None or x1 >= page_width - max(page_left_margin, 50.0) - 12.0)
+        )
+    )
     if (
-        non_final
+        can_justify_bullet
+        and non_final
         and max_line_sz < 16.0
         and not all_bold_short_heading
         and sum(1 for g in right_gaps if g < 8.0) / len(non_final) >= 0.65

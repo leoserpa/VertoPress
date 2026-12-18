@@ -76,6 +76,8 @@ _FINGERPRINT_BLOCK_KEYS: Tuple[str, ...] = (
     "align",
     "line_height",
     "first_line_indent",
+    "hanging_indent",
+    "merged_bullet_prose",
     "dir",
     "origin",
     "skip_redact",

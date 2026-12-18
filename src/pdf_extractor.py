@@ -2101,6 +2101,32 @@ def _extract_single_page_blocks(
             and (has_toc_dots or has_wide_toc_gap)
         )
 
+        hanging_indent = 0.0
+        if b_type in ("PROSE", "LIST_ITEM") and not is_toc_entry_block:
+            _bullet_glyphs = {"•", "◦", "▪", "■", "▸", "‣", "◆", "◇", "○", "●", "□", "¡", "\uf0a1", "\uf0b7"}
+            non_ws_g0 = sorted(
+                [sp for sp in group[0].get("spans", []) if (sp.get("text") or "").strip()],
+                key=lambda sp: float(sp["bbox"][0]),
+            )
+            if non_ws_g0 and non_ws_g0[0]["text"].strip() in _bullet_glyphs:
+                if len(non_ws_g0) >= 2:
+                    cand_h = float(non_ws_g0[1]["bbox"][0]) - float(render_x0)
+                elif len(group) >= 2:
+                    cand_h = float(group[1]["bbox"][0]) - float(render_x0)
+                else:
+                    cand_h = 0.0
+                if 6.0 <= cand_h <= 32.0:
+                    hanging_indent = round(cand_h, 2)
+                    first_indent = 0.0
+            elif (
+                len(group) >= 2
+                and re.match(r"^\s*[•◦▪■▸‣◆◇○●□¡\uf0a1\uf0b7]\s+\S", plain_source)
+            ):
+                cand_h = float(group[1]["bbox"][0]) - float(render_x0)
+                if 6.0 <= cand_h <= 32.0:
+                    hanging_indent = round(cand_h, 2)
+                    first_indent = 0.0
+
         blk_entry: Dict[str, Any] = {
             "id": f"p{page_num:03d}_b{seq:03d}",
             "page": page_num,
@@ -2125,6 +2151,8 @@ def _extract_single_page_blocks(
             "origin": dom_line.get("origin", [round(x0, 2), round(y1, 2)]),
             "protected_tokens": protected,
         }
+        if hanging_indent > 0.0:
+            blk_entry["hanging_indent"] = hanging_indent
         if is_toc_entry_block:
             blk_entry["toc_entry"] = True
             blk_entry["toc_has_dots"] = has_toc_dots

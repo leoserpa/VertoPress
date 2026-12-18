@@ -191,6 +191,28 @@ code, .code-inline {{
 sub, sup, sub i, sup i, sub b, sup b {{
     font-size: {max(font_size * 0.72, 6.0):.2f}pt;
 }}
+table.vp-list {{
+    border-collapse: collapse;
+    border-spacing: 0;
+    margin: 0;
+    padding: 0;
+    width: 100%;
+}}
+td.vp-bul, td.vp-bbody {{
+    font-family: {primary_family}, LiberationSerif, DejaVuMath;
+    font-size: {font_size:.2f}pt;
+    color: {color_hex};
+    line-height: {line_height:.2f};
+    margin: 0;
+    padding: 0;
+    vertical-align: top;
+}}
+td.vp-bul {{
+    text-align: left;
+}}
+td.vp-bbody {{
+    text-align: {align};
+}}
 """
 
 
