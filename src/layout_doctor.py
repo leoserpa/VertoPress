@@ -331,6 +331,26 @@ def diagnose_and_heal_project_layout(
                             modified = True
                             affected_pages.add(pno)
 
+                # 1b. Bullets justificados com múltiplos tokens `<c>` (nomes de pacotes) criam rios de espaço: usar alinhamento à esquerda
+                if (
+                    pno not in toc_pages
+                    and btype in ("PROSE", "LIST_ITEM")
+                    and b.get("align") == "justify"
+                    and _strip_tags(trn).lstrip().startswith(("•", "◦", "▪", "■"))
+                    and (trn.count("<c ") >= 2 or src.count("<c ") >= 2)
+                ):
+                    centered_prose_fixes.append({
+                        "id": bid,
+                        "page": pno,
+                        "old_align": "justify",
+                        "new_align": "left",
+                        "reason": "bullet_code_list_stretch",
+                    })
+                    if auto_fix:
+                        b["align"] = "left"
+                        modified = True
+                        affected_pages.add(pno)
+
                 # 2. Marcadores de lista (<span style="color:...">■</span>, \n• ou • inline) fundidos no meio do bloco sem <br>
                 if pno not in toc_pages and btype in ("PROSE", "LIST_ITEM"):
                     _bul_parts = re.split(

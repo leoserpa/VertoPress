@@ -61,6 +61,8 @@ _JUDGE_LOAD_ATTEMPTED: bool = False
 def _clean_for_semantic(raw: str) -> str:
     txt = _PROTECTED_RE.sub(" ", raw or "")
     txt = _HTML_TAG_RE.sub(" ", txt)
+    txt = txt.replace("\u2013", "-").replace("\u2014", "-").replace("\u2212", "-")
+    txt = re.sub(r"(?<=\d),(?=\d)", ".", txt)
     return " ".join(txt.split()).strip()
 
 
@@ -335,8 +337,13 @@ def audit_batch_semantics(
         btype = str(b.get("type") or "").upper()
         if btype in _SKIP_BLOCK_TYPES:
             continue
+        if b.get("skip_redact"):
+            continue
+        raw_trn = str(b.get("translated_text") or "").strip()
+        if raw_trn in ("[REDACT_ONLY]", "[REMOVE_WATERMARK]"):
+            continue
         src = _clean_for_semantic(str(b.get("source_text") or ""))
-        dst = _clean_for_semantic(str(b.get("translated_text") or ""))
+        dst = _clean_for_semantic(raw_trn)
         if len(src) < 30 or len(dst) < 5:
             continue
         if src.lower() == dst.lower():

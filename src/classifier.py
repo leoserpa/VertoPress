@@ -36,7 +36,7 @@ _STRICT_MONO_CODE_SIGNAL_RE = re.compile(
     r"(?:[{}\[\];<>\\|`~]|->|=>|::|\(\)|\w\(|_[A-Za-z0-9]|[a-z][A-Z]|[A-Za-z_]\w*\.[A-Za-z_]|^\s*[\$>\#]|^\s*--[a-z])"
 )
 CLI_COMMAND_PREFIX_RE = re.compile(
-    r"^\s*(?:pip|pip3|uv|python|python3|git|npm|npx|yarn|pnpm|docker|kubectl|curl|wget|cd|ls|mkdir|rm|cp|mv|cat|grep|sed|awk|ssh|sudo|apt|brew|go|cargo|java|javac|node|bash|sh)\s+",
+    r"^\s*(?:[%!]\s*)?(?:pip|pip3|uv|conda|python|python3|git|npm|npx|yarn|pnpm|docker|kubectl|curl|wget|cd|ls|mkdir|rm|cp|mv|cat|grep|sed|awk|ssh|sudo|apt|brew|go|cargo|java|javac|node|bash|sh|matplotlib|load_ext|timeit)\s+",
     re.IGNORECASE,
 )
 
@@ -272,6 +272,15 @@ def classify_block(
     return "PROSE"
 
 
+C_PREPROCESSOR_DIRECTIVE_RE = re.compile(
+    r"^(?:include\s*[<\"']|define\s+[A-Za-z_]\w*(?:\s|$)|ifdef\b|ifndef\b|endif\b|elif\b|pragma\b|undef\b|error\s+[^a-z]|region\b|endregion\b)"
+)
+LINTER_PRAGMA_DIRECTIVE_RE = re.compile(
+    r"^(?:noqa\b|type:\s*ignore\b|pylint:|flake8:|pyright:|fmt:\s*(?:off|on)|@ts-ignore\b|eslint-disable\b)",
+    re.IGNORECASE,
+)
+
+
 def extract_code_comment(line_text: str) -> Optional[Tuple[str, str, str]]:
     """
     Analisa uma linha de bloco de código.
@@ -307,14 +316,19 @@ def extract_code_comment(line_text: str) -> Optional[Tuple[str, str, str]]:
             if ch == "#":
                 prefix = line_text[:i]
                 rest_hash = line_text[i + 1:]
-                if not rest_hash or not rest_hash[0].isspace():
+                if not rest_hash:
+                    continue
+                if not rest_hash[0].isspace():
+                    if (
+                        not prefix.strip()
+                        and not C_PREPROCESSOR_DIRECTIVE_RE.match(rest_hash.strip())
+                        and len(rest_hash.strip().split()) >= 4
+                        and re.match(r"^[A-Za-z_][A-Za-z0-9_]{2,}\s+[a-z]{2,}\b", rest_hash.strip())
+                    ):
+                        return (prefix, "#", rest_hash.strip())
                     continue
                 comment_body = rest_hash.strip()
-                if re.match(
-                    r"^(?:include|define|ifdef|ifndef|endif|elif|pragma|undef|error|region|endregion|noqa\b|type:\s*ignore\b|pylint:|flake8:|pyright:|fmt:\s*(?:off|on))\b",
-                    comment_body,
-                    re.IGNORECASE,
-                ):
+                if C_PREPROCESSOR_DIRECTIVE_RE.match(comment_body) or LINTER_PRAGMA_DIRECTIVE_RE.match(comment_body):
                     return None
                 if re.search(r"[A-Za-z]{3,}", comment_body):
                     return (prefix, "#", comment_body)

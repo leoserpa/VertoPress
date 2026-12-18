@@ -152,10 +152,19 @@ def scan_and_extract_residual_blocks(
                         o_area = max(1.0, orr.get_area())
                         cov_n = inter.get_area() / n_area
                         cov_o = inter.get_area() / o_area
+                        ob_alnum = _alnum_norm(ob.get("source_text", ""))
+                        if (
+                            _is_residual_candidate_block(ob)
+                            and ob_alnum
+                            and len(nb_alnum) >= len(ob_alnum) + 4
+                            and ob_alnum in nb_alnum
+                        ):
+                            local_rm.add(ob["id"])
+                            continue
                         if cov_n >= 0.58:
                             skip = True
                             break
-                        if (cov_n >= 0.25 or cov_o >= 0.25) and len(nb_alnum) >= 15 and nb_alnum in _alnum_norm(ob.get("source_text", "")):
+                        if (cov_n >= 0.25 or cov_o >= 0.25) and len(nb_alnum) >= 15 and nb_alnum in ob_alnum:
                             skip = True
                             break
                         if cov_o >= 0.35 or cov_n >= 0.35:

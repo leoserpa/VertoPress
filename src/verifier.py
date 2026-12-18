@@ -296,6 +296,7 @@ def verify_single_batch(
     - Com `strict=True` (padrão), reprova (`FAILED`) o lote diante de eco em inglês, inglês residual, títulos de
       passos em inglês, corrupção matemática ou negrito fantasma extenso.
     """
+    from .classifier import CLI_COMMAND_PREFIX_RE
     from .editorial_polisher import polish_editorial_pt_br
     from .lang_detector import (
         detect_mixed_language_prompt_or_box,
@@ -453,7 +454,13 @@ def verify_single_batch(
             b["translated_text"] = cur
             modified = True
 
-        if b.get("type") not in ("CODE_COMMENT", "CODE_BLOCK", "MATH_BLOCK", "SKIP"):
+        _plain_src_one_line = re.sub(r"<[^>]+>", "", src).strip()
+        _is_cli_magic_cmd = (
+            "\n" not in _plain_src_one_line
+            and bool(CLI_COMMAND_PREFIX_RE.match(_plain_src_one_line))
+        )
+
+        if b.get("type") not in ("CODE_COMMENT", "CODE_BLOCK", "MATH_BLOCK", "SKIP") and not _is_cli_magic_cmd:
             echo_w = check_untranslated_echo(src, cur)
             if echo_w:
                 untranslated_echo_warnings.append({"id": bid, "warning": echo_w})
@@ -510,7 +517,9 @@ def verify_single_batch(
 
         # Detector estatístico (lingua) de inglês residual no bloco inteiro, frase por frase e em prompts/caixas mistas
         b_type_cur = b.get("type") or "PROSE"
-        if b_type_cur in ("PROSE", "HEADING", "CAPTION", "DIAGRAM_LABEL"):
+        if _is_cli_magic_cmd:
+            pass
+        elif b_type_cur in ("PROSE", "HEADING", "CAPTION", "DIAGRAM_LABEL"):
             res_en = detect_residual_english_segments(cur, min_confidence=0.92, min_words=5)
             if res_en is None:
                 res_en = detect_mixed_language_prompt_or_box(cur, require_pt_context=True, min_words=5)

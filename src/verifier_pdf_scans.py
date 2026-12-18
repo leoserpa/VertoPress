@@ -1103,7 +1103,7 @@ _RESIDUAL_FSTRING_URL_RE = re.compile(
     r"\{(?![^{}\n]*['\"][A-Za-z0-9_\-]+['\"]\s*:)[^{}\n]{0,45}[A-Za-z_][A-Za-z0-9_]*[^{}\n]{0,55}\}|https?://[^\s\"'<>)\]]+"
 )
 _RESIDUAL_CODE_LINE_RE = re.compile(
-    r'^\s*(?:def|class|import|from\s+\S+\s+import|return|SELECT|INSERT|UPDATE)\b|[;]|\\"'
+    r'^\s*(?:def|class|import|from\s+\S+\s+import|if\s+.+:\s*$|elif\s+.+:\s*$|while\s+.+:\s*$|for\s+.+:\s*$|return|SELECT|INSERT|UPDATE)\b|[;]|\\"'
 )
 _RESIDUAL_PURE_TQ_DELIM_RE = re.compile(
     r'^\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*\s*=\s*(?:[A-Za-z_][A-Za-z0-9_.]*\s*\+\s*)?)|(?:\+\s*))?[frbuFRBU]{0,2}(?:"""|\'\'\')\s*,?\s*\)?\s*$'
@@ -1117,7 +1117,7 @@ _RESIDUAL_SHELL_CMD_RE = re.compile(
     re.IGNORECASE,
 )
 _RESIDUAL_CODE_LITERAL_RE = re.compile(
-    r"""Literal\[|['"]\s*,\s*['"]|"[A-Za-z0-9_ ]+"\s*:\s*(?:\d|true\b|false\b|null\b|[A-Za-z_][A-Za-z0-9_]*\[|"[A-Z0-9_]+(?:\s*\|\s*[A-Z0-9_]+)+"|\[(?:string|number|integer|boolean|object|float|int)(?:\s*,\s*(?:string|number|integer|boolean|object|float|int))*\])"""
+    r"""Literal\[|['"]\s*,\s*['"]|['"][A-Za-z0-9_\-]+['"]\s+if\s+.+\s+else\s+['"][A-Za-z0-9_\-]+['"]|"[A-Za-z0-9_ ]+"\s*:\s*(?:\d|true\b|false\b|null\b|[A-Za-z_][A-Za-z0-9_.]*\(|[A-Za-z_][A-Za-z0-9_]*\[|"[A-Z0-9_]+(?:\s*\|\s*[A-Z0-9_]+)+"|\[(?:string|number|integer|boolean|object|float|int)(?:\s*,\s*(?:string|number|integer|boolean|object|float|int))*\])"""
 )
 
 

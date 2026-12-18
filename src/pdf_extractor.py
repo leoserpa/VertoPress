@@ -287,26 +287,32 @@ _FSTRING_VAR_RE = re.compile(
     r"\{(?![^{}\n]*['\"][A-Za-z0-9_\-]+['\"]\s*:)[^{}\n]{0,45}[A-Za-z_][A-Za-z0-9_]*[^{}\n]{0,55}\}"
 )
 _PROMPT_INLINE_URL_RE = re.compile(r"https?://[^\s\"'<>)\]]*[^\s\"'<>)\].,;:!?]")
+_PROMPT_ESCAPE_SEQ_RE = re.compile(r'\\[ntr"\'\\]')
 _HARD_PROMPT_CODE_RE = re.compile(
-    r'"""|\'\'\'|[{};\\`~]|->|=>|::|==|!=|<=|>=|\+=|-=|"[A-Za-z0-9_\-]+"\s*:'
+    r'"""|\'\'\'|[{}]|\\(?![ntr"\'\\])|=>|::|==|!=|<=|>=|\+=|-=|"[A-Za-z0-9_\-]+"\s*:'
 )
 _PROMPT_PY_KEYWORD_LINE_RE = re.compile(
     r"(?m)^\s*(?:def|class|import|from\s+\S+\s+import|return|yield|raise|pass|break|continue|else\s*:|elif\s+|try\s*:|except\b|finally\s*:|with\s+.+\s+as\s+|async\s+def|await\s+\w+\(|SELECT\s+|INSERT\s+INTO|UPDATE\s+|DELETE\s+FROM|CREATE\s+TABLE)\b"
 )
 _PROMPT_ASSIGNMENT_LINE_RE = re.compile(r"(?m)^\s*[A-Za-z_][A-Za-z0-9_]*\s*=\s*")
+_PROMPT_ASSIGNMENT_SPACED_RE = re.compile(r"(?m)^\s*[A-Za-z_][A-Za-z0-9_]*\s+=\s+")
 _PROMPT_SHORT_HEADER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9\s\-&/]{0,42}:$")
 _PROMPT_FSTRING_FIELD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9\s'\-&/]{1,48}:\s*(?:FVAR\s*)+$")
 _PROMPT_LIST_START_RE = re.compile(r"^\s*(?:[-*•]\s+|\d+[.)]\s+|#{2,6}\s+)")
 _STRUCTURED_KV_ROW_RE = re.compile(r"^\s*[A-Z][A-Za-z0-9 '()/.\-&]{1,34}\s*:\s+\S")
 _DARK_KV_TABLE_ROW_RE = re.compile(
-    r"^\s*[A-Z][A-Za-z0-9 ()/.\-&]{1,26}\s+:\s+\S|^\s*[A-Z][A-Za-z]{1,16}(?:\s+[A-Za-z()/.\-]{2,16}){1,3}\s*:\s+\S"
+    r"^\s*[A-Z][A-Za-z0-9 ()/.\-&]{1,26}\s+:\s+\S|^\s*[A-Z][A-Za-z]{1,16}(?:\s+(?:&|[A-Za-z()/.\-&]{2,16})){1,3}\s*:\s+\S"
 )
 _PROMPT_INLINE_CALL_RE = re.compile(
     r"\{(?![^{}\n]*['\"][A-Za-z0-9_\-]+['\"]\s*:)[^{}\n]{0,45}[A-Za-z_][A-Za-z0-9_]*[^{}\n]{0,55}\}"
     r"|https?://(?:(?!&(?:quot|lt|gt|#x27);)[^\s\"'<>)\]])+"
+    r"|\\[ntr]"
+    r"|`[A-Za-z0-9_.\-/: ]{1,56}`"
     r"|\b[A-Z][A-Z0-9_]{2,24}=[A-Za-z0-9_.\-]+\b"
-    r"|\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\([^()\n]{0,100}\)"
-    r"|\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b"
+    r"|\b[a-z][a-z0-9_]{1,24}=\d+(?:\.\d+)?\b"
+    r"|\b[A-Za-z_][A-Za-z0-9_]*\[\]"
+    r"|\b[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+\([^()\n]{0,100}\)"
+    r"|\b[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+\b"
     r"|\b[A-Z][a-z]+(?:[A-Z][A-Za-z0-9]+)+\b"
 )
 _TRIPLE_QUOTE_OPEN_PROSE_RE = re.compile(
@@ -345,9 +351,10 @@ _DARK_JSON_KEY_LINE_RE = re.compile(r'^\s*"[^"\n]{1,60}"\s*:')
 
 
 def _strip_prompt_fstring_and_urls(txt: str) -> str:
-    """Remove placeholders `{expr}` de f-strings e URLs inline antes de validar sintaxe de código em prompts."""
+    """Remove placeholders `{expr}` de f-strings, URLs inline e escapes `\n`/`\t` antes de validar sintaxe de código em prompts."""
     out = _FSTRING_VAR_RE.sub("FVAR", txt)
     out = _PROMPT_INLINE_URL_RE.sub("FURL", out)
+    out = _PROMPT_ESCAPE_SEQ_RE.sub(" ", out)
     return out
 
 
@@ -378,6 +385,8 @@ def _has_uniform_chromatic_string_color(
             _FSTRING_VAR_RE.fullmatch(st)
             or any(fs <= ts and te <= fe for fs, fe in f_ranges)
         ):
+            continue
+        if re.fullmatch(r'(?:\\[ntr"\'\\])+', st):
             continue
         col_int = int(sp.get("color", 0) or 0)
         r_c = (col_int >> 16) & 255
@@ -920,9 +929,9 @@ def _match_triple_quote_boundary_prompt(
         or _PROMPT_ASSIGNMENT_LINE_RE.search(cleaned)
     ):
         return None
-    if any(pat.search(ln) for ln in cleaned.splitlines() for pat in CODE_SYNTAX_PATTERNS):
-        return None
     probe_no_calls = _PROMPT_INLINE_CALL_RE.sub("tool", cleaned)
+    if any(pat.search(ln) for ln in probe_no_calls.splitlines() for pat in CODE_SYNTAX_PATTERNS):
+        return None
     plain_words = [w for w in re.findall(r"[A-Za-z]{2,}", probe_no_calls) if w not in ("tool", "FVAR", "FURL")]
     if len(plain_words) >= 3 and _is_natural_language_mono_prose(probe_no_calls):
         return (prefix, suffix)
@@ -963,9 +972,9 @@ def _is_open_docstring_prose_block(
         or _PROMPT_ASSIGNMENT_LINE_RE.search(cleaned)
     ):
         return None
-    if any(pat.search(ln) for ln in cleaned.splitlines() for pat in CODE_SYNTAX_PATTERNS):
-        return None
     probe_no_calls = _PROMPT_INLINE_CALL_RE.sub("tool", cleaned)
+    if any(pat.search(ln) for ln in probe_no_calls.splitlines() for pat in CODE_SYNTAX_PATTERNS):
+        return None
     probe_no_calls = re.sub(r"\[([^\[\]]{1,400})\]", r" \1 ", probe_no_calls)
     plain_words = [w for w in re.findall(r"[A-Za-z]{2,}", probe_no_calls) if w != "tool"]
     if len(plain_words) >= 3 and _is_natural_language_mono_prose(probe_no_calls):
@@ -1239,7 +1248,8 @@ def _is_colored_prompt_prose_block(
         or _is_pure_quoted_code_literal(cleaned)
     ):
         return (False, False)
-    if any(pat.search(ln) for ln in cleaned.splitlines() for pat in CODE_SYNTAX_PATTERNS):
+    probe_clean = _PROMPT_INLINE_CALL_RE.sub("tool", cleaned)
+    if any(pat.search(ln) for ln in probe_clean.splitlines() for pat in CODE_SYNTAX_PATTERNS):
         return (False, False)
 
     gt_words = [w for w in re.findall(r"[A-Za-z]{2,}", cleaned) if w not in ("FVAR", "FURL")]
@@ -1322,9 +1332,16 @@ def _is_dark_box_lingua_prose(raw_group_text: str) -> bool:
         or _DARK_SHELL_CMD_RE.match(stripped)
         or _DARK_TELEMETRY_OR_TRACE_RE.search(stripped)
         or _PROMPT_PY_KEYWORD_LINE_RE.search(stripped)
-        or _PROMPT_ASSIGNMENT_LINE_RE.search(stripped)
+        or _PROMPT_ASSIGNMENT_LINE_RE.match(stripped)
+        or _PROMPT_ASSIGNMENT_SPACED_RE.search(stripped)
     ):
         return False
+    from .lang_detector import detect_residual_english
+
+    if "\n" not in stripped and re.fullmatch(r"[A-Z][A-Z0-9 &/\-]{6,55}", stripped):
+        caps_words = re.findall(r"[A-Z]{3,}", stripped)
+        if len(caps_words) >= 2 and detect_residual_english(stripped.title(), min_confidence=0.85, min_words=2) is not None:
+            return True
     lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
     if not lines or all(_DARK_CONSOLE_LOG_LINE_RE.search(ln) for ln in lines):
         return False
@@ -1347,8 +1364,6 @@ def _is_dark_box_lingua_prose(raw_group_text: str) -> bool:
     ]
     if len(ws_alpha_words) < 4:
         return False
-    from .lang_detector import detect_residual_english
-
     return detect_residual_english(probe, min_confidence=0.92, min_words=4) is not None
 
 

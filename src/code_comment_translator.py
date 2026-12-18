@@ -13,16 +13,12 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List
 
+from .classifier import C_PREPROCESSOR_DIRECTIVE_RE, LINTER_PRAGMA_DIRECTIVE_RE
 from .config import WORK_DIR
 from .verifier import check_and_fix_pt_br_text
 
 _CLI_FLAG_FALSE_POSITIVE_RE = re.compile(
     r"^(?:quiet|upgrade|user|no-cache-dir|force-reinstall|pre|editable|version|help|rm|it|detach|build)\b",
-    re.IGNORECASE,
-)
-
-_PRAGMA_FALSE_POSITIVE_RE = re.compile(
-    r"^(?:include\b|define\b|ifdef\b|ifndef\b|endif\b|pragma\b|noqa\b|type:\s*ignore\b|pylint:|flake8:|@ts-ignore\b|eslint-disable\b)",
     re.IGNORECASE,
 )
 
@@ -40,7 +36,7 @@ def is_false_positive_code_comment(block: Dict[str, Any]) -> bool:
         return True
     if marker == "--" and (_CLI_FLAG_FALSE_POSITIVE_RE.match(src) or len(src.split()) == 1):
         return True
-    if _PRAGMA_FALSE_POSITIVE_RE.match(src):
+    if C_PREPROCESSOR_DIRECTIVE_RE.match(src) or LINTER_PRAGMA_DIRECTIVE_RE.match(src):
         return True
     return False
 
