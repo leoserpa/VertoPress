@@ -1202,9 +1202,14 @@ def scan_compiled_pdf_for_residual_english(
                     if _RESIDUAL_PURE_TQ_DELIM_RE.match(txt) or _RESIDUAL_TELEMETRY_RE.search(txt):
                         continue
                     probe_txt = _RESIDUAL_FSTRING_URL_RE.sub(" ", txt)
-                    # Ignora atribuições Python puras sem prosa em string tripla (ex.: `model = "gpt-4o-mini"`)
+                    # Ignora atribuições Python puras (ex.: `model = "gpt-4o-mini"`), mas inspeciona
+                    # strings de prompt em argumentos nomeados/variáveis (ex.: `input="What is the last price..."`).
                     if "=" in probe_txt and '"""' not in probe_txt and "'''" not in probe_txt:
-                        continue
+                        m_pa = _RESIDUAL_PROMPT_ASSIGN_RE.match(probe_txt)
+                        if m_pa and m_pa.group("var").lower() not in _RESIDUAL_NON_PROSE_VARS:
+                            probe_txt = m_pa.group("inner").strip()
+                        else:
+                            continue
                     if _RESIDUAL_CODE_LITERAL_RE.search(probe_txt):
                         continue
                     words = [w.lower() for w in re.findall(r"[A-Za-zÀ-ÿ]{2,}", probe_txt)]
@@ -1307,6 +1312,18 @@ def scan_compiled_pdf_for_residual_english(
     }
 
 
+_RESIDUAL_PROMPT_ASSIGN_RE = re.compile(
+    r"""^\s*(?P<var>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*[frbuFRBU]{0,2}(?P<q>['"])(?P<inner>(?:(?!(?P=q)|\\).|\\.)+)(?P=q)\s*,?\s*[\)\}\]]*\s*;?\s*$"""
+)
+_RESIDUAL_NON_PROSE_VARS = frozenset({
+    "name", "model", "model_name", "model_id", "id", "uid", "uuid", "url", "uri",
+    "endpoint", "base_url", "path", "filepath", "file_path", "filename", "file_name",
+    "key", "api_key", "secret", "token", "role", "type", "ticker", "symbol",
+    "encoding", "format", "fmt", "pattern", "regex", "cmd", "command", "sql",
+    "table", "column", "field", "header", "env", "method", "mode", "level",
+    "status", "state", "version", "host", "region", "project", "dataset", "bucket",
+    "final_decision", "final", "blocked_at",
+})
 _ALIGN_AUDIT_SYM_CHARS = ("•", "◦", "▪", "■", "▸", "‣", "◆", "◇", "○", "●", "□")
 _ALIGN_AUDIT_NUM_LEAD_RE = re.compile(r"^(?:\d{1,2}[.)]|[a-z]\)|\(\d{1,2}\)|\([a-z]\))\s+\S")
 _ALIGN_AUDIT_MARKER_ONLY_RE = re.compile(r"^(?:[•◦▪■▸‣◆◇○●□]|\d{1,2}[.)]|[a-z]\)|\(\d{1,2}\)|\([a-z]\))$")

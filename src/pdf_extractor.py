@@ -328,8 +328,28 @@ _TRIPLE_QUOTE_CLOSE_PROSE_RE = re.compile(
     r'^(.*?\S)[ \t]*((?:"""|\'\'\')\s*,?\s*\)?\s*)$',
     re.DOTALL,
 )
+_NON_PROSE_CODE_VAR_NAMES = frozenset({
+    "name", "model", "model_name", "model_id", "id", "uid", "uuid", "url", "uri",
+    "endpoint", "base_url", "path", "filepath", "file_path", "filename", "file_name",
+    "dir", "directory", "key", "api_key", "secret", "token", "role", "type", "ticker",
+    "symbol", "symbols", "encoding", "format", "fmt", "date_format", "pattern", "regex",
+    "cmd", "command", "sql", "table", "table_name", "column", "field", "header",
+    "headers", "env", "method", "mode", "level", "status", "state", "version", "host",
+    "hostname", "port", "region", "project", "dataset", "bucket", "index", "collection",
+    "namespace", "provider", "vendor", "engine", "driver", "protocol", "scheme",
+    "prefix", "suffix", "sep", "delimiter", "charset", "locale", "lang", "language",
+    "timezone", "tz", "currency", "unit", "units", "color", "colour", "font", "style",
+    "class", "tag", "label_col", "target_col", "output_file", "input_file", "log_file",
+    "db_path", "conn_str", "dsn", "final_decision", "final", "blocked_at",
+})
+_EXPLICIT_PROMPT_VAR_NAMES = frozenset({
+    "input", "prompt", "system_prompt", "user_prompt", "instructions", "instruction",
+    "description", "tool_description", "message", "user_message", "system_message",
+    "query", "user_query", "question", "help", "task", "goal", "backstory",
+    "expected_output", "content", "q",
+})
 _QUOTED_ARG_PROMPT_LINE_RE = re.compile(
-    r"""^(\s*[frbuFRBU]?(['"]))([^'"\n]{12,})(\2\s*,?\s*\)\s*;?\s*)$"""
+    r"""^(?P<prefix>\s*(?:(?P<var>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*)?[frbuFRBU]{0,2}(?P<q>['"]))(?P<inner>(?:(?!(?P=q)|\\).|\\.)+)(?P<suffix>(?P=q)\s*,?\s*[\)\}\]]*\s*;?\s*)$"""
 )
 _DOCTEST_LINE_RE = re.compile(r"^\s*(?:>>>|\.\.\.)(?:\s|$)")
 _STANDALONE_DOCSTRING_OPEN_RE = re.compile(r"^\s*(?:r|f|rf|fr)?(?:\"\"\"|''')\s*\S", re.IGNORECASE)
@@ -413,17 +433,46 @@ def _match_quoted_arg_prompt_line(
     all_spans: List[Dict[str, Any]],
     group_text: str,
 ) -> Optional[Tuple[str, str]]:
-    """Detecta argumento isolado de chamada com prompt natural em string cromática (ex.: `'Provide Apple fundamentals')`)."""
+    """
+    Detecta argumento posicional/nomeado ou atribuição Python de 1 linha com prompt/descrição
+    em prosa natural dentro de string cromática (ex.: `input="What is today's date...?",`,
+    `prompt = "Who was..."`, `description="Get fundamental ratios..."`, `'Provide Apple fundamentals')`).
+    Ignora identificadores técnicos (`name=`, `model=`, `url=`, `sql=`, etc.).
+    """
     raw = group_text.rstrip("\n")
     if "\n" in raw.strip():
         return None
     m = _QUOTED_ARG_PROMPT_LINE_RE.match(raw)
     if not m:
         return None
-    prefix, _quote_ch, inner, suffix = m.group(1), m.group(2), m.group(3).strip(), m.group(4)
-    if not inner:
+    prefix = m.group("prefix")
+    var_name = (m.group("var") or "").strip().lower()
+    inner = m.group("inner").strip()
+    suffix = m.group("suffix")
+    if not inner or len(inner) < 12 or " " not in inner:
         return None
-    if re.search(r"https?://|/|[A-Za-z0-9]_[A-Za-z0-9]|[A-Za-z]+-[A-Za-z0-9]+-[A-Za-z0-9]+", inner):
+    if var_name and var_name in _NON_PROSE_CODE_VAR_NAMES:
+        return None
+    # Bloqueia URLs, caminhos de arquivo, SQL, JSON embutido e setas de log de debug
+    if re.search(
+        r"https?://|\b(?:SELECT|INSERT|UPDATE|DELETE|CREATE\s+TABLE)\b|\{\s*['\"]|->|[A-Za-z]+-[A-Za-z0-9]+-[A-Za-z0-9]+",
+        inner,
+    ):
+        return None
+    if re.search(r"(?:^|\s)/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", inner):
+        return None
+    is_explicit_prompt_var = bool(
+        var_name
+        and (
+            var_name in _EXPLICIT_PROMPT_VAR_NAMES
+            or var_name.startswith(("prompt_", "input_", "query_", "question_", "system_prompt", "user_prompt"))
+            or var_name.endswith(("_prompt", "_instructions", "_description", "_question", "_query", "_message"))
+        )
+    )
+    if not is_explicit_prompt_var and re.search(r"[A-Za-z0-9]_[A-Za-z0-9]", inner):
+        return None
+    # Sem variável explícita, rejeita string solta sem fechamento de chamada/vírgula/espaço de prosa clara
+    if not var_name and not re.search(r"[,)\]}]", suffix):
         return None
     has_chromatic_str = False
     for sp in all_spans:
@@ -441,7 +490,9 @@ def _match_quoted_arg_prompt_line(
     if _HARD_PROMPT_CODE_RE.search(cleaned) or _PROMPT_PY_KEYWORD_LINE_RE.search(cleaned):
         return None
     words = [w for w in re.findall(r"[A-Za-z]{2,}", cleaned) if w not in ("FVAR", "FURL")]
-    if len(words) >= 3 and _is_natural_language_mono_prose(cleaned):
+    if len(words) < 3:
+        return None
+    if _is_natural_language_mono_prose(cleaned) or (is_explicit_prompt_var and len(words) >= 3):
         return (prefix, suffix)
     return None
 
@@ -1060,64 +1111,63 @@ def _apply_boundary_delim_protection(
         nbsp_prefix = "\u00a0" * lead_spaces
         core_prefix = prefix_raw.lstrip(" ")
         esc_prefix = html.escape(core_prefix)
-        # Trata caso onde _build_rich_prose_payload já envolveu o prefixo (ou parte dele) em `<span style="color:#HEX">...</span>`
+        # Trata caso onde _build_rich_prose_payload já envolveu o prefixo (ou múltiplos spans coloridos dele)
+        # em `<span style="color:#HEX">...</span>`, preservando 100% das cores de syntax highlighting.
         plain_out = re.sub(r"<[^>]+>", "", out)
         if plain_out.startswith(esc_prefix) or plain_out.lstrip().startswith(esc_prefix):
-            # Remove tags apenas se cobrirem exatamente o prefixo de código (ex.: `<span style="color:#383a42">input_user_1 = </span>&quot;&quot;&quot;`)
-            m_span = re.match(r'^(\s*<span\s+style="color:(#[0-9a-fA-F]{6})">)(.*?)(</span>)(.*)$', out, re.DOTALL)
-            m_into_span = re.match(r'^(\s*[^<]+)(<span\s+style="color:(#[0-9a-fA-F]{6})">)(.*)$', out, re.DOTALL)
-            if m_span and (m_span.group(3) + m_span.group(5)).startswith(esc_prefix):
-                sp_col = m_span.group(2)
-                sp_txt = m_span.group(3)
-                rest_after_span = m_span.group(5)
-                rem_len = len(esc_prefix) - len(sp_txt)
-                if rem_len >= 0:
-                    c1 = f"c{next_idx}"
-                    next_idx += 1
-                    protected[c1] = html.unescape(sp_txt)
-                    part1 = f'{nbsp_prefix}<span style="color:{sp_col}"><c id="{c1}">{sp_txt}</c></span>'
-                    if rem_len > 0:
-                        rem_esc = rest_after_span[:rem_len]
-                        c2 = f"c{next_idx}"
+            cursor_str = out.lstrip()
+            rem_prefix = esc_prefix
+            wrapped_parts: List[str] = []
+            consumed_ok = True
+            while rem_prefix:
+                m_lead_sp = re.match(r'^<span\s+style="color:(#[0-9a-fA-F]{6})">(.*?)</span>(.*)$', cursor_str, re.DOTALL)
+                if m_lead_sp:
+                    sp_col, sp_txt, after_sp = m_lead_sp.group(1), m_lead_sp.group(2), m_lead_sp.group(3)
+                    if rem_prefix.startswith(sp_txt) and sp_txt:
+                        cid = f"c{next_idx}"
                         next_idx += 1
-                        protected[c2] = html.unescape(rem_esc)
-                        out = f'{part1}<c id="{c2}">{rem_esc}</c>{rest_after_span[rem_len:]}'
+                        protected[cid] = html.unescape(sp_txt)
+                        wrapped_parts.append(f'<span style="color:{sp_col}"><c id="{cid}">{sp_txt}</c></span>')
+                        rem_prefix = rem_prefix[len(sp_txt):]
+                        cursor_str = after_sp
+                    elif sp_txt.startswith(rem_prefix):
+                        cid = f"c{next_idx}"
+                        next_idx += 1
+                        protected[cid] = html.unescape(rem_prefix)
+                        wrapped_parts.append(
+                            f'<span style="color:{sp_col}"><c id="{cid}">{rem_prefix}</c>{sp_txt[len(rem_prefix):]}</span>'
+                        )
+                        rem_prefix = ""
+                        cursor_str = after_sp
                     else:
-                        out = f"{part1}{rest_after_span}"
-                elif sp_txt.startswith(esc_prefix):
-                    c1 = f"c{next_idx}"
-                    next_idx += 1
-                    protected[c1] = html.unescape(esc_prefix)
-                    out = (
-                        f'{nbsp_prefix}<span style="color:{sp_col}">'
-                        f'<c id="{c1}">{esc_prefix}</c>{sp_txt[len(esc_prefix):]}</span>{rest_after_span}'
-                    )
-            elif (
-                m_into_span
-                and esc_prefix.startswith(m_into_span.group(1).lstrip())
-                and len(esc_prefix) > len(m_into_span.group(1).lstrip())
-                and m_into_span.group(4).startswith(esc_prefix[len(m_into_span.group(1).lstrip()):])
-            ):
-                p1 = m_into_span.group(1).lstrip()
-                sp_col = m_into_span.group(3)
-                rem_esc = esc_prefix[len(p1):]
-                c1 = f"c{next_idx}"
-                next_idx += 1
-                protected[c1] = html.unescape(p1)
-                c2 = f"c{next_idx}"
-                next_idx += 1
-                protected[c2] = html.unescape(rem_esc)
-                out = (
-                    f'{nbsp_prefix}<c id="{c1}">{p1}</c>'
-                    f'<span style="color:{sp_col}"><c id="{c2}">{rem_esc}</c>'
-                    f'{m_into_span.group(4)[len(rem_esc):]}'
-                )
-            elif out.lstrip().startswith(esc_prefix):
-                rest = out.lstrip()[len(esc_prefix):]
-                cid = f"c{next_idx}"
-                next_idx += 1
-                protected[cid] = core_prefix
-                out = f'{nbsp_prefix}<c id="{cid}">{esc_prefix}</c>{rest}'
+                        consumed_ok = False
+                        break
+                else:
+                    next_tag_idx = cursor_str.find("<")
+                    plain_chunk = cursor_str if next_tag_idx == -1 else cursor_str[:next_tag_idx]
+                    after_chunk = "" if next_tag_idx == -1 else cursor_str[next_tag_idx:]
+                    if not plain_chunk:
+                        consumed_ok = False
+                        break
+                    if plain_chunk.startswith(rem_prefix):
+                        cid = f"c{next_idx}"
+                        next_idx += 1
+                        protected[cid] = html.unescape(rem_prefix)
+                        wrapped_parts.append(f'<c id="{cid}">{rem_prefix}</c>')
+                        cursor_str = plain_chunk[len(rem_prefix):] + after_chunk
+                        rem_prefix = ""
+                    elif rem_prefix.startswith(plain_chunk):
+                        cid = f"c{next_idx}"
+                        next_idx += 1
+                        protected[cid] = html.unescape(plain_chunk)
+                        wrapped_parts.append(f'<c id="{cid}">{plain_chunk}</c>')
+                        rem_prefix = rem_prefix[len(plain_chunk):]
+                        cursor_str = after_chunk
+                    else:
+                        consumed_ok = False
+                        break
+            if consumed_ok and wrapped_parts:
+                out = f"{nbsp_prefix}{''.join(wrapped_parts)}{cursor_str}"
 
     if suffix_raw:
         core_suffix = suffix_raw.rstrip()
