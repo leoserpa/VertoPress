@@ -5,6 +5,11 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/). Ent
 
 ## [Unreleased]
 
+### Fixed
+- **Limpeza de falsos positivos de código Python no scanner residual e extração de concatenações de prompt e docstrings de 1 linha (Wave 21)** (`src/verifier_pdf_scans.py`, `src/pdf_extractor.py`, `tests/test_wave21_residual_scanner_and_prompt_concat.py`):
+  - **Scanner residual livre de falsos positivos em código Python (`src/verifier_pdf_scans.py`)**: corrigido `\b` deslocado após `:` em `_RESIDUAL_CODE_LINE_RE` (voltando a ignorar `if ...:`, `elif ...:`, `while ...:` e `for ...:` além de comprehensions `for x in y`) e refinado o filtro de cor `is_green` (`g >= r + 25` e `g >= b + 10`) para nunca confundir azul-ciano de keywords (`#0184bb`, ex.: `None`) com verde de strings literais (`#50a14f`).
+  - **Concatenações de prompt e docstrings curtas com colchetes (`src/pdf_extractor.py`)**: ampliado `_QUOTED_ARG_PROMPT_LINE_RE` para extrair concatenações com `+` e escapes iniciais (`prompt + "\n\nEvaluate this trajectory.",`) travando prefixo/escapes/sufixo em `<c>`, e relaxada a checagem de colchetes em `_match_triple_quote_boundary_prompt` para capturar docstrings de 1 linha com intervalos matemáticos (`"""UCT score with V in [0, 1]. ..."""`).
+
 ### Added
 - **Extração e auditoria de prompts inline em argumentos nomeados e atribuições Python dentro de caixas de código (Wave 20)** (`src/pdf_extractor.py`, `src/verifier_pdf_scans.py`, `tests/test_wave20_inline_prompt_strings.py`):
   - **Extração segura com preservação multi-span de cores (`src/pdf_extractor.py`)**: ampliados `_QUOTED_ARG_PROMPT_LINE_RE` e `_match_quoted_arg_prompt_line` para capturar strings cromáticas de prompt/descrição em argumentos nomeados e atribuições Python de 1 linha (`input="..."`, `prompt = "..."`, `instructions="..."`, `description="..."`, `system_prompt="..."`, `message="..."`, `help="..."`, `q = "..."`, inclusive com apóstrofos internos e strings soltas terminadas em vírgula), mantendo identificadores técnicos bloqueados (`name=`, `model=`, `url=`, `sql=`, etc.); atualizado `_apply_boundary_delim_protection` para percorrer múltiplos spans coloridos consecutivos no prefixo (ex.: `input` âmbar + `=` cinza + `"` verde) travando toda a sintaxe em `<c id="cN">`.

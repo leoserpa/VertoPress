@@ -1103,7 +1103,8 @@ _RESIDUAL_FSTRING_URL_RE = re.compile(
     r"\{(?![^{}\n]*['\"][A-Za-z0-9_\-]+['\"]\s*:)[^{}\n]{0,45}[A-Za-z_][A-Za-z0-9_]*[^{}\n]{0,55}\}|https?://[^\s\"'<>)\]]+"
 )
 _RESIDUAL_CODE_LINE_RE = re.compile(
-    r'^\s*(?:def|class|import|from\s+\S+\s+import|if\s+.+:\s*$|elif\s+.+:\s*$|while\s+.+:\s*$|for\s+.+:\s*$|return|SELECT|INSERT|UPDATE)\b|[;]|\\"'
+    r'^\s*(?:(?:def|class|import|from\s+\S+\s+import|return|SELECT|INSERT|UPDATE)\b|(?:if|elif|while|for)\s+.+:\s*$)|[;]|\\"|'
+    r'\bfor\s+[A-Za-z_][A-Za-z0-9_,\s]{0,24}\s+in\s+[A-Za-z_][A-Za-z0-9_.\(\)\[\]]*'
 )
 _RESIDUAL_PURE_TQ_DELIM_RE = re.compile(
     r'^\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*\s*=\s*(?:[A-Za-z_][A-Za-z0-9_.]*\s*\+\s*)?)|(?:\+\s*))?[frbuFRBU]{0,2}(?:"""|\'\'\')\s*,?\s*\)?\s*$'
@@ -1225,6 +1226,7 @@ def scan_compiled_pdf_for_residual_english(
                     is_green = any(
                         (max((c >> 16) & 255, (c >> 8) & 255, c & 255) - min((c >> 16) & 255, (c >> 8) & 255, c & 255)) >= 40
                         and ((c >> 8) & 255) >= ((c >> 16) & 255) + 25
+                        and ((c >> 8) & 255) >= (c & 255) + 10
                         for c in cols
                     )
                     is_gray_comment = any(

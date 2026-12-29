@@ -349,7 +349,7 @@ _EXPLICIT_PROMPT_VAR_NAMES = frozenset({
     "expected_output", "content", "q",
 })
 _QUOTED_ARG_PROMPT_LINE_RE = re.compile(
-    r"""^(?P<prefix>\s*(?:(?P<var>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*)?[frbuFRBU]{0,2}(?P<q>['"]))(?P<inner>(?:(?!(?P=q)|\\).|\\.)+)(?P<suffix>(?P=q)\s*,?\s*[\)\}\]]*\s*;?\s*)$"""
+    r"""^(?P<prefix>\s*(?:(?P<var>[A-Za-z_][A-Za-z0-9_]*)\s*(?:=|\+)\s*)?[frbuFRBU]{0,2}(?P<q>['"])(?:\\[ntr])*)(?P<inner>(?:(?!(?P=q)|\\).|\\.)+)(?P<suffix>(?P=q)\s*,?\s*[\)\}\]]*\s*;?\s*)$"""
 )
 _DOCTEST_LINE_RE = re.compile(r"^\s*(?:>>>|\.\.\.)(?:\s|$)")
 _STANDALONE_DOCSTRING_OPEN_RE = re.compile(r"^\s*(?:r|f|rf|fr)?(?:\"\"\"|''')\s*\S", re.IGNORECASE)
@@ -986,10 +986,11 @@ def _match_triple_quote_boundary_prompt(
     ):
         return None
     probe_no_calls = _PROMPT_INLINE_CALL_RE.sub("tool", cleaned)
-    if any(pat.search(ln) for ln in probe_no_calls.splitlines() for pat in CODE_SYNTAX_PATTERNS):
+    probe_no_brackets = re.sub(r"\[([^\[\]]{1,40})\]", r" \1 ", probe_no_calls)
+    if any(pat.search(ln) for ln in probe_no_brackets.splitlines() for pat in CODE_SYNTAX_PATTERNS):
         return None
-    plain_words = [w for w in re.findall(r"[A-Za-z]{2,}", probe_no_calls) if w not in ("tool", "FVAR", "FURL")]
-    if len(plain_words) >= 3 and _is_natural_language_mono_prose(probe_no_calls):
+    plain_words = [w for w in re.findall(r"[A-Za-z]{2,}", probe_no_brackets) if w not in ("tool", "FVAR", "FURL")]
+    if len(plain_words) >= 3 and _is_natural_language_mono_prose(probe_no_brackets):
         return (prefix, suffix)
     if len(plain_words) >= 2 and _PROMPT_SHORT_HEADER_RE.match(cleaned):
         return (prefix, suffix)
